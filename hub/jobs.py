@@ -1397,7 +1397,7 @@ ANSWER_TAKEN = "taken by the hub: an answer task ends with its question's answer
 # messages, its typed end, the knowledge files of its start, and a reply under the card that it raised (discuss_need,
 # listed from its start: a session's list never changes while it runs, and t_discuss_need refuses it with no card).
 ANSWER_TOOLS = ("read_messages", "answer", "read_knowledge", "search_knowledge", "discuss_need")
-ANSWER_CARD_TOOLS = ("read_messages", "discuss_need")      # while its card is with the owner
+ANSWER_CARD_TOOLS = ("read_messages", "discuss_need")      # from the raise of its card on (answer_card_words)
 # The holder's read tools, only where the asker may use that agent himself (answer_asker_uses) and the agent's levels
 # give them (tools_for's own rules): GOOGLE_READS and these (neither for a holder whose Shell box is off), never a
 # tool of OUTWARD_TOOLS, call_api, repo_change or repo_pull_request.
@@ -1433,6 +1433,9 @@ ANSWER_HUBS = "{task} answers a person's question: only the hub and the owner ac
 ANSWER_WITH_OWNER = ("Q-{qid} is with the owner on their card: reply under it with discuss_need, and their answer goes "
                      "to {asker}'s task by itself.")
 ANSWER_NO_CARD = "You have no card with the owner now: answer with answer(text=...) or with a decline."
+# The same session after its card closed: from the raise on, only the owner's answer or the hub ends its question
+ANSWER_CARD_ENDED = ("The owner's card of Q-{qid} is closed: only the owner's answer or the hub ends that question "
+                     "now. Nothing was done. End your turn.")
 # need_replaced's and withdraw_need's refusal of a card of B5's way up, before each other check: only the owner's
 # answer (or the hub, at the end of its question) closes it, so the person never reads that the owner closed it when an
 # agent did, and no refusal quotes the card or the owner's answer to a session that knows all
@@ -2043,7 +2046,7 @@ def answer_refusal(qu, agent, context=None):
 def t_answer_session(agent, a, tid, qid):
     """answer in an answer session (ANSWER_FORM): the session's one question, from its task. An answer text, a typed
     decline, a pass up with no text at a lead, or owner_decides, which takes the card's fields where the question
-    cannot go higher. While its card is open, every one of them is refused."""
+    cannot go higher. From the raise of its card on, every one of them is refused, also once the card closed."""
     text = a.get("text")
     decline = a.get("decline")
     pass_up = a.get("pass_up")
@@ -2055,8 +2058,9 @@ def t_answer_session(agent, a, tid, qid):
         if qu is None or qu["answer_task"] != tid:
             raise ToolError("This session's question is no longer with it: nothing to answer here.")
         w = answer_words(qu)
-        if answer_card(qid) is not None:
-            raise ToolError(ANSWER_WITH_OWNER.format(qid=qid, asker=w["asker"]))
+        with_owner = answer_card_words(tid, qid)
+        if with_owner:
+            raise ToolError(with_owner)
         if qu["answer"] is not None:
             raise ToolError(f"Q-{qid} is already answered: an answer holds.")
         t = q1("SELECT * FROM tasks WHERE id=?", (qu["task"],))
@@ -2207,7 +2211,7 @@ def answer_card_reply_refusal(agent, need, context=None):
     if qa is not None:
         card = answer_card(qa[1])
         if card is None:
-            return ANSWER_NO_CARD
+            return answer_card_words(*qa) or ANSWER_NO_CARD
         if need is not None and need["id"] != card["id"]:
             return f"You reply only under N-{card['id']}, the card of your own question."
         return None
@@ -2246,7 +2250,7 @@ def answer_tool_names(agent, qid):
     a holder whose Shell box is off gives none, as its own sessions read no Drive or repository either, and no
     mailbox but a woken task's own thread.
     The list never changes while a session runs: while its card is open, call_tool refuses each tool but
-    ANSWER_CARD_TOOLS (answer_card_words). read_row only."""
+    ANSWER_CARD_TOOLS, and so it stays once the card closed (answer_card_words). read_row only."""
     names = list(ANSWER_TOOLS)
     qu = read_row("SELECT * FROM questions WHERE id=?", (qid,))
     if qu is not None and answer_asker_uses(qu):
@@ -2258,11 +2262,12 @@ def answer_tool_names(agent, qid):
     return names
 
 
-def answer_card_words(qid):
-    """The hub's words that refuse a call of an answer session of marked question Q-<qid> while its card is open
-    (section 3: each tool but ANSWER_CARD_TOOLS), or None while it has none. read_row only."""
+def answer_card_words(tid, qid):
+    """The hub's words that refuse a call of answer task `tid`'s session of marked question Q-<qid> from the raise of
+    its card on (section 3: each tool but ANSWER_CARD_TOOLS), or None before a raise. One rule while the card is open
+    and once it closed, by the raise's own lasting mark (answer_raised_at). read_row only."""
     if answer_card(qid) is None:
-        return None
+        return ANSWER_CARD_ENDED.format(qid=qid) if answer_raised_at(tid) is not None else None
     qu = read_row("SELECT * FROM questions WHERE id=?", (qid,))
     return ANSWER_WITH_OWNER.format(qid=qid, asker=answer_words(qu)["asker"])
 

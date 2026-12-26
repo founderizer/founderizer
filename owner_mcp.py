@@ -2169,7 +2169,8 @@ UNSAFE_RETRY = (("read the fleet before you send it again", "read the fleet firs
                 ("then call this tool again", "then read the fleet first"),
                 ("call this tool again", "read the fleet first"),
                 ("send it again", "read the fleet first"),
-                ("ask again shortly", "read the fleet first"),
+                ("ask again shortly", "read the fleet first"),          # a busy hub's words before #353
+                ("try again in a moment", "Read the fleet first"),      # and since (refusal_words.py, hub_busy)
                 ("run the same command again", "read the fleet first"),
                 ("founderizer-cli write", "a trusted journal-capable build"),
                 ("founderizer-cli tools", "a trusted journal-capable build"))

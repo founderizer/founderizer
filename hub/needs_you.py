@@ -1419,6 +1419,35 @@ NEED_DONE_PAST = re.compile(r"\b(?!(?:need|proceed)\b|(?:required|needed)[ \t]+(
                             r"|\b(?:given|gave|got|gone|went|came|had|has|have|was|were|been|made|ran|took"
                             r"|no\s+(?:longer|more|further))\b|[’']ve\b"
                             r"|\b(?:in|here|there)\W*$", re.I)
+# A done word can also only name the thing that the press is about ("Revert the merged change", "Keep the already open
+# PR"), and an approval can be what the press asks for. The words around it do not tell that from a report ("Closed the
+# merged PR", "The merged change is live", "Pending approval": the reads of #631), so the whole option has to be one
+# decision, from its first word to its last: "Yes," or "No," at most, a verb in its plain form, one thing, and at most a
+# word of time. Every free place takes one plain word (NEED_DONE_NAME): no hyphen ("PR-closed"), no "-ed" word and none
+# of the words listed there; another past form is not known there. No "my" and no "'s" stands before a done word ("Use
+# my submitted review", "Ship date's confirmed again"), "already" takes only the states listed, and an approval is asked
+# of one name with a capital or of a role, never "the approval" ("Send thanks for the approval"). What does not fit is
+# refused as before
+NEED_DONE_NAME = (r"(?!(?:\w+ed|am|is|are|was|were|be|been|has|have|had|does|did|do|goes|went|gone|got|gave|given|came"
+                  r"|made|ran|took|won|left|on|in|out|up|off|by|with|for|to|from|at|of|since|without|and|or|but|so|as"
+                  r"|if|not|no|now|today|tonight|tomorrow|yesterday|first|instead|later|earlier|anyway|already|yet"
+                  r"|again|once|twice|here|there|live|open|pending|ready|works|runs|fine|good|ok|yes|reviews?|consent"
+                  r"|it|this|that|these|those|the|an?|my|our|your|its|their)\b)[^\W\d_]\w*")
+NEED_DONE_NOUN = (r"(?:pull[ \t-]requests?|prs?|changes?|fix(?:es)?|patch(?:es)?|branch(?:es)?"
+                  r"|(?:version|build|release|design|draft|text|plan)s?)")
+NEED_DONE_DECISION = re.compile(
+    r"[ \t]*(?:(?:yes|no)[ \t]*[,:;.!–—-][ \t]+)?(?:"
+    r"(?:revert|roll[ \t]+back|keep|use|ship|drop|close|merge|delete|send|wait[ \t]+for)[ \t]+"
+    r"(?:the|this|these|those|an?|each|every|same|other|current|existing|previous)[ \t]+"
+    r"(?:approved|accepted|completed|confirmed|deployed|finished|granted|landed|merged|published|released|reviewed"
+    r"|sent|shipped|submitted|already(?:[ \t]+|-)(?:open|live|running|public|active))[ \t]+"
+    r"(?:(?:" + NEED_DONE_NAME + r"[ \t]+)?" + NEED_DONE_NOUN + r"|" + NEED_DONE_NAME + r")(?:[ \t]+#?\d+)?"
+    r"|(?:ask(?:[ \t]+(?:(?:the|our|my|your)[ \t]+(?:owner|manager|lead|team|reviewers?|author|customer|client)"
+    r"|(?-i:(?![a-z]))" + NEED_DONE_NAME + r"))?(?:[ \t]+again)?[ \t]+for"
+    r"|send[ \t]+(?:the|this|an?)[ \t]+" + NEED_DONE_NOUN + r"[ \t]+for|request|get|seek|await)[ \t]+"
+    r"(?:an?[ \t]+)?(?:(?:github|gpt|one|another|more|final|written)[ \t]+){0,2}approval"
+    r")(?:[ \t]+(?:now|today|tonight|tomorrow|first|instead|later|anyway|for[ \t]+now|as[ \t]+(?:it[ \t]+)?is))?"
+    r"[ \t]*(?:\.[ \t]*)?", re.I)
 # a card about GitHub: it names GitHub, or it is about a pull request (NEED_DONE_PULL). A bare #4411 or a merge (an
 # invoice number, merger papers, a merge window) is no GitHub on its own: a person's plain "Done" passes there, as does
 # their "Approved" on their own phone sign-in card
@@ -1451,12 +1480,17 @@ def need_claims_done(option):
     anywhere in it that no "not", "never", "yet to" or "n't" within the two words before negates, and that no "once",
     "when", "after", "until", "if", "unless" or "before" within the three words before makes a condition: "once
     again" is none, and neither is one whose words hold an "I" or a "we". The noun "approval" is none either where the
-    words before it name it as a step ahead or left out (NEED_DONE_AHEAD)."""
+    words before it name it as a step ahead or left out (NEED_DONE_AHEAD). An option that is one decision from its first
+    word to its last (NEED_DONE_DECISION) and holds one such word reports nothing either: that word names the thing
+    ("Revert the merged change") or the approval that the press asks for."""
     def excused(m):
         before = option[:m.start()]
         return NEED_DONE_NOT.search(before) or (m.group(0).lower() == "approval" and NEED_DONE_AHEAD.search(before)
                                                 and not NEED_DONE_PAST.search(option))
-    return any(not excused(m) for m in NEED_DONE_CLAIM.finditer(option))
+    claims = list(NEED_DONE_CLAIM.finditer(option))
+    if len(claims) == 1 and NEED_DONE_DECISION.fullmatch(option):
+        return False
+    return any(not excused(m) for m in claims)
 
 
 def need_says_done(*options, about=()):

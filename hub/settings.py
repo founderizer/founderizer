@@ -1721,7 +1721,7 @@ def cannot_act(agent):
 def cannot_act_words(agent):
     """Why `agent` cannot act for its team, in a refusal's words: "<agent> is in setup", or "<agent>'s Shell box is
     off"."""
-    return f"{agent} is being set up" if not agent_active(agent) else f"Computer access is off for {agent}"
+    return f"{agent} is being set up" if not agent_active(agent) else f"{agent}'s Shell box is off"
 
 
 def task_giver(name):

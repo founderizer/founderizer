@@ -1080,7 +1080,8 @@ class Cases(Base):
         self.assertEqual(hub.wakeups.wake_route(hub.wake_org(), "vps")[0],
                          {"kind": "task", "owner": "vps", "requester": "manager", "parent": None})
         self.assertEqual(hub.authority("manager", "vps", "task"), (True, None))
-        self.assertIn("Computer access is off for lead, so manager gives vps its tasks", hub.authority("lead", "vps", "task")[1])
+        # in the name that the box has everywhere else. Bug: "Computer access is off for lead" (#306)
+        self.assertIn("lead's Shell box is off, so manager gives vps its tasks", hub.authority("lead", "vps", "task")[1])
         self.assertTrue(hub.lead_left("lead", case))
         self.assertTrue(hub.duty_read_allowed("lead", hub.duty_row(1)))     # it still reads its own team's duties
         # and a task that the manager requested stays its own to restart when the lead's box is on again

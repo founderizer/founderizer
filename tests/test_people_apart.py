@@ -4271,6 +4271,37 @@ class ShellOffQuestion(Apart):
         qid = hub.answer_question_of(hub.parse_task(here[1]))
         return hub.answer_card(qid)
 
+    def test_an_answer_session_keeps_its_small_set_of_tools_after_its_card(self):
+        """From the raise of its card on, an answer session has its inbox and its reply under that card, and the
+        question ends with the owner's answer or by the hub. The card closes with no answer: each other tool is
+        refused in the hub's words, nothing reaches the person's task, and the sweep then ends the question in its
+        own words."""
+        tid, _ = self.asking()
+        _, here = self.ask(tid)
+        self.ok("answer", here, agent="lead1", pass_up=True)
+        qu = self.question(tid)
+        aid = qu["answer_task"]
+        card = self.raised(self.at(aid), "manager")
+        code, receipt = self.request(f"/ui/needs/{card['id']}/talk", self.command(text="Half, and no word of mintword."))
+        self.assertEqual(code, 200, receipt)
+        here = self.at(aid)
+        self.assertIn("mintword", self.ok("read_messages", here, agent="manager"))
+        hub.q("UPDATE needs SET answer='Closed.', answered=? WHERE id=?", (hub.now(), card["id"]))
+        self.assertIsNone(hub.answer_card(qu["id"]))
+        last = hub.q1("SELECT MAX(id) n FROM events")["n"]
+        ended = hub.ANSWER_CARD_ENDED.format(qid=qu["id"])
+        for tool, args in (("answer", {"text": "Half: the owner said mintword."}), ("answer", {"decline": "not_known"}),
+                           ("answer", {"pass_up": True}), ("answer", {"decline": "owner_decides"}),
+                           ("read_knowledge", {}), ("search_knowledge", {"query": "refund"}),
+                           ("discuss_need", {"need": f"N-{card['id']}", "text": "Half, then."})):
+            self.assertEqual(hub.call_tool("manager", tool, args, here), (ended, True), (tool, args))
+        with self.assertRaisesRegex(hub.ToolError, "^The owner's card of Q-"):      # its own check, with no fence before
+            hub.t_answer_session("manager", {"text": "Half: the owner said mintword."}, aid, qu["id"])
+        self.assertIsNone(self.question(tid)["answer"])
+        self.assertIsNone(hub.q1("SELECT 1 FROM events WHERE id>? AND task=?", (last, tid)))
+        hub.answer_sweep(hub.now())
+        self.assertEqual(self.question(tid)["answer"], hub.ANSWER_LINES["card_closed"])
+
     def test_owner_decides_raises_todays_card_and_only_its_answer_session_reaches_it(self):
         """U16, at the manager (after lead1's pass up): before the raise, discuss_need is listed and refused with the
         hub's words; owner_decides with one option is refused, and with its fields makes one card through

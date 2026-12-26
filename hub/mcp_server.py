@@ -3764,8 +3764,8 @@ def call_tool(agent, name, args, context=None):
         # After the fence and the gate, so a held task still reads STOP first, and before anything is done: a call
         # with a field the tool does not take is refused whole, never half-applied with the field dropped.
         answering = answer_session(agent, context)      # B5's way up: an answer session's own form, for each role
-        if answering and name not in ANSWER_CARD_TOOLS:     # and, while its card is open, only these two
-            words = answer_card_words(answering[1])
+        if answering and name not in ANSWER_CARD_TOOLS:     # and, from the raise of its card on, only these two
+            words = answer_card_words(*answering)
             if words:
                 raise ToolError(words)
         typed = SHELL_TYPED.get(name) if not answering and (

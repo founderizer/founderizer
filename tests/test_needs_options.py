@@ -2626,6 +2626,113 @@ class DoneWords(NeedsCase):
                 self.raise_item(title=f"Which choice {n}?", options=options)
         self.assertEqual(self.count("needs"), 5)
 
+    def test_ordinary_pr_decision_options_with_participles_and_approval_requests_pass(self):
+        """Decision options on GitHub / PR cards that refer to an existing artifact with an attributive participle,
+        modify a non-claim adjective with "already", or ask/request approval must not be blocked as completion claims,
+        while real status reports remain refused."""
+        title = "What should we do with PR #428 on GitHub?"
+        allowed = (
+            "Revert the merged change",
+            "Keep the released version",
+            "Use the approved design",
+            "Keep the already open PR",
+            "Keep the already-open PR",
+            "Ask Miguel for approval",
+            "Request GitHub approval",
+            "Ship the completed slice",
+            "Drop the sent draft",
+            "Close the submitted PR",
+            "Merge the approved PR",
+            "Roll back the deployed version",
+            "Wait for the reviewed fix",
+            "Yes, revert the merged change",
+            "No - keep the released version.",
+            "Merge the approved settings PR #428 now",
+            "Send the draft for approval",
+            "Ask the owner for one more approval",
+            "Get GitHub approval first",
+        )
+        for n, option in enumerate(allowed, 1):
+            with self.subTest(allowed=option):
+                self.assertIsNone(hub.need_says_done(option, about=(title,)))
+                self.raise_item(title=title, why=f"Decision {n}", options=[option, "Not now"], recommended=option)
+        self.assertEqual(self.count("needs"), len(allowed))
+        still_refused = (
+            "Done",
+            "Approved on GitHub",
+            "Already merged",
+            "Revert the merged change, done",
+            "The approved PR is merged",
+            "I approved the merged change",
+            "Asked Miguel for approval",
+            "Approval given",
+        )
+        for option in still_refused:
+            with self.subTest(refused=option):
+                with self.assertRaises(hub.ToolError) as e:
+                    self.raise_item(title=title, options=[option, "Not now"])
+                self.assertIn("already done", str(e.exception))
+        self.assertEqual(self.count("needs"), len(allowed))
+
+    def test_a_report_that_names_the_thing_by_its_done_word_is_refused(self):
+        """Blind reads of #631: with only the words around the done word excused, each of these 34 reports passed.
+        A participle, "already" or a requested approval is excused only in an option that is one decision from its
+        first word to its last (NEED_DONE_DECISION)."""
+        title = "What should we do with PR #428 on GitHub?"
+        reports = (
+            "Closed the merged PR", "Reverted the merged change", "Deleted the merged branch",
+            "Kept the released version", "I closed the submitted PR", "The released version is live",
+            "The merged change is live", "The merged change is on main", "The approved PR went in",
+            "The shipped build works", "The approved PR is in", "Yes, the merged change is out",
+            "The deployed version runs now", "The completed work is on main", "Installed the released version",
+            "The sent mail is out", "All good, the finished work is on GitHub", "The submitted PR is green and in",
+            "Tested the merged change", "PR 428 is the merged one", "It is an approved PR", "This is a merged PR",
+            "It's a merged change", "That's the released version", "PR #428 is a completed PR",
+            "This is the merged version", "It is the already open PR", "The already closed PR",
+            "We are on the released version", "Miguel's approved PR", "The completed review says yes",
+            "Pending approval", "Getting the approval now", "My approved change is live",
+        )
+        self.assertEqual(len(reports), 34)
+        # a decision's verb does not excuse a report that follows it, before it or inside it
+        mixed = (
+            "Revert the merged change, it is live", "Keep the released version, it works", "Close the merged PR: live",
+            "Merge the approved PR went fine", "Merge the approved PR and it is in", "Ship the merged change worked",
+            "Keep the merged change. All good", "Keep the merged, deployed change", "Close the already merged PR",
+            "Keep the already closed PR", "Keep the already sent draft",
+            "Live now, keep the released version", "Merge that shipped version", "Merge the approved is in",
+            "Request won approval", "Request has the approval", "Request got approval",
+            "Get the approval, it is in", "Ask went out for approval", "Ask Miguel for approval, he said yes",
+            "Keep the released version\nIt is live", "Merge approved", "Drop sent", "Done: keep the released version",
+            # the reads of the first repair: 's, "my", a hyphen, "already" with a past form, an approval that is there
+            *(text.replace("'", mark) for mark in "'’" for text in (
+                "Merge request's approved again", "No, merge request's approved twice", "Merge PR's approved fine",
+                "Yes, merge request's approved unanimously", "Ship date's confirmed again today",
+                "Ship build's released fine", "Merge that's approved work", "Merge Miguel's approved PR",
+                "Send our thanks for Miguel's approval", "Get Miguel's approval")),
+            "Use my submitted review", "Yes, use my submitted review", "Use your submitted review",
+            "Use the submitted review", "Send my confirmed yes", "Ship my approved change",
+            "Merge the approved PR--closed today", "Merge the approved PR-closed", "Keep the merged PR-live",
+            "Keep the released version-runs-fine", "Keep the already shut PR", "Close the already paid invoice",
+            "Send thanks for the approval", "Send Miguel thanks for the approval", "Send thanks for approval",
+            "Ask the reason for the approval", "Ask the reason for approval", "Get the approval",
+            "Ask pending for approval", "Ask open for approval", "Ask left for approval", "Ask Pending for approval",
+            "Send pending for approval", "Ask lies ready for approval", "Ask hit GitHub for approval",
+            "Ask went for approval", "Ask Went for approval", "No ask for approval", "No wait for the approved fix",
+            "Merge the approved PR yesterday", "Merge the approved yesterday", "Closing the merged PR",
+            "We keep the released version", "Keep the merged live", "Use the submitted approval",
+            "Ask stuck for approval", "Revert the merged reverted",
+        )
+        for option in (*reports, *mixed):
+            with self.subTest(option=option):
+                self.assertIn("already done", hub.need_says_done(option, about=(title,)) or "passed")
+                self.assertIn("already done", hub.need_says_done("Not now", option, about=(title,)) or "passed")
+        for option in reports:
+            with self.subTest(raised=option):
+                with self.assertRaises(hub.ToolError) as e:
+                    self.raise_item(title=title, options=[option, "Not now"])
+                self.assertIn("already done", str(e.exception))
+        self.assertEqual(self.count("needs"), 0)
+
 
 class Repeats(NeedsCase):
     """Plan A-604, section 2: "keep one current version per decision". A card raised again with no new decision (the

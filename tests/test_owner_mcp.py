@@ -13311,6 +13311,28 @@ class ReleaseA(unittest.TestCase):
             text = self.refused("goal_state", id=7, action="pause")
         self.assertTrue(text.startswith(owner_mcp.NO_HUB_YET) and text.endswith(owner_mcp.JOURNAL_SAFE), text)
 
+    def test_a_busy_hubs_try_again_is_no_advice_to_send_an_outstanding_command_again(self):
+        """The 503 of a full hub says "Try again in a moment." since #353, and "ask again shortly" before it. Both are
+        such an advice: a tool of the journal says to read the fleet first, with the journal's warning, and the entry of
+        its command stays. The sentence comes from the hub's own table, so a new wording of it fails here. Bug: the
+        filter knew the old words only, so the advice went out whole, with no warning."""
+        self.stop_routes(lambda body: self.answer(503, hub.BUSY_SAID))
+        text = self.refused("stop_chat", agent="leo", message=self.MESSAGE, request_id=self.RID, db="g1")
+        self.assertIn("(503): Founderizer is busy. Read the fleet first.", text)
+        self.assertNotIn("try again", text.lower())
+        self.assertTrue(text.endswith(owner_mcp.JOURNAL_SAFE), text)
+        self.assertIn("\u001f".join(["stop_chat", "leo", self.RID]), self.journal()["unresolved"])
+        for said in (hub.refusal_words.WORDS["hub_busy"], "the hub is busy; ask again shortly"):
+            def run(args):
+                raise owner_mcp.refusal(owner_mcp.Answer(503, {"error": said}, b"", {}), "the change")
+            for name in owner_mcp.JOURNAL_TOOLS:
+                with self.subTest(name=name, said=said), patch.dict(owner_mcp.TOOLS[name], run=run):
+                    text = self.refused(name)
+                    self.assertNotIn("again", text.replace(owner_mcp.JOURNAL_SAFE, ""))
+                    self.assertTrue(text.endswith(owner_mcp.JOURNAL_SAFE), text)
+            with patch.dict(owner_mcp.TOOLS["send_message"], run=run):       # no journal: the hub's words as they are
+                self.assertEqual(self.refused("send_message"), f"The hub refused the change (503): {said}")
+
     # ---- save_company's logo (Release A 3.A5)
     def test_save_company_reads_its_logo_only_in_the_places_of_the_file_tools(self):
         """Release A 3.A5: logo_file goes through attach_file's boundary: a picture in ~/Documents is read, and one
