@@ -6,6 +6,7 @@ import datetime
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -31,7 +32,9 @@ def setUpModule():
 
 def load_tests(loader, _tests, _pattern):
     """Only this module's cases, not the ones of OwnerAPI that it borrows its fixture from."""
-    return unittest.TestSuite(ChatStop(name) for name in ChatStop.__dict__ if name.startswith("test_"))
+    suite = unittest.TestSuite(ChatStop(name) for name in ChatStop.__dict__ if name.startswith("test_"))
+    suite.addTests(loader.loadTestsFromTestCase(TempCleanup))
+    return suite
 
 
 class ChatStop(test_ui_api.OwnerAPI):
@@ -616,6 +619,7 @@ class ChatStop(test_ui_api.OwnerAPI):
         read `reads`; its own code keeps, sends and flushes the answers to the hub. `fails`: how many of its first
         sends of an answer get no answer from the hub."""
         home = tempfile.mkdtemp(prefix="chat-stop-helper-")
+        self.addCleanup(shutil.rmtree, home, True)
         for patcher in (unittest.mock.patch.object(fleet, "HOME", home),
                         unittest.mock.patch.object(fleet, "http", self.helper_http)):
             patcher.start()
@@ -1024,6 +1028,7 @@ class ChatStop(test_ui_api.OwnerAPI):
         confirmed after an Esc that went (cut). self.turn_fails: how many of its next turn reports the hub does not
         get."""
         home = tempfile.mkdtemp(prefix="chat-stop-turns-")
+        self.addCleanup(shutil.rmtree, home, True)
         self.path, self.turn_fails, self.answer_fails, self.calls = os.path.join(home, "chat.jsonl"), 0, 0, 0
         open(self.path, "w").close()
 
@@ -2434,6 +2439,28 @@ class ChatStop(test_ui_api.OwnerAPI):
                 "VALUES('Manager handled it', '', 117, 'manager', NULL, 'req-mgr-turn')")
         with hub.write_tx():
             self.assertEqual(hub.chat_stop_unread("manager", [ev_mgr]), [])
+
+
+class TempCleanup(unittest.TestCase):
+    def test_stand_in_and_chat_helper_clean_up_their_temp_homes(self):
+        folders = []
+
+        class Probe(ChatStop):
+            def runTest(self):
+                self.stand_in("leo", [], [])
+                folders.append(fleet.HOME)
+                self.chat_helper("leo")
+                folders.append(os.path.dirname(self.path))
+
+        probe = Probe("runTest")
+        result = unittest.TestResult()
+        probe.run(result)       # not in a TestSuite: its end runs this module's cleanups, scratch_home's too
+        if result.skipped:
+            self.skipTest(result.skipped[0][1])
+        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+        self.assertEqual(len(set(folders)), 2)
+        for folder in folders:
+            self.assertFalse(os.path.exists(folder), folder)
 
 
 if __name__ == "__main__":

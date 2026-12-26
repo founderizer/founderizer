@@ -13,6 +13,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
 import unittest
 from unittest.mock import patch
@@ -66,9 +67,16 @@ class CatalogInstall:
         import tempfile
         import releases
         self.folder = tempfile.mkdtemp(prefix="catalog-gate-")
-        self.keys = [releases.public_key(self.SEEDS["release"])]
-        self.clock, self.vendor_tools, self.calls, self.said = 0, {}, [], []
-        self.restart()
+        try:
+            self.keys = [releases.public_key(self.SEEDS["release"])]
+            self.clock, self.vendor_tools, self.calls, self.said = 0, {}, [], []
+            self.restart()
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        shutil.rmtree(self.folder, ignore_errors=True)
 
     def restart(self):
         import fleet_mcp_proxy
@@ -691,8 +699,15 @@ class CatalogGate(unittest.TestCase):
               "required": ["id"], "additionalProperties": False}
     TOOLS = {"get_record": {"schema": SCHEMA, "description": "Reads one record."}}
 
+    def install(self):
+        at = need(self, "catalog")()
+        close = getattr(at, "close", None)
+        if callable(close):
+            self.addCleanup(close)
+        return at
+
     def setUp(self):
-        self.at = need(self, "catalog")()
+        self.at = self.install()
 
     def ready(self, version=5):
         self.assertIsNone(self.at.take(self.at.signed(version, self.END, self.TOOLS), self.T0))
@@ -748,7 +763,7 @@ class CatalogGate(unittest.TestCase):
                 ("open arguments", dict(self.SCHEMA, additionalProperties=True)),
                 ("no longer needed", dict(self.SCHEMA, required=[]))):
             with self.subTest(what):
-                self.at = BIND["catalog"]()
+                self.at = self.install()
                 self.ready()
                 notices = len(self.at.notices())
                 self.at.vendor({"get_record": {"schema": changed, "description": "Reads one record."}})
@@ -792,6 +807,26 @@ class CatalogGate(unittest.TestCase):
         for agent in ("ops", "nobody", ""):
             with self.subTest(agent=agent):
                 self.closed("identity_refused", agent=agent)
+
+    def test_catalog_install_removes_its_temp_folder_on_cleanup(self):
+        if not isinstance(self.at, CatalogInstall):
+            self.skipTest("only CatalogInstall owns a temp folder")
+        folders = []
+
+        class Probe(CatalogGate):
+            def runTest(self):
+                folders.append(self.at.folder)
+                folders.append(self.install().folder)
+
+        probe = Probe("runTest")
+        result = unittest.TestResult()
+        probe.run(result)       # not in a TestSuite: its end runs this module's cleanups, scratch_home's too
+        if result.skipped:
+            self.skipTest(result.skipped[0][1])
+        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+        self.assertEqual(len(set(folders)), 2)
+        for folder in folders:
+            self.assertFalse(Path(folder).exists(), folder)
 
 
 if __name__ == "__main__":

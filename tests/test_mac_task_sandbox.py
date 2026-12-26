@@ -348,7 +348,10 @@ class Profile(unittest.TestCase):
                              ["deny"] * 4, path)
         with patch.object(fleet, "HOME", self.at(".fleet")):
             sock = fleet.helper_sock_path("agent")
-        self.assertEqual(os.path.dirname(sock), self.at(".fleet"))
+        # below a long TMPDIR this home is too long a path for a socket, which is then in the short folder
+        long = len(os.fsencode(self.at(".fleet", "h-agent.sock"))) >= 100
+        self.assertEqual(os.path.dirname(sock), fleet.IPC_SHORT_DIR.format(uid=os.getuid()) if long else
+                         self.at(".fleet"))
         self.assertEqual(decides(rules, "network-outbound", sock), "allow")
 
     def test_a_runner_keeps_its_own_folder_and_log_and_no_session_reaches_another_windows(self):
