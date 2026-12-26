@@ -2090,8 +2090,8 @@ def t_withdraw_need(agent, a):
                             f"owner's answer.")
         # his message under this version of the card (talk that an earlier version took along is older than its raise,
         # and this version answered it): why is a reply under the card, with discuss_need's rules
-        last = DB.execute("SELECT who, ts FROM need_talk WHERE need=? ORDER BY id DESC LIMIT 1", (nid,)).fetchone()
-        answers = bool(last and last["who"] == "owner" and last["ts"] >= (need["raised"] or 0))
+        turn, raised = talk_turn(nid), need["raised"] or 0
+        answers = bool(turn and turn[0]["ts"] >= raised)
         code = NEED_CODES.search(why) if answers else None
         if code or (answers and len(why) > NEED_TALK_CHARS):
             raise ToolError(f"why answers the owner's message under the card, so it is at most {NEED_TALK_CHARS} "
@@ -2110,8 +2110,12 @@ def t_withdraw_need(agent, a):
                    (f"Withdrawn by {shown_role(agent)}: {why}", t0, agent, nid))
         DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)",
                    (t0, agent, f"withdrew N-{nid} {clip(need['title'] or '', 80)}: {clip(why, 240)}"))
-        reply = DB.execute("INSERT INTO need_talk(need, ts, who, text) VALUES(?,?,?,?)",
-                           (nid, t0, agent, why)).lastrowid if answers else None
+        # why answers the newest of these messages that the agent has read, and never one that came while it wrote why:
+        # the close goes through all the same, and with none that it read the row names none
+        answered = next((r["id"] for r in turn if r["ts"] >= raised and
+                         line_read(talk_told(need, r) if r is turn[0] else r["told"])), None)
+        reply = DB.execute("INSERT INTO need_talk(id, need, ts, who, text, reply_to) VALUES(?,?,?,?,?,?)",
+                           (unused_id("need_talk"), nid, t0, agent, why, answered)).lastrowid if answers else None
     if reply:                           # the close answers his message: it rings as a reply does (ping_reply)
         emit("owner", "notify", f"{shown_role(agent)} replied about: {need['title']}")
         ping_reply(reply)
@@ -2163,21 +2167,24 @@ def need_talk_said(body, via=None, hand=None, session=None):
     waits = not answer_no_turn(need["by"], t0) if marked else (    # while it can have one now
         not (need["github_key"] or need["key_swap_server"] or need["add_device"]) and
         not manager_has_no_turn(need["by"], t0) and turn_ended(need["by"]) > 0)
+    entry = unused_id("need_talk")      # his message's number, which the line gives and the reply names (reply_to)
     head = (f"[owner{f' via {mark}' if mark else ''}] About Needs-you N-{need['id']} ({need['title']}), "
-            f"before answering it: {body['text']}\n(The hub: the item stays open")
+            f"before answering it: {body['text']}\n(The hub: this is message {entry} under the card; the item stays "
+            f"open")
     # need_talk.hand: words that are not his; none for his own (talk_his). No hand is no hand of his (owner API 1.336)
     talk_hand = (hand or "other") if not owner_force(hand) and not via else None
     not_his = NEED_TALK_NOT_HIS if not talk_his(talk_hand) else ""
+    call = need_reply_call(need["id"], entry)
     if marked:
         text = (f"{head}{', and its card waits for your answer' if waits else ''}.{not_his} Reply under the card with "
-                f"discuss_need(need=\"N-{need['id']}\", text=...), in plain words and in a few sentences. Their answer "
-                f"to the item goes to the colleague's task by itself.)")
+                f"{call}, in plain words and in a few sentences. Their answer to the item goes to the colleague's task "
+                f"by itself.)")
     elif waits:
-        text = (f"{head}, and its card waits for your answer.{not_his} {need_wait_ways(need)} Their answer to the "
-                f"item comes as its own message.)")
+        text = (f"{head}, and its card waits for your answer.{not_his} {need_wait_ways(need, entry)} Their answer to "
+                f"the item comes as its own message.)")
     else:
-        text = (f"{head}.{not_his} Reply under the card with discuss_need(need=\"N-{need['id']}\", text=...), in plain "
-                f"words and in a few sentences.{need_again(need)} Their answer to the item comes as its own message.)")
+        text = (f"{head}.{not_his} Reply under the card with {call}, in plain words and in a few sentences."
+                f"{need_again(need)} Their answer to the item comes as its own message.)")
     filed, about = filed_about(need["by"], "say", None)
     again = None
     if marked:                  # filed under the answer task, whose window key the helper reads (section 7)
@@ -2188,23 +2195,49 @@ def need_talk_said(body, via=None, hand=None, session=None):
             attempt_rows(again[0], PARK_MESSAGE, again[1], t0)
         if marked:
             DB.execute("UPDATE tasks SET restarts=0 WHERE id=?", (filed,))      # his message starts a new count
-        DB.execute("INSERT INTO need_talk(need, ts, who, text, hand, session) VALUES(?,?,?,?,?,?)",
-                   (need["id"], t0, "owner", body["text"], talk_hand, session if talk_hand else None))
         told = DB.execute(*event_row(need["by"], "say", filed, text, t0, "{}", about)).lastrowid
+        DB.execute("INSERT INTO need_talk(id, need, ts, who, text, hand, session, told) VALUES(?,?,?,?,?,?,?,?)",
+                   (entry, need["id"], t0, "owner", body["text"], talk_hand, session if talk_hand else None, told))
         DB.execute("UPDATE needs SET awaits=?, awaits_told=?, awaits_asked=NULL, later_until=NULL, later_by=NULL "
                    "WHERE id=?", (t0 if waits else None, told if waits or marked else None, need["id"]))
     return {"need": need["id"], "talk": need_talk(need["id"])}
 
 
-def need_answer_ways(need):
+def need_reply_call(nid, entry):
+    """discuss_need's call that answers message `entry` of the owner's under card N-<nid>, as each text of the hub
+    writes it. None: no message."""
+    return f'discuss_need(need="N-{nid}"' + (f", reply_to={entry}" if entry is not None else "") + ", text=...)"
+
+
+def talk_turn(nid):
+    """The owner's messages under card N-<nid> with no line of its agent's after them, as rows of need_talk, the newest
+    first: one turn, whose newest message waits for the reply. read_rows only."""
+    return read_rows("SELECT * FROM need_talk WHERE need=? AND id>COALESCE((SELECT MAX(id) FROM need_talk WHERE "
+                     "need=? AND who!='owner'), 0) ORDER BY id DESC", (nid, nid))
+
+
+def talk_told(need, row):
+    """The hub's line to the agent about message `row` of the owner's, the newest one under card `need`: events.id, or
+    None. Its row keeps it (told); for a row from before that column, or from an older hub, its card's wait does."""
+    return row["told"] if row["told"] is not None else need["awaits_told"]
+
+
+def line_read(told):
+    """Whether the agent read the hub's line `told` (events.id). read_row only."""
+    return told is not None and read_row("SELECT 1 FROM events WHERE id=? AND read_at>0", (told,)) is not None
+
+
+def need_answer_ways(need, entry=None):
     """The calls that answer the owner's message under a manager's card (owner API 1.316), each (in full, in short),
     and only the calls that this card takes, so that the hub never names a call that it then refuses: a reply under
     the card; the card raised again where raise_needs_you takes its place; a new plan of team changes, whose card takes
     a team card's place; a close with withdraw_need, which refuses a card that takes a question to the owner. That
-    question's answer is no way: it closes the card with no word to the owner (question_needs_close)."""
+    question's answer is no way: it closes the card with no word to the owner (question_needs_close). entry: the
+    message's number (need_talk.id), which the reply names."""
     nid = need["id"]
-    ways = [(f"reply under the card with discuss_need(need=\"N-{nid}\", text=...), in plain words and in a few "
-             f"sentences, when the request stays as it is", "reply there with discuss_need")]
+    ways = [(f"reply under the card with {need_reply_call(nid, entry)}, in plain words and in a few sentences, when "
+             f"the request stays as it is",
+             "reply there with discuss_need" + (f" and reply_to={entry}" if entry is not None else ""))]
     if need_replaceable(need):      # the new card takes the question along only when the raise names it again
         ids = need_question_ids(need)
         ways.append((f"raise it again with {need_replace_call(need)} when its words or options change",
@@ -2224,10 +2257,10 @@ def need_ways_said(ways):
     return ways[0] if len(ways) == 1 else ", ".join(ways[:-1]) + " or " + ways[-1]
 
 
-def need_wait_ways(need):
+def need_wait_ways(need, entry=None):
     """The calls that answer the owner's message under a card that waits for its manager (owner API 1.316), as the
-    sentences of the hub's line under that message and of its ask (need_answer_ways)."""
-    ways = [way for way, _ in need_answer_ways(need)]
+    sentences of the hub's line under that message and of its ask (need_answer_ways, also for entry)."""
+    ways = [way for way, _ in need_answer_ways(need, entry)]
     said = (f"Answer the owner this way: {ways[0]}." if len(ways) == 1 else
             f"Answer the owner in one of {'two' if len(ways) == 2 else 'three'} ways: " + "; ".join(ways[:-1]) +
             "; or " + ways[-1] + ".")
@@ -2276,11 +2309,78 @@ def need_replaceable(need):
     return True
 
 
+def need_stands(need):
+    """The card on which the talk of card `need` stands now: the last of the cards that took its place (replaced_by), or
+    the card itself. read_row only."""
+    seen = set()
+    while need["replaced_by"] is not None and need["id"] not in seen:
+        seen.add(need["id"])
+        taker = read_row("SELECT * FROM needs WHERE id=?", (need["replaced_by"],))
+        if taker is None:
+            break
+        need = taker
+    return need
+
+
+def need_reply_sent(need, named=""):
+    """discuss_need's answer: the reply is under card `need`. named: the reply's number and its message's, for a call
+    that named the message; a session that named none reads the words of before reply_to. The answer to a marked card
+    never comes to the answer session that raised it (need_talk_said says the same)."""
+    answer = "goes to the colleague's task by itself" if need_marked(need) else "comes as its own message"
+    return (f"Your reply is under N-{need['id']} on the owner's card{named}. Their next message there comes to you, "
+            f"and their answer to the item {answer}.{need_again(need)}")
+
+
+def reply_stale(agent, need, last):
+    """The refusal of a reply to another message than `last`, the one that waits under open card `need`: it names that
+    one and quotes it, so that the agent can answer it at once. An earlier number, another card's and an unknown one
+    get the same words. A session that a person's message drives reads no words of the owner's; the answer session of
+    a person's question does, as the messages under its card come to it. read_row only."""
+    if contact_session(agent) and answer_session(agent) is None:
+        return ToolError(f"reply_target_stale: nothing was sent. Another message of the owner's waits under "
+                         f"N-{need['id']}, and this session does not read it.")
+    words = " ".join(last["text"].split())
+    cut = f" (its first {NEED_ASK_QUOTE} characters)" if len(words) > NEED_ASK_QUOTE else ""
+    whose = f".{NEED_TALK_NOT_HIS}" if not talk_his(last["hand"]) else "."
+    return ToolError(f"reply_target_stale: nothing was sent. The message that waits for your reply is {last['id']}, "
+                     f"under N-{need['id']}: \"{cut_whole(words, NEED_ASK_QUOTE).rstrip()}\"{cut}{whose} Answer that "
+                     f"one: {need_reply_call(need['id'], last['id'])}.")
+
+
+def reply_target(agent, need, to):
+    """The message of the owner's that a reply under open card `need` answers: the number that the reply's row keeps.
+    Inside the caller's write and before it changes anything: a reply to any other message raises ToolError, so it ends
+    no wait, takes no turn of a newer message and rings nothing. to: the reply's reply_to, or None from a session that
+    names no message, whose reply counts only for a newest message that its agent has read. A message with no line on
+    record (talk_told) takes such a reply as before, and the reply's row keeps no number.
+
+    The fault of 25 December 2026: a reply took whichever message was the newest, so one that came late, after its own
+    message's wait had ended, stood under his next message as its answer and ended that message's wait."""
+    in_transaction("reply_target")
+    nid = need["id"]
+    # **One reply, and the next only after his next message** (the area's word of 20 November 2026): a reply needs
+    # a message of theirs after the last reply, so no loop of replies rings their phone again and again
+    turn = talk_turn(nid)
+    if not turn:
+        again = (f", or raise the item again with raise_needs_you(replaces=\"N-{nid}\")" if need_replaceable(need) else
+                 "")
+        raise ToolError(f"N-{nid} has no new message of the owner's to reply to: you reply once, and again only "
+                        f"after they write again under the card. Wait for their next message there{again}.")
+    told = talk_told(need, turn[0])
+    if to is None and told is None:
+        return None
+    if to != turn[0]["id"] and (to is not None or not line_read(told)):
+        raise reply_stale(agent, need, turn[0])
+    return turn[0]["id"]
+
+
 def t_discuss_need(agent, a):
     """discuss_need (the manager; owner feature need_clarify): one reply under one of its open cards, where the owner
     asked about it (Needs clarification). The card shows it in his talk with the manager, his phone rings with it
     (ping_reply), and the item stays open until he answers it. The reply ends the card's wait for the manager
-    (awaits, owner API 1.316): the card shows the same request again, with the reply."""
+    (awaits, owner API 1.316): the card shows the same request again, with the reply. reply_to: the number of the
+    message that it answers (reply_target). The same reply to the same message again is one reply: the call says where
+    it stands and does nothing more, also after the hub started again, or the card was replaced or answered."""
     nid = parse_id(a.get("need"), "Needs-you item")
     text = str(a.get("text") or "").strip()
     if not text or len(text) > NEED_TALK_CHARS:
@@ -2293,6 +2393,10 @@ def t_discuss_need(agent, a):
     if secret:
         raise ToolError(secret.replace("Not raised: this item asks", "Not sent: this reply asks")
                         .replace("If this item", "If this reply"))
+    to = a.get("reply_to")
+    if to is not None and (type(to) is not int or not 0 < to < 2 ** 63):
+        raise ToolError("reply_to is the number of the owner's message that you answer, as the hub's line under that "
+                        "message gives it.")
     guard(agent, text)
     with LOCK:
         need = q1("SELECT * FROM needs WHERE id=?", (nid,))
@@ -2303,7 +2407,17 @@ def t_discuss_need(agent, a):
             raise ToolError(f"There is no Needs-you item N-{nid}.")
         if need["by"] != agent:
             raise ToolError(f"N-{nid} is {need['by']}'s: you reply only under a card that you raised.")
+        stands = need_stands(need)      # the card where its talk stands now, when another one took its place
+        sent = read_row("SELECT id FROM need_talk WHERE need=? AND reply_to=? AND who=? AND text=?",
+                        (stands["id"], to, agent, text)) if to is not None else None
+        if sent:                        # it is there: no second row, and his phone rings no more
+            return (f"Your reply is under N-{stands['id']} on the owner's card already, as message {sent['id']} to "
+                    f"their message {to}. Nothing was sent again.")
         if need["answer"] is not None:
+            waits = to is not None and stands["by"] == agent and not need_unclarified(stands)   # it takes a reply
+            turn = talk_turn(stands["id"]) if waits else []
+            if turn:
+                raise reply_stale(agent, stands, turn[0])
             raise ToolError(f"N-{nid} is answered already: {clip(need['answer'], 200)}")
         why = need_unclarified(need)
         if why:
@@ -2313,23 +2427,16 @@ def t_discuss_need(agent, a):
         refused = sign_in_why_refusal(text, "Under a card of a sign-in, text") if need["sign_in_agent"] else None
         if refused:
             raise ToolError(refused)
-        # **One reply, and the next only after his next message** (the area's word of 20 November 2026): a reply needs
-        # a message of theirs after the last reply, so no loop of replies rings their phone again and again
-        last = q1("SELECT who FROM need_talk WHERE need=? ORDER BY id DESC LIMIT 1", (nid,))
-        if not last or last["who"] != "owner":
-            again = f", or raise the item again with raise_needs_you(replaces=\"N-{nid}\")" if need_replaceable(need) else ""
-            raise ToolError(f"N-{nid} has no new message of the owner's to reply to: you reply once, and again only "
-                            f"after they write again under the card. Wait for their next message there{again}.")
         with transaction():     # the reply ends the card's wait for it (owner API 1.316)
-            talk = DB.execute("INSERT INTO need_talk(need, ts, who, text) VALUES(?,?,?,?)",
-                              (nid, now(), agent, text)).lastrowid
+            target = reply_target(agent, need, to)
+            talk = DB.execute("INSERT INTO need_talk(id, need, ts, who, text, reply_to) VALUES(?,?,?,?,?,?)",
+                              (unused_id("need_talk"), nid, now(), agent, text, target)).lastrowid
             DB.execute("UPDATE needs SET awaits=NULL, awaits_told=NULL, awaits_asked=NULL, later_until=NULL, "
                        "later_by=NULL WHERE id=?", (nid,))
-        again = need_again(need)
+        said = need_reply_sent(need, f", as message {talk} to their message {to}" if to is not None else "")
     emit("owner", "notify", f"{shown_role(agent)} replied about: {need['title']}")
     ping_reply(talk)                    # his phone rings with the reply, which has no buttons (owner feature push)
-    return (f"Your reply is under N-{nid} on the owner's card. Their next message there comes to you, and their answer "
-            f"to the item comes as its own message.{again}")
+    return said
 
 
 NEEDS_AWAITING = "SELECT * FROM needs WHERE answer IS NULL AND awaits IS NOT NULL ORDER BY id"   # need_wait_sweep's
@@ -2369,13 +2476,14 @@ def need_wait_sweep(t0):
             filed, about = filed_about(mgr, "say", None)
             # his newest words there, quoted, and whose they are (need_talk.hand): a session that started again since
             # has them nowhere else, as no tool of the manager's reads a card's talk
-            said = read_row("SELECT text, hand FROM need_talk WHERE need=? AND who='owner' ORDER BY id DESC LIMIT 1",
-                            (r["id"],))
+            said = read_row("SELECT id, text, hand FROM need_talk WHERE need=? AND who='owner' ORDER BY id DESC "
+                            "LIMIT 1", (r["id"],))
             quoted = (f" Their newest words there, quoted: \"{clip(said['text'], NEED_ASK_QUOTE)}\"." +
                       (NEED_TALK_NOT_HIS if not talk_his(said["hand"]) else "")) if said else ""
+            ways = need_wait_ways(r, said["id"] if said else None)
             text = (f"[hub] The owner's words under Needs-you N-{r['id']} ({r['title']}) have no answer from you yet, "
-                    f"and its card waits for one.{quoted} {need_wait_ways(r)} If your next turn ends with none of "
-                    f"these, the card stops waiting for you, and a later second look names it.")
+                    f"and its card waits for one.{quoted} {ways} If your next turn ends with none of these, the card "
+                    f"stops waiting for you, and a later second look names it.")
             with transaction():
                 ask = DB.execute(*event_row(mgr, "say", filed, text, t0, "{}", about)).lastrowid
                 DB.execute("UPDATE needs SET awaits_asked=? WHERE id=?", (ask, r["id"]))
@@ -2552,15 +2660,15 @@ def need_look_hints(r):
     hints, spec = [], need_secret(r)
     # owner API 1.316: his message under the card since its raise is still the newest word there (a wait that the
     # manager left with no answer ends at its second turn, need_wait_sweep, and the next look names the card)
-    said = read_row("SELECT who, ts, text, hand FROM need_talk WHERE need=? ORDER BY id DESC LIMIT 1", (r["id"],))
-    if said and said["who"] == "owner" and said["ts"] >= (r["raised"] or 0):
+    said = next(iter(talk_turn(r["id"])), None)
+    if said and said["ts"] >= (r["raised"] or 0):
         # his words, quoted, and whose they are (need_talk.hand): the manager has no tool that reads a card's talk
         words = NEED_TALK_NOT_HIS.strip().rstrip(".")
         mark = "" if talk_his(said["hand"]) else "; " + words[0].lower() + words[1:]
         hint = (f"the owner's words under it have no reply (quoted: \"{clip(said['text'], NEED_LOOK_QUOTE)}\""
                 f"{mark})")
         if need_unclarified(r) is None:
-            hint += ": " + need_ways_said([way for _, way in need_answer_ways(r)])
+            hint += ": " + need_ways_said([way for _, way in need_answer_ways(r, said["id"])])
             if r["question"]:
                 hint += (f", as answering {need_questions_said(need_question_ids(r))} closes the card with no word to "
                          f"them")

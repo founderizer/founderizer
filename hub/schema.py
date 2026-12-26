@@ -598,7 +598,11 @@ def migrate(schema_stepped=False):
         # a new version. Owner API 1.332 (message_hands): the AI session that the message names (X-Fleet-Session) with
         # that hand, else null; a talk entry gives the apps its hand and the session's runtime (need_talk_entry), never
         # the session's id
-        "need_talk": {"hand": "TEXT", "session": "TEXT"},
+        # 25 December 2026, each reply is tied to the message that it answers. told: on a message of the owner's, its
+        # line to the agent (events.id), so that a reply that names no message counts only once that line was read.
+        # reply_to: on an agent's reply, the message that it answers (need_talk.id). Both are null on a row from before
+        # them, or that an older hub wrote (talk_told)
+        "need_talk": {"hand": "TEXT", "session": "TEXT", "told": "INTEGER", "reply_to": "INTEGER"},
         "owner_reports": {"agent": "TEXT NOT NULL DEFAULT 'manager'", "in_reply_to": "TEXT",
                           "pushed": "INTEGER NOT NULL DEFAULT 0",      # chat apps round 2: message_owner
                           # 10 November 2026: the request id of the owner's message from the app whose turn this

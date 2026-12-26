@@ -2790,7 +2790,10 @@ ID_FLOOR_TABLES = ("conversations", "conversation_messages", "needs", "tasks", "
                    # chat, to A (29 November 2026). The sweep raises the floor before its delete (id_floor_rows), and
                    # a person's removal raises the floor of each of these tables before its deletes (its own loop in
                    # person_remove). A number that an older hub set free comes from the log (settle_attachment_numbers)
-                   "attachments")
+                   "attachments",
+                   # a message under a Needs-you card: the hub's line about it gives its number, and the reply names it
+                   # (discuss_need's reply_to), so a number that came back would be another message (25 December 2026)
+                   "need_talk")
 TASK_FOLDER = re.compile(r"outputs/T-([0-9]+)")
 
 

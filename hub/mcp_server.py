@@ -1102,11 +1102,11 @@ TOOLS = [
        ["need", "why"])),
     ("manager", "discuss_need", t_discuss_need,
      "Reply under one of your open Needs-you cards where the owner asked about it (Needs clarification): the reply "
-     "shows there and rings their phone, and the item stays open until they answer it. Reply once, and again only "
-     "after their next message there: what they asked, in a few plain sentences with the facts that they need, no "
-     "codes. When the talk changes the item's options or words, raise it again with raise_needs_you replaces, where "
-     "the hub's line under their message names it.",
+     "shows there and rings their phone, and the item stays open until they answer it. One reply to each message of "
+     "theirs, and only to the newest: what they asked, in a few plain sentences with the facts that they need, no "
+     "codes. When the talk changes its options or words, raise it again as the hub's line under their message says.",
      S({"need": {"type": "string", "description": "The item, for example N-12."},
+        "reply_to": {"type": "integer", "description": "The number of their message, from the hub's line under it"},
         "text": {"type": "string", "description": f"Your reply, at most {NEED_TALK_CHARS} characters."}},
        ["need", "text"])),
     ("manager", "door_rollout", t_door_rollout,

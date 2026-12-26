@@ -4453,8 +4453,15 @@ class ShellOffQuestion(Apart):
         self.assertIsNone(hub.q1("SELECT 1 FROM events WHERE agent='lead1' AND kind='stop' AND task=? AND helper_ack "
                                  "IS NULL", (laid,)))       # (that window's stop ends no later one)
         lhere = self.at(laid)
-        self.assertIn("mintword", self.ok("read_messages", lhere, agent="lead1"))
-        self.ok("discuss_need", lhere, agent="lead1", need=f"N-{lcard['id']}", text="Half is what the shop gives.")
+        number = hub.q1("SELECT MAX(id) n FROM need_talk")["n"]     # the reply names his message (need_talk.id)
+        said = self.ok("read_messages", lhere, agent="lead1")
+        self.assertIn("mintword", said)
+        self.assertIn(f'discuss_need(need="N-{lcard["id"]}", reply_to={number}, text=...)', said)
+        self.assertEqual(self.ok("discuss_need", lhere, agent="lead1", need=f"N-{lcard['id']}",
+                                 text="Half is what the shop gives."),
+                         f"Your reply is under N-{lcard['id']} on the owner's card. Their next message there comes to "
+                         f"you, and their answer to the item goes to the colleague's task by itself.")
+        self.assertEqual(hub.q1("SELECT who, reply_to FROM need_talk ORDER BY id DESC")[:], ("lead1", number))
         attempt = self.task(laid)["attempt"]
 
         def rest(turns, at):            # the session's stored turn end, as its helper reports it
@@ -4466,6 +4473,13 @@ class ShellOffQuestion(Apart):
         code, receipt = self.request(f"/ui/needs/{lcard['id']}/talk", self.command(text="And the whole price?"))
         self.assertEqual(code, 200, receipt)
         self.assertIsNotNone(rest(1, hub.now() - 1))        # the same rest, at the next tick: decided already
+        # the messages under its card come to this session, so a refusal of its reply names and quotes the one that
+        # waits, also as the session is a person's (reply_stale)
+        self.assertTrue(hub.contact_session("lead1", lhere))
+        text, error = hub.call_tool("lead1", "discuss_need", {"need": f"N-{lcard['id']}", "text": "Half."}, lhere)
+        self.assertTrue(error, text)
+        self.assertRegex(text, r"^reply_target_stale: nothing was sent\. The message that waits for your reply is "
+                               rf"[0-9]+, under N-{lcard['id']}: \"And the whole price\?\"\. Answer that one: ")
         told = hub.q1("SELECT awaits_told FROM needs WHERE id=?", (lcard["id"],))["awaits_told"]
         read = hub.now() + 2
         hub.q("UPDATE events SET read_at=? WHERE id=?", (read, told))

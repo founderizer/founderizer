@@ -67,6 +67,10 @@ class NeedsCase(OwnerAPI):
     def row(self, nid=1):
         return hub.q1("SELECT * FROM needs WHERE id=?", (nid,))
 
+    def said(self, nid=1):
+        """The number of the owner's newest message under the card, by which a reply names it (need_talk.id)."""
+        return hub.q1("SELECT MAX(id) n FROM need_talk WHERE need=? AND who='owner'", (nid,))["n"]
+
     def item(self, nid=1):
         """The item as /ui/state gives it."""
         code, state = self.request()
@@ -711,7 +715,7 @@ class Talk(NeedsCase):
         self.assertIsNone(self.row()["answer"])
         said = hub.t_read_messages("manager", {})
         self.assertIn("[owner] About Needs-you N-1 (Which name?), before answering it: Which one costs less?", said)
-        self.assertIn('discuss_need(need="N-1", text=...)', said)
+        self.assertIn(f'discuss_need(need="N-1", reply_to={self.said()}, text=...)', said)
         self.assertIn('raise_needs_you(replaces="N-1")', said)
         with mock.patch.object(hub, "ping_reply") as ping:
             out = hub.t_discuss_need("manager", {"need": "N-1", "text": "Harbour costs 4 euros less a month."})
@@ -780,11 +784,12 @@ class Talk(NeedsCase):
             hub.t_discuss_need("manager", {"need": "N-1", "text": "Before you ask: Harbour costs less."})
         self.assertEqual(self.request("/ui/needs/1/talk", self.command(text="Which one costs less?"))[0], 200)
         with mock.patch.object(hub, "ping_reply") as ping:
+            hub.t_read_messages("manager", {})
             hub.t_discuss_need("manager", {"need": "N-1", "text": "Harbour, by 4 euros a month."})
             with self.assertRaisesRegex(hub.ToolError, "Wait for their next message there"):
                 hub.t_discuss_need("manager", {"need": "N-1", "text": "Also, Harbour is closer."})
             self.assertEqual(self.request("/ui/needs/1/talk", self.command(text="And the setup?"))[0], 200)
-            hub.t_discuss_need("manager", {"need": "N-1", "text": "One hour for both."})
+            hub.t_discuss_need("manager", {"need": "N-1", "reply_to": self.said(), "text": "One hour for both."})
         self.assertEqual(ping.call_count, 2)
         self.assertEqual([t["who"] for t in self.item()["talk"]], ["owner", "manager", "owner", "manager"])
 
@@ -803,9 +808,11 @@ class Talk(NeedsCase):
         self.assertEqual(self.request("/ui/needs/1/talk", self.command(text="Which one costs less?"))[0], 200)
         self.assertEqual(self.item()["awaits"], hub.need_talk(1)[0]["ts"])
         said = hub.t_read_messages("manager", {})
-        self.assertIn("(The hub: the item stays open, and its card waits for your answer. Answer the owner in one of "
-                      "three ways: reply under the card with discuss_need(need=\"N-1\", text=...), in plain words "
-                      "and in a few sentences, when the request stays as it is; raise it again with "
+        self.assertIn(f"(The hub: this is message {self.said()} under the card; the item stays open, and its card "
+                      "waits for your answer. Answer the owner in one of "
+                      f"three ways: reply under the card with discuss_need(need=\"N-1\", reply_to={self.said()}, "
+                      "text=...), in plain words and in a few sentences, when the request stays as it is; raise it "
+                      "again with "
                       "raise_needs_you(replaces=\"N-1\") when its words or options change; or close it with "
                       "withdraw_need(need=\"N-1\", why=...) when nothing in it is needed now, and the owner reads why "
                       "under the card. Their answer to the item comes as its own message.)", said)
@@ -823,11 +830,13 @@ class Talk(NeedsCase):
         hub.need_wait_sweep(hub.now())
         hub.need_wait_sweep(hub.now())
         # his words quoted, as no tool of the manager's reads a card's talk (the area's reader)
-        ask = ("[hub] The owner's words under Needs-you N-1 (Which name?) have no answer from you yet, and its card "
-               "waits for one. Their newest words there, quoted: \"{}\".{} " + hub.need_wait_ways(self.row()) +
-               " If your next turn ends with none of these, the card stops waiting for you, and a later second look "
-               "names it.")
-        self.assertEqual(asks(), [ask.format("And the setup?", "")])        # once
+        ask = lambda entry, words, whose: (
+            f"[hub] The owner's words under Needs-you N-1 (Which name?) have no answer from you yet, and its card "
+            f"waits for one. Their newest words there, quoted: \"{words}\".{whose} "
+            f"{hub.need_wait_ways(self.row(), entry)} If your next turn ends with none of these, the card stops "
+            f"waiting for you, and a later second look names it.")
+        setup = self.said()
+        self.assertEqual(asks(), [ask(setup, "And the setup?", "")])        # once
         # a message of his while the ask waits makes a wait of its own, with its own ask: bug, the old ask ends the new
         # wait at the next turn end with no word to the manager. An AI session wrote this one, and both the ask and the
         # look say that its words are not the owner's (need_talk.hand): bug, the hub's line calls them the owner's
@@ -836,8 +845,8 @@ class Talk(NeedsCase):
         hub.t_read_messages("manager", {})
         hub.kv_set("turn_ended:manager", hub.now())
         hub.need_wait_sweep(hub.now())
-        self.assertEqual(asks(), [ask.format("And the setup?", ""), ask.format("And who sets it up?",
-                                                                                 hub.NEED_TALK_NOT_HIS)])
+        self.assertEqual(asks(), [ask(setup, "And the setup?", ""),
+                                  ask(self.said(), "And who sets it up?", hub.NEED_TALK_NOT_HIS)])
         self.assertIsNotNone(self.item()["awaits"])
         hub.t_read_messages("manager", {})
         hub.need_wait_sweep(hub.now())
@@ -854,8 +863,8 @@ class Talk(NeedsCase):
         mark = hub.NEED_TALK_NOT_HIS.strip().rstrip(".")
         mark = mark[0].lower() + mark[1:]
         self.assertIn(f'- N-1 "Which name?", yours, open 0 hours: the owner\'s words under it have no reply (quoted: '
-                      f'"And who sets it up?"; {mark}): reply there with discuss_need, raise it again with '
-                      f'raise_needs_you replaces or close it with withdraw_need.', looks()[0])
+                      f'"And who sets it up?"; {mark}): reply there with discuss_need and reply_to={self.said()}, '
+                      f'raise it again with raise_needs_you replaces or close it with withdraw_need.', looks()[0])
         hub.need_look_sweep(t0 + 120)
         self.assertEqual(len(looks()), 1)                       # once, then at its own time
         # a reply after the hub's ask ends the wait for good: bug, the ask that stays makes the next look name an
@@ -897,8 +906,8 @@ class Talk(NeedsCase):
                 self.assertEqual(self.request(f"/ui/needs/{nid}/talk", self.command(text="Why now?"))[0], 200)
                 self.assertIsNone(self.item(nid)["awaits"])
                 said = hub.t_read_messages("manager", {})
-                self.assertIn(f'discuss_need(need="N-{nid}", text=...), in plain words and in a few sentences. Their '
-                              f'answer to the item comes as its own message.)', said)        # the line as before
+                self.assertIn(f'discuss_need(need="N-{nid}", reply_to={self.said(nid)}, text=...), in plain words and '
+                              f'in a few sentences. Their answer to the item comes as its own message.)', said)
                 self.assertNotIn(f'withdraw_need(need="N-{nid}"', said)
         # a manager at a usage limit: his message goes to it as before, and the card does not wait
         hub.q("INSERT INTO agent_limits(agent,since,until,reset_known) VALUES('manager',?,?,1)",
@@ -906,7 +915,8 @@ class Talk(NeedsCase):
         self.raise_item(title="Which day?", options=["Monday", "Friday"])
         self.assertEqual(self.request("/ui/needs/7/talk", self.command(text="Why Monday?"))[0], 200)
         self.assertIsNone(self.item(7)["awaits"])
-        self.assertIn("(The hub: the item stays open. Reply under the card with discuss_need(need=\"N-7\", text=...)",
+        self.assertIn(f"(The hub: this is message {self.said(7)} under the card; the item stays open. Reply under the "
+                      f"card with discuss_need(need=\"N-7\", reply_to={self.said(7)}, text=...)",
                       hub.t_read_messages("manager", {}))
 
     def test_an_ai_sessions_message_from_before_the_hand_keeps_its_mark(self):
@@ -967,26 +977,32 @@ class Talk(NeedsCase):
         hub.q("INSERT INTO needs(id,title,why,todo,raised,by,question) VALUES(3,'Which export?','Dev asks.','Answer',?,"
               "'manager',?)", (t0, qid))
         ways = {1: ("Answer the owner in one of two ways: reply under the card with discuss_need(need=\"N-1\", "
-                    "text=...), in plain words and in a few sentences, when the request stays as it is; or close it "
-                    "with withdraw_need(need=\"N-1\", why=...) when nothing in it is needed now, and the owner reads why "
-                    "under the card.", "reply there with discuss_need or close it with withdraw_need"),
+                    "{to}text=...), in plain words and in a few sentences, when the request stays as it is; or close "
+                    "it with withdraw_need(need=\"N-1\", why=...) when nothing in it is needed now, and the owner "
+                    "reads why under the card.",
+                    "reply there with discuss_need{and_to} or close it with withdraw_need"),
                 2: ("Answer the owner in one of three ways: reply under the card with discuss_need(need=\"N-2\", "
-                    "text=...), in plain words and in a few sentences, when the request stays as it is; make a new "
+                    "{to}text=...), in plain words and in a few sentences, when the request stays as it is; make a new "
                     "plan with change_team when its changes change: a new card of a plan takes this one's place; or "
                     "close it with withdraw_need(need=\"N-2\", why=...) when nothing in it is needed now, and the "
                     "owner reads why under the card.",
-                    "reply there with discuss_need, make a new plan with change_team or close it with withdraw_need"),
+                    "reply there with discuss_need{and_to}, make a new plan with change_team or close it with "
+                    "withdraw_need"),
                 3: ("Answer the owner in one of two ways: reply under the card with discuss_need(need=\"N-3\", "
-                    "text=...), in plain words and in a few sentences, when the request stays as it is; or raise it "
-                    f"again with raise_needs_you(replaces=\"N-3\", question_id=\"Q-{qid}\") when its words or options "
-                    f"change. Answering Q-{qid} closes the card with no word to the owner: reply under it first.",
-                    f"reply there with discuss_need or raise it again with raise_needs_you replaces and question_id, "
-                    f"as answering Q-{qid} closes the card with no word to them")}
+                    "{to}text=...), in plain words and in a few sentences, when the request stays as it is; or raise "
+                    f"it again with raise_needs_you(replaces=\"N-3\", question_id=\"Q-{qid}\") when its words or "
+                    f"options change. Answering Q-{qid} closes the card with no word to the owner: reply under it "
+                    "first.",
+                    "reply there with discuss_need{and_to} or raise it again with raise_needs_you replaces and "
+                    f"question_id, as answering Q-{qid} closes the card with no word to them")}
         for nid, (line, look) in ways.items():
             with self.subTest(waits=nid):
                 self.assertEqual(self.request(f"/ui/needs/{nid}/talk", self.command(text="Why now?"))[0], 200)
                 self.assertIsNotNone(self.item(nid)["awaits"])
                 said = hub.t_read_messages("manager", {})
+                to = self.said(nid)
+                line = line.replace("{to}", f"reply_to={to}, ")
+                look = look.replace("{and_to}", f" and reply_to={to}")
                 self.assertIn(f"its card waits for your answer. {line} Their answer", said)
                 self.assertEqual(hub.need_look_hints(self.row(nid))[0],
                                  f'the owner\'s words under it have no reply (quoted: "Why now?"): {look}')

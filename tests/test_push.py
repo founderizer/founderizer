@@ -431,6 +431,7 @@ class Sender(PushCase):
         self.sent()
         self.assertIn("options", self.opened(self.side.got[0]["body"]["payload"]))     # the card's own ring
         hub.need_talk_said({"need": nid, "text": "Which one costs less?"})
+        hub.t_read_messages("manager", {})
         hub.t_discuss_need("manager", {"need": f"N-{nid}", "text": "Not this year: nothing is paid until March."})
         ping = self.sent()
         got = self.side.got[1]["body"]
@@ -458,6 +459,7 @@ class Sender(PushCase):
             self.assertNotIn("0123456789abcdef", json.dumps({k: v for k, v in payload.items() if k != "sealed"}))
         self.assertNotIn("sealed", hub.ping_payload(need, "test-generation"))     # a phone with no key: no part
         hub.need_talk_said({"need": nid, "text": "Which one costs less?"})
+        hub.t_read_messages("manager", {})
         hub.t_discuss_need("manager", {"need": f"N-{nid}", "text": "Not this year: nothing is paid until March."})
         self.sent()
         self.assertEqual(self.opened(self.side.got[1]["body"]["payload"])["hub"], "0123456789abcdef")
@@ -506,6 +508,7 @@ class Sender(PushCase):
         later = self.raise_item("Renew the domain?")
         self.sent()
         hub.need_talk_said({"need": later, "text": "For how long?"})
+        hub.t_read_messages("manager", {})
         hub.t_discuss_need("manager", {"need": f"N-{later}", "text": "One year, as before."})
         hub.t_withdraw_need("manager", {"need": f"N-{later}", "why": "The domain renews by itself."})
         self.assertEqual(self.sent()["state"], "skipped")       # the reply's ring: its card closed with no word to him

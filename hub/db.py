@@ -297,7 +297,8 @@ CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY, agent TEXT, tool TEXT, 
 CREATE TABLE IF NOT EXISTS needs(id INTEGER PRIMARY KEY, title TEXT, why TEXT, todo TEXT, raised REAL,
   by TEXT, answer TEXT, answered REAL);
 -- owner feature need_talk: the owner's questions on one Needs-you item and the manager's replies, before the answer.
--- request_id is the owner's, so a resent question is one row.
+-- request_id is the owner's, so a resent question is one row. id is the number by which a reply names the owner's
+-- message (reply_target), so none is given twice: unused_id("need_talk").
 CREATE TABLE IF NOT EXISTS need_talk(id INTEGER PRIMARY KEY, need INTEGER NOT NULL, ts REAL NOT NULL,
   who TEXT NOT NULL, text TEXT NOT NULL, request_id TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, agent TEXT, kind TEXT, task INTEGER, text TEXT,

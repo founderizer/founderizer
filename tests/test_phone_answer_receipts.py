@@ -417,6 +417,7 @@ class Receipts(test_push.PushCase):
         with hub.LOCK:
             hub.kv_set("db_id", "test-generation")
         hub.need_talk_said({"need": self.nid, "text": "Which one costs less?"})
+        hub.t_read_messages("manager", {})
         hub.t_discuss_need("manager", {"need": f"N-{self.nid}", "text": "Harbour costs less."})
         reply = self.ping()
         self.assertNotIn("options", reply)

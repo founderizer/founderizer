@@ -226,6 +226,7 @@ class Talk(Receipts):
                                                    "db": "test-generation", "text": text}, client, query)
 
     def reply(self, nid, text):
+        hub.t_read_messages("manager", {})      # a reply that names no message answers only one that its agent has read
         with patch.object(hub, "ping_reply", lambda _reply: None):
             hub.t_discuss_need("manager", {"need": f"N-{nid}", "text": text})
 

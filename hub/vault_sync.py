@@ -1516,9 +1516,9 @@ def t_request_secret(agent, a):
                     clarify = DB.execute("SELECT hand, session FROM ui_requests WHERE need_id=? AND kind='answer' AND "
                                          "text=? ORDER BY rowid DESC LIMIT 1", (old["id"], old["answer"])).fetchone()
                     talk_hand = clarify["hand"] if clarify and not owner_force(clarify["hand"]) else None
-                    DB.execute("INSERT INTO need_talk(need, ts, who, text, hand, session) VALUES(?,?,?,?,?,?)",
-                               (nid, (need_secret(old) or {}).get("clarified") or now(), "owner", old["answer"],
-                                talk_hand, clarify["session"] if talk_hand else None))
+                    DB.execute("INSERT INTO need_talk(id, need, ts, who, text, hand, session) VALUES(?,?,?,?,?,?,?)",
+                               (unused_id("need_talk"), nid, (need_secret(old) or {}).get("clarified") or now(),
+                                "owner", old["answer"], talk_hand, clarify["session"] if talk_hand else None))
     if tid:
         secret_parked(tid, nid)
     emit("owner", "notify", f"Needs you: {title}")
@@ -2254,6 +2254,7 @@ def secret_waits_end(task_id):
             took = DB.execute("SELECT id, answer FROM needs WHERE replaced_by=?", (r["id"],)).fetchone()
             DB.execute("UPDATE needs SET replaced_by=NULL WHERE replaced_by=?", (r["id"],))
             if took:
+                id_floor_rows("need_talk")      # the number of a message that goes is never given again
                 DB.execute("DELETE FROM need_talk WHERE need=? AND who='owner' AND text=?", (r["id"], took["answer"]))
                 DB.execute("UPDATE need_talk SET need=? WHERE need=?", (took["id"], r["id"]))
             DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
@@ -2319,6 +2320,7 @@ def settle_key_takes():
                         secret_same(spec, asks.get("kind"), asks.get("env"), asks.get("site") or ""):
                     continue
                 DB.execute("UPDATE needs SET replaced_by=NULL WHERE id=?", (old["id"],))
+                id_floor_rows("need_talk")
                 DB.execute("DELETE FROM need_talk WHERE need=? AND who='owner' AND text=?",
                            (taker["id"], old["answer"]))
                 log_row("hub", f"N-{old['id']} shows again, and N-{taker['id']}, a request for another thing that took "
@@ -2386,6 +2388,7 @@ def settle_key_words():
         with transaction():
             if read_row("SELECT v FROM kv WHERE k=?", (KEY_WORDS_SETTLED,)) is not None:
                 return
+            id_floor_rows("need_talk")
             once = DB.execute("DELETE FROM need_talk WHERE id IN (SELECT t.id FROM need_talk t JOIN needs n ON "
                               "n.id=t.need WHERE n.kind='secret' AND n.replaced_by IS NULL AND n.answer IS NOT NULL "
                               "AND json_extract(n.secret, '$.clarified') IS NOT NULL AND t.who='owner' AND "
