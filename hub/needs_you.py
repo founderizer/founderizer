@@ -1619,15 +1619,18 @@ def chat_waited(name):
     """The owner's newest row in ui_requests that this agent's chat waits on, {request_id, created}, or None: the rule
     of chat_waits_since without the end of a stop. The row is the newest that the line "Thinking" waits on
     (chat_waited_kinds: of kind message, and for the manager his answer to a Needs-you item too), no report of the
-    agent names it, and the agent has written no report without a name at or after it. A report that the agent wrote
-    first (pushed, message_owner) is no reply."""
+    agent names it, and the agent has written no applicable unlinked report at or after it. A worker's or lead's
+    sentence before a task applies only to its own message (turn_word). The manager can take the oldest turn
+    without naming a message. Keep the time rule for the manager and for reports without a turn. A report that
+    the agent wrote first (pushed, message_owner) is no reply."""
     asked = q1(f"SELECT request_id, created FROM ui_requests WHERE recipient=? AND {chat_waited_kinds(name)} "
                "ORDER BY created DESC, rowid DESC LIMIT 1", (name,))
     if not asked:
         return None
     said = q1("SELECT 1 FROM owner_reports WHERE agent=? AND pushed=0 AND "
-              "(in_reply_to=? OR (in_reply_to IS NULL AND created>=?)) LIMIT 1",
-              (name, asked["request_id"], asked["created"]))
+              "(in_reply_to=? OR (in_reply_to IS NULL AND created>=? AND "
+              "(? OR turn_word IS NULL OR turn_word=?))) LIMIT 1",
+              (name, asked["request_id"], asked["created"], role_of(name) == "manager", asked["request_id"]))
     return None if said else asked
 
 
@@ -1708,14 +1711,15 @@ CHAT_READ_WAITING = (
     "WITH a(name, manager) AS (VALUES {}) SELECT a.name, u.request_id, u.created, "
     "EXISTS (SELECT 1 FROM owner_reports r WHERE r.agent=a.name AND r.in_reply_to=u.request_id AND r.pushed=0) "
     "OR EXISTS (SELECT 1 FROM owner_reports r WHERE r.agent=a.name AND r.in_reply_to IS NULL AND r.pushed=0 AND "
-    "r.created>=u.created) AS said FROM a JOIN ui_requests u ON u.rowid=(SELECT x.rowid FROM ui_requests x "
+    "r.created>=u.created AND (a.manager OR r.turn_word IS NULL OR r.turn_word=u.request_id)) AS said "
+    "FROM a JOIN ui_requests u ON u.rowid=(SELECT x.rowid FROM ui_requests x "
     "JOIN events y ON y.id=x.event_id WHERE x.recipient=a.name AND (x.kind='message' OR a.manager AND x.kind='answer') "
     "AND y.read_at IS NOT NULL ORDER BY x.created DESC, x.rowid DESC LIMIT 1)")
 
 
 def chat_read_waiting(names):
     """{agent: {request_id, created}} of the newest row of the owner's that each of these agents read, when that row
-    still waits: no report of the agent names it, and it wrote no report without a name at or after it (the rule of
+    still waits: no report of the agent names it, and no unlinked report applies to it (the rule of
     chat_waited, on the newest read row). Of kind message, and for the manager his answer to a Needs-you item too
     (chat_waited_kinds). A row that it has not read yet is no turn of its. One read for all of them (CHAT_READ_WAITING),
     and none for no name. read_rows only."""

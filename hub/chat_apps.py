@@ -4692,10 +4692,10 @@ def wait_next(asker):
     return "deliver failed with a typed reason" if shell_off(asker) else "ask your requester"
 
 
-def end_waits(task_id):
+def end_waits(task_id, *, chat_recorded=False):
     """A task that ended: a waited message that its session held will get no answer, and each asker is told once;
     the waits of its own messages end with it, and a message of a person that it never read goes back into its
-    conversation."""
+    conversation. chat_recorded: the terminal write already handled the result for the owner's chat."""
     for m in q("SELECT m.* FROM agent_messages m JOIN events e ON e.id=m.event_id WHERE e.task=? AND m.waits=1 AND "
                "m.wait_end IS NULL", (task_id,)):
         wait_over(m, f"{tref(task_id)} ended", f"AM-{m['id']} will get no answer: {tref(task_id)} ended first. Go on "
@@ -4728,7 +4728,8 @@ def end_waits(task_id):
         conversation_back_rows(task_id, now())
     conversation_result(task_id)        # AUTONOMY.md P2: a task that a conversation opened tells it its result
     secret_waits_end(task_id)           # owner feature secret_requests: its waits on the owner's secrets end with it
-    chat_result(task_id)                # and one that an owner chat opened (start_task) tells that chat
+    if not chat_recorded:
+        chat_result(task_id)            # and one that an owner chat opened (start_task) tells that chat
     tags_check(task_id)                 # owner feature agent_tags: the manager hears of a tagged agent left out
 
 

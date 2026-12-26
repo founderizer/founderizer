@@ -901,10 +901,12 @@ def t_cancel_task(agent, a):
     if t["state"] in TERMINAL:
         raise ToolError(f"{tref(tid)} is already {t['state']}.")
     stop_for_cancel(t)
-    q("UPDATE tasks SET state='canceled', outcome='canceled', what=?, delivered=?, waiting_on=NULL WHERE id=?",
-      (f"Canceled: {reason}", now(), tid))
+    with transaction():
+        q("UPDATE tasks SET state='canceled', outcome='canceled', what=?, delivered=?, waiting_on=NULL WHERE id=?",
+          (f"Canceled: {reason}", now(), tid))
+        chat_result(tid, finishing=True)
     unfile_notices(tid)
-    end_waits(tid)
+    end_waits(tid, chat_recorded=True)
     by = (f"{agent}, which you and {t['requester']} report to" if reports_to(t["owner"]) == agent else agent) \
         if boss else f"{agent}, in place of your requester {t['requester']}" if acting else "your requester"
     # b5-privacy.md, R3 (apart_what): a line about the cancel holds no reason of the session that canceled it when a

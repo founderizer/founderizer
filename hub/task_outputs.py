@@ -2470,15 +2470,17 @@ def deliver_result(agent, a, files_said=None, repos=()):
         ins("INSERT INTO notes(task,agent,ts,text) VALUES(?,?,?,?)", (tid, agent, now(), note))
     # R7b: a step's result is taken by the hub in the same write, so the line never sees it as a result to check
     step = browser_step(tid)
-    q("UPDATE tasks SET state=?, outcome=?, what=?, where_=?, how=?, plain=?, delivered=?, waiting_on=NULL, "
-      "accepted=COALESCE(?, accepted), checked_at=COALESCE(?, checked_at), check_note=COALESCE(?, check_note) "
-      "WHERE id=?", (outcome, outcome, what, where, how, plain, now(), 1 if step else None, now() if step else None,
-                     STEP_TAKEN if step else None, tid))
-    if repos:                       # Local Work Bridge (section 3.5): the branches that its commits are on
-        with transaction():
+    # Keep the owner chat result with the terminal state. Cleanup can be interrupted after this commit.
+    with transaction():
+        q("UPDATE tasks SET state=?, outcome=?, what=?, where_=?, how=?, plain=?, delivered=?, waiting_on=NULL, "
+          "accepted=COALESCE(?, accepted), checked_at=COALESCE(?, checked_at), check_note=COALESCE(?, check_note) "
+          "WHERE id=?", (outcome, outcome, what, where, how, plain, now(), 1 if step else None, now() if step else None,
+                         STEP_TAKEN if step else None, tid))
+        if repos:
             task_out_rows(tid, repos)
+        chat_result(tid, finishing=True)
     unfile_notices(tid)
-    end_waits(tid)
+    end_waits(tid, chat_recorded=True)
     q("UPDATE attempts SET ended=? WHERE task=? AND attempt=?", (now(), tid, t["attempt"]))
     end_holds(tid)
     activity(tid, "deliver_result")
@@ -2681,10 +2683,12 @@ def stop_for_cancel(t):
 def cancel_subtasks(task_id, reason):
     for sub in q(f"SELECT * FROM tasks WHERE parent=? AND {OPEN_TASK}", (task_id,)):
         stop_for_cancel(sub)
-        q("UPDATE tasks SET state='canceled', outcome='canceled', what=?, delivered=?, waiting_on=NULL WHERE id=?",
-          (f"Canceled with its parent {tref(task_id)}: {reason}", now(), sub["id"]))
+        with transaction():
+            q("UPDATE tasks SET state='canceled', outcome='canceled', what=?, delivered=?, waiting_on=NULL WHERE id=?",
+              (f"Canceled with its parent {tref(task_id)}: {reason}", now(), sub["id"]))
+            chat_result(sub["id"], finishing=True)
         unfile_notices(sub["id"])
-        end_waits(sub["id"])
+        end_waits(sub["id"], chat_recorded=True)
         # b5-privacy.md, R3: a session that a person's words drive reads no reason of the session that canceled it
         said = f": {full_stop(reason)}" if apart_task_person(sub["id"]) is None and not browser_step(sub["id"]) \
             else "."      # nor a step (R7b)

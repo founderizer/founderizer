@@ -2623,13 +2623,15 @@ def start_never_comes(t, what, logged, tell=False):
     hubs = STEP_TAKEN if browser_step(t["id"]) else \
         ANSWER_TAKEN if answer_question_of(t["id"]) is not None else None
     taken = hubs is not None or case_line_task(t) and not tell
-    q("UPDATE tasks SET state='failed', outcome='failed', what=?, delivered=?, waiting_on=NULL, accepted=?, "
-      "checked_at=?, check_note=COALESCE(?, check_note) WHERE id=?",
-      (what, now(), 1 if taken else None, now() if taken else None, hubs, t["id"]))
+    with transaction():
+        q("UPDATE tasks SET state='failed', outcome='failed', what=?, delivered=?, waiting_on=NULL, accepted=?, "
+          "checked_at=?, check_note=COALESCE(?, check_note) WHERE id=?",
+          (what, now(), 1 if taken else None, now() if taken else None, hubs, t["id"]))
+        chat_result(t["id"], finishing=True)
     q("UPDATE attempts SET ended=? WHERE task=? AND attempt=? AND ended IS NULL", (now(), t["id"], t["attempt"]))
     q("UPDATE events SET read_at=? WHERE task=? AND kind='task' AND read_at IS NULL", (now(), t["id"]))
     unfile_notices(t["id"])
-    end_waits(t["id"])
+    end_waits(t["id"], chat_recorded=True)
     end_holds(t["id"])
     log(t["owner"], logged)
     if hubs == STEP_TAKEN:      # as t_deliver: the requester reads a browser step's state only

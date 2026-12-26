@@ -1471,6 +1471,12 @@ def t_read_messages(agent, a, beside=None):
         # record alone is written, which no screen shows: area("quiet"), so it wakes no GET /ui/wait.
         with (contextlib.nullcontext() if rows or wait else area("quiet")), transaction():
             if chat_context(agent):
+                # The first read starts chat_late's wait for a reply. Clear only this event's late delivery.
+                # A repeat read or a new event in the same chat cannot clear a late reply.
+                key = f"chat_undelivered:{agent}"
+                late = kv_get(key) if first else None
+                if late and any(str(event_id) == late for event_id in first):
+                    kv_set_rows(key, None)
                 if pages_open():
                     page_record_chat_read(agent, rows, read_at)
                 else:       # C4: a read while artifacts are closed ends the record of the read before it, no clock

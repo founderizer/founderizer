@@ -1971,23 +1971,27 @@ def start_task_source(t):
     return row["request_id"] if row else None
 
 
-def chat_result(task_id):
+def chat_result(task_id, *, finishing=False):
     """A task that an agent opened from its owner chat (start_task) ended: its result goes back into that chat by
     itself, as open work goes back into its conversation (conversation_result), and the chat tells the owner with
     message_owner (the owner, 29 October 2026: only the manager and his chats write to him first). Its requester
-    checks the result as for every task, and was told not to pass it on. Called from end_waits; committing.
+    checks the result as for every task, and was told not to pass it on. Joins the terminal write when called
+    there. A repeated end_waits cannot give the same task result a second event.
 
     Piece a6: so does the work that a person asked for in a conversation, when that person was removed while it was
     open (REMOVAL_KEPT, removed_kept_rows): it reports to the owner now, in its agent's chat with them, and its
     message_owner stays in the app, as no message of the owner's opened it (result_to_tell). Its key goes in the
     same write as the result's line, and also when no chat of the agent can take the result."""
     t = q1("SELECT * FROM tasks WHERE id=?", (task_id,))
-    source = start_task_source(t) if t else None
-    kept = bool(t) and not source and kv_get(REMOVAL_KEPT + str(task_id)) is not None
+    if not t or t["state"] not in TERMINAL:
+        return
+    source = start_task_source(t)
+    kept = not source and kv_get(REMOVAL_KEPT + str(task_id)) is not None
     a = (agents().get(t["owner"]) or {}) if source or kept else {}
     if not (source or kept) or a.get("role") not in ("worker", "lead") or not owner_chat(a, t["owner"]):
         if kept:            # no chat of the agent takes it: the result stays on the task, and the key goes
-            kv_set(REMOVAL_KEPT + str(task_id), None)
+            with transaction():
+                kv_set_rows(REMOVAL_KEPT + str(task_id), None)
         return
     # owner feature agent_tags: a tag is never lost. The result names the tagged agents that the work left out once
     # for each ask (TAGS_TOLD, as tags_check), at the end of the last open task that this chat opened from it: another
@@ -2008,13 +2012,33 @@ def chat_result(task_id):
             " Tell the owner in a few words what came of it, with message_owner"
             + (": your next message_owner goes where they wrote that message." if source else ".")
             + " It needs no other reply.")
-    generation = kv_get("db_id")
-    with transaction():         # the result and the end of its key, together: a stop between them loses neither
-        event_rows([(t["owner"], "chat", None, said, {"generation": generation, "task_result": task_id})], now())
+    with transaction():
+        # A chat event has no session task. Its indexed about names the task whose result it carries.
+        # A retry checks the original event even after it was read. A new attempt has its own result.
+        if read_row("SELECT 1 FROM events WHERE about=? AND agent=? AND kind='chat' AND "
+                    "CASE WHEN json_valid(extra) THEN json_extract(extra, '$.result_attempt') IS ? "
+                    "AND json_extract(extra, '$.result_state')=? END LIMIT 1",
+                    (task_id, t["owner"], t["attempt"], t["state"])):
+            return
+        # While writing a new end there cannot be an old result for this attempt. Only cleanup
+        # of an earlier end must search the events after the request for results without about.
+        if not finishing and source and t["delivered"] and read_row(
+                "SELECT 1 FROM events WHERE id>(SELECT event_id FROM ui_requests WHERE request_id=?) "
+                "AND created>=? AND agent=? AND kind='chat' AND about IS NULL AND "
+                "CASE WHEN json_valid(extra) THEN json_extract(extra, '$.task_result')=? "
+                "AND json_extract(extra, '$.result_attempt') IS NULL END LIMIT 1",
+                (source, t["delivered"], t["owner"], task_id)):
+            return
+        extra = {"generation": kv_get("db_id"), "task_result": task_id,
+                 "result_attempt": t["attempt"], "result_state": t["state"]}
+        extra["result_request"] = source
+        if kept:
+            extra["kept_work"] = True
+        event_rows([(t["owner"], "chat", (None, task_id), said, extra)], now())
         if kept:
             kv_set_rows(REMOVAL_KEPT + str(task_id), None)
-    if left:
-        kv_set(TAGS_TOLD + t["ask"], now())
+        if left:
+            kv_set_rows(TAGS_TOLD + t["ask"], now())
     log(t["owner"], f"the result of {tref(task_id)} went back into its owner chat")
 
 
