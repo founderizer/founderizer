@@ -4321,12 +4321,23 @@ def unlinked_task_text(want, to, linked):
 
 
 def several_links_text(to, titled):
-    """message_agent's refusal when the words could go to several linked tasks of `to`: [(ref, title)] of each, and
-    the call that names one."""
+    """message_agent's refusal when the words could go to several linked tasks of `to`: [(ref, title)] of each, with
+    the words of its hold (held_word) as a third for one that stands still, and the call that names one."""
     return (f"Your message could go to {len(titled)} tasks of {to}: "
-            + "; ".join(f"{ref} ({title})" for ref, title in titled)
+            + "; ".join(f"{ref} ({title})" + "".join(f", {words}" for words in held) for ref, title, *held in titled)
             + f". Name one in to_task: nothing was sent, so call message_agent again with the same words and to_task "
-              f"{titled[0][0]}, or another of those ids if the words are for that task.")
+              f"{titled[0][0]}, or another of those ids if the words are for that task."
+            + (" One that is paused or stopped reads them when it goes on, and answers nothing before that."
+               if any(len(t) > 2 for t in titled) else ""))
+
+
+def still_last(links):
+    """[(task id, its lasting_hold or None)] of the linked tasks `links`: first the ones that go on, each in its old
+    order, because a refusal's example for the next call is the first one. From 22 to 25 December 2026 one refusal in
+    three named a task there that stood still. A task whose messages the chat window reads (takes_no_message) stands
+    still for no message."""
+    return sorted(((x, None if takes_no_message(x) else lasting_hold(x)) for x in links),
+                  key=lambda r: r[1] is not None)
 
 
 def linked_choice(agent, tid, to, to_task):
@@ -4343,11 +4354,12 @@ def linked_choice(agent, tid, to, to_task):
             # that already ran under another task of its own could only start a second session of the same agent.
             links[want] = (None, REQUESTER_LIMIT)
         if want not in links:
-            raise ToolError(unlinked_task_text(tref(want), to, [tref(x) for x in links]))
+            raise ToolError(unlinked_task_text(tref(want), to, [tref(x) for x, _ in still_last(links)]))
         links = {want: links[want]}
     if len(links) > 1:
         raise ToolError(several_links_text(to, [(tref(x), cut_whole(q1('SELECT title FROM tasks WHERE id=?', (x,))
-                                                                     ['title'], 60)) for x in links]))
+                                                                     ['title'], 60), *([held_word(h)] if h else ()))
+                                                for x, h in still_last(links)]))
     if not links:
         return None
     (task, (relation, limit)), = links.items()
@@ -4441,29 +4453,48 @@ def agent_limit(agent, to, parent, t0):
             f"once either of you works: a progress note, a question, a result, a task or a step of a case.")
 
 
-def delivers_to_chat(to, parent, linked):
-    """True when agent_delivery would put a new message to `to` into its chat window: no linked task takes it, `to` is
-    no manager, and it answers no message of an open task of `to`'s own. A task that takes no agent's message
-    (takes_no_message) takes none there as here."""
-    if role_of(to) == "manager" or (linked and not takes_no_message(linked[0])):
-        return False
+def message_task(to, parent, linked):
+    """The open task of `to` into which agent_delivery would put a new message, or None: the linked one, else the one
+    that sent the message that this one answers. None for the manager's standing session and for a chat window. A task
+    that takes no agent's message (takes_no_message) takes none there as here."""
+    if role_of(to) == "manager":
+        return None
+    if linked and not takes_no_message(linked[0]):
+        return linked[0]
     task = parent["sender_task"] if parent and parent["sender"] == to else None
-    return not (task and not takes_no_message(task) and
-                q1(f"SELECT 1 FROM tasks WHERE id=? AND owner=? AND {OPEN_TASK}", (task, to)))
+    return task if task and not takes_no_message(task) and \
+        q1(f"SELECT 1 FROM tasks WHERE id=? AND owner=? AND {OPEN_TASK}", (task, to)) else None
+
+
+def delivers_to_chat(to, parent, linked):
+    """True when agent_delivery would put a new message to `to` into its chat window: no task of `to` takes it
+    (message_task), and `to` is no manager."""
+    return role_of(to) != "manager" and message_task(to, parent, linked) is None
 
 
 def message_landing(am):
     """What message_agent answers: the message's id, the session it went to, and whether that session runs now (its
     window is in its helper's newest list and the helper is online). Read from the stored event, so a repeat of the
-    same request_id answers the same place."""
+    same request_id answers the same place. A task that stands still (lasting_hold) says so, as long as it does: the
+    hub keeps the message and types nothing into its session, whose window can stand all the same. Until 25 December
+    2026 the sender did not hear of it, and most of such messages were never read. "Not before" is for a hold that its
+    helper confirmed: until then the session can still read, and the window of a person's conversation reads through
+    each hold, when the person writes again."""
     to = am["recipient"]
-    e = q1("SELECT e.task FROM agent_messages m JOIN events e ON e.id=m.event_id WHERE m.id=?", (am["id"],))
+    e = q1("SELECT e.task, e.read_at FROM agent_messages m JOIN events e ON e.id=m.event_id WHERE m.id=?", (am["id"],))
     row = q1("SELECT alive FROM agents WHERE name=?", (to,))
     windows = set(filter(None, ((row["alive"] if row else None) or "").split(",")))
     if role_of(to) == "manager":
         where, window = f"{to}'s standing session", "manager"
     elif e and e["task"]:
         where, window = f"{to}'s session of {tref(e['task'])}", tref(e["task"])
+        t = q1(f"SELECT * FROM tasks WHERE id=? AND {OPEN_TASK}", (e["task"],))
+        h = lasting_hold(e["task"]) if t else None          # a canceled task whose stop still runs goes on no more
+        if h:
+            where, window = f"{where}, which is {held_word(h)}", None
+            if not e["read_at"]:
+                sure = h["state"] == "stopped" and not is_conversation_task(t)
+                where += f": it reads your message when it goes on, {'not before' if sure else 'if not before'}"
     elif shell_off(to):         # its chat writes only to its reporting line (SHELL_OFF_CHAT, shell_line)
         where, window = (f"{to}'s chat window, which can answer you: its Shell box is off, and you are of its "
                          f"reporting line" if am["sender"] in shell_line(to) else
@@ -4526,7 +4557,8 @@ def t_message_agent(agent, a):
                              else "") + "or deliver failed with a typed reason.")
         # A session whose Shell box is off and that has message_agent has no ask_my_requester, so it waits for its
         # requester's answer here.
-        if waits and line is None and q1("SELECT 1 FROM tasks WHERE id=? AND requester=?", (tid, to)):
+        gave = waits and q1("SELECT parent FROM tasks WHERE id=? AND requester=?", (tid, to))
+        if gave and line is None:
             raise ToolError(f"{to} gave you {tref(tid)}: to wait for its answer, use ask_my_requester, which pauses "
                             f"the task until the answer comes.")
         command, old = agent_write(agent, "message_agent", a, dict({"agent": to, "text": text, "in_reply_to": parent_id},
@@ -4576,6 +4608,19 @@ def t_message_agent(agent, a):
             # answer keeps its own route (agent_delivery). Read before the transaction, as its reads commit.
             linked = None if parent and parent["sender"] == to and parent["sender_task"] else \
                 linked_choice(agent, tid, to, to_task)
+            h = lasting_hold(message_task(to, parent, linked)) if waits else None
+            # A wait for the task that gave this one stays, also while that task stands still, as a question of
+            # ask_my_requester does: only a session whose Shell box is off comes here with it, and it has no other way
+            # to ask. Another task of the same agent gave it nothing.
+            if h and not (gave and gave["parent"] == h["task"]):
+                # a session that stands still answers nothing, so the wait would last as long as the hold: six messages
+                # waited so on 17 and 18 December 2026. Without waits the message goes, and message_landing says that
+                # it is read later. An answer goes to the task that asked, whatever to_task says.
+                whose = f"the task of {to} that this message is for" if linked else \
+                    f"whose AM-{parent['id']} this message answers"
+                raise ToolError(f"Refused: {tref(h['task'])}, {whose}, is {held_word(h)} and answers nothing until it "
+                                f"goes on, so your task would wait as long: send the message without waits, and go on, "
+                                f"or {wait_next(agent)}.")
             if delivers_to_chat(to, parent, linked) and not owner_chat(agents().get(to) or {}, to):
                 label = runtime_label(agents()[to].get("runtime"))
                 if chat_unreadable(to) and not shell_off(to):

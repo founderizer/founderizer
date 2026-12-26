@@ -1302,6 +1302,13 @@ def held_word(hold):
     return f"{'paused' if hold['kind'] == 'pause' else 'stopped'} by {holder(hold['by'])}"
 
 
+def lasting_hold(task_id):
+    """The hold of a task that stands still until somebody resumes it, or None. The stop of a restart that still goes on
+    is none: the hub starts the task's next session by itself (restart_continue)."""
+    h = active_hold(task_id)
+    return None if h is None or q1("SELECT 1 FROM restart_holds WHERE hold=? AND state='pending'", (h["id"],)) else h
+
+
 def session_alive(agent, task_id):
     """True when the agent's helper listed this task's window at its latest check-in, and is online."""
     row = q1("SELECT alive, alive_ts, last_seen FROM agents WHERE name=?", (agent,))
@@ -2301,8 +2308,7 @@ def own_check(t):
     if t is None or t["state"] in TERMINAL or t["owner"] not in agents() or not agent_active(t["owner"]) or \
             shell_off(t["owner"]) or browser_step(t["id"]):
         return False
-    h = active_hold(t["id"])
-    return h is None or bool(q1("SELECT 1 FROM restart_holds WHERE hold=? AND state='pending'", (h["id"],)))
+    return lasting_hold(t["id"]) is None
 
 
 def outcome_private(t):
