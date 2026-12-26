@@ -58,6 +58,36 @@ def dns_message(name, kind=1, answers=()):
     return head + body
 
 
+# What nft 1.0.2 (Ubuntu 22.04) and nft 1.0.6 (Debian 12) gave for the gate's loaded table on a real machine of each, 25
+# December 2026. `nft list table` gave the same text on both: here with its first set, without the other sets and the
+# chains. Of `nft -j list table`, here is the part to the end of the table's own entry: the comment is not in it. nft
+# 1.0.9 (Ubuntu 24.04) and nft 1.1.3 (Debian 13) in a container of each, the same day: their text began in the same way,
+# and of their JSON the table's own entry was kept, which has the comment.
+NFT_TEXT = ('table inet founderizer_egress {\n\tcomment "founderizer-egress 1"\n\tset agents {\n\t\ttype uid\n'
+            "\t\telements = { 2001 }\n\t}\n}\n")
+NFT_JSON = {
+    "1.0.2": '{"nftables": [{"metainfo": {"version": "1.0.2", "release_name": "Lester Gooch", '
+             '"json_schema_version": 1}}, {"table": {"family": "inet", "name": "founderizer_egress", "handle": 24}}]}',
+    "1.0.6": '{"nftables": [{"metainfo": {"version": "1.0.6", "release_name": "Lester Gooch #5", '
+             '"json_schema_version": 1}}, {"table": {"family": "inet", "name": "founderizer_egress", "handle": 24}}]}',
+    **dict.fromkeys(("1.0.9", "1.1.3"), '{"nftables": [{"table": {"family": "inet", "name": "founderizer_egress", '
+                                        '"handle": 2, "comment": "founderizer-egress 1"}}]}')}
+
+
+def nft_lists(command, version, nft="1.0.2"):
+    """The answer of this nft to a listing of the gate's table. version: the table's, or None or 0 when there is no
+    table. A look that asks for the list of the tables (whether the table is gone) runs in a real shell, over that list.
+    """
+    if " list tables" in command:
+        tables = "table inet filter\\n" + ("table inet founderizer_egress\\n" if version else "")
+        done = subprocess.run(["sh", "-c", command.replace(f"{vault.EGRESS_NFT} list tables", f"printf '{tables}'")],
+                              capture_output=True, text=True)
+        return done.returncode, done.stdout, done.stderr
+    if not version:
+        return 1, "", "Error: No such file or directory"
+    return 0, NFT_JSON[nft] if " -j " in command else NFT_TEXT.replace("egress 1", f"egress {version}"), ""
+
+
 class Readers(unittest.TestCase):
     """The first bytes of a connection, and DNS: the gate reads a name, and no byte after it."""
 
@@ -1777,7 +1807,7 @@ class Texts(unittest.TestCase):
         folder = tempfile.mkdtemp(prefix="egress-marks-")
         self.addCleanup(shutil.rmtree, folder, True)
         rules, features, accept, put = (os.path.join(folder, n) for n in ("rules.nft", "features", "accept", "mark"))
-        loads, seen, said, kernel = [], [], [], {"fail": False, "stays": [], "clash": None}
+        loads, seen, said, kernel = [], [], [], {"fail": False, "stays": None, "clash": None}
         write = vault.egress_write_root
 
         def word():
@@ -1792,7 +1822,7 @@ class Texts(unittest.TestCase):
                 seen.append(("load", setting(), word()))
                 return (1, "", "Error") if kernel["fail"] else (0, "", "")
             if "nft" in command:
-                return 0, json.dumps({"nftables": kernel["stays"]}), ""
+                return nft_lists(command, kernel["stays"])
             done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)       # the way back, for real
             return done.returncode, done.stdout, done.stderr
 
@@ -1843,9 +1873,9 @@ class Texts(unittest.TestCase):
         self.assertEqual((step(text, "0\n"), word()), ((loaded, "1\n", True), True))
         self.assertEqual(said, ["egress: the callers' marks are off: routing rules mark 0x7",
                                 "egress: the callers' marks are on"])
-        kernel["stays"] = [{"table": {"comment": "founderizer-egress 1"}}]        # a table that did not go keeps it
+        kernel["stays"] = 1                 # a table that did not go keeps it
         self.assertEqual(step(None), ({"ok": False, "reason": "the table did not go"}, "1\n", True))
-        kernel["stays"] = []
+        kernel["stays"] = None
         self.assertEqual(step(None), ({"ok": True, "table": "none"}, "0\n", False))
         self.assertFalse(os.path.exists(self.why))
         self.assertEqual(step(text, "1\n"), (loaded, "1\n", False))       # the machine's own setting
@@ -1948,9 +1978,8 @@ class Texts(unittest.TestCase):
         loads = []
 
         def run(command):
-            if "list table inet founderizer_egress" in command:
-                return 0, json.dumps({"nftables": [{"table": {"comment": f"founderizer-egress {kernel['table']}"}}]}
-                                     if kernel["table"] else {}), ""
+            if " list table" in command:
+                return nft_lists(command, kernel["table"])
             if command.startswith("/usr/sbin/nft -f -"):
                 loads.append(command)
                 if kernel["fail"]:
@@ -2025,6 +2054,40 @@ class Texts(unittest.TestCase):
         self.assertIn("head -c 64 /run/founderizer-egress/running 2>/dev/null | tr -dc 0-9a-f)", vault.egress_reading())
         self.assertIn(vault.INSTALLED, vault.egress_reading().splitlines()[-1])
 
+    def test_the_tables_version_is_read_from_the_real_answers_of_each_nft(self):
+        """The bug it catches: on Ubuntu 22.04 and on Debian 12 the loaded table counted as not there, so the root step
+        said "The gate's kernel rules are not loaded", and the gate could not be turned on."""
+        for nft in NFT_JSON:
+            with self.subTest(nft):
+                self.assertEqual(vault.egress_loaded(lambda command: nft_lists(command, 1, nft)), 1)
+                self.assertIsNone(vault.egress_loaded(lambda command: nft_lists(command, None, nft)))
+
+    def test_the_tables_version_is_read_from_its_own_comment_and_from_no_other_line(self):
+        """egress_loaded over what nft can answer. Bugs it catches: nft 1.0.2 and 1.0.6 give a table's comment in their
+        text only, so a table read from their JSON counts as not there, and the gate cannot be turned on (Ubuntu 22.04
+        and Debian 12); the comment of a set, a chain, a rule or an element, or a longer one, taken for the table's; and
+        the part of a text that nft wrote before it failed, taken for the whole."""
+        own, other = '\tcomment "founderizer-egress 7"\n', '\tcomment "another table"\n'
+        inside = ('\tset agents {\n\t\ttype uid\n\t\tcomment "founderizer-egress 3"\n'
+                  '\t\telements = { 2001 comment "founderizer-egress 4" }\n\t}\n\n\tchain out {\n'
+                  '\t\tcomment "founderizer-egress 5"\n\t\tmeta skuid 2001 accept comment "founderizer-egress 6"\n\t}\n')
+        for what, code, body, version in (
+                ("its own comment", 0, own + inside, 7), ("after its flags", 0, "\tflags dormant\n" + own, 7),
+                ("no comment of its own", 0, inside, None), ("another one", 0, other + inside, None),
+                ("a longer one", 0, own.replace("7", "7 b"), None), ("no number", 0, own.replace("7", "x"), None),
+                ("no table", 1, None, None), ("a text with an error", 1, own + inside, None),
+                ("a listing that was ended", 124, None, None)):
+            asked = []
+
+            def run(command):
+                asked.append(command)
+                return code, body and f"table inet founderizer_egress {{\n{body}}}\n", ""
+            with self.subTest(what):
+                self.assertEqual(vault.egress_loaded(run), version)
+                self.assertEqual(len(asked), 1)
+                self.assertNotIn(" -j", asked[0])
+                self.assertNotIn("||", asked[0])            # a shell that hides nft's exit code
+
     def test_the_dbus_policy_names_the_group_and_each_agent_user(self):
         with patch.object(vault.pwd, "getpwuid", lambda uid: types.SimpleNamespace(pw_name=f"fleet-a{uid}")):
             text = vault.egress_dbus(self.CONF, [1, 2])
@@ -2079,9 +2142,8 @@ class Machine:
             lines = [f"{k}={v}" for k, v in self.state.items()] + \
                     [f"hash {h} {p}" for p, h in self.files.items()]
             return 0, "\n".join(lines), ""
-        if "-j list table inet founderizer_egress" in script:          # egress_loaded's reading of the kernel
-            out = {"nftables": [{"table": {"comment": f"founderizer-egress {self.loaded}"}}]} if self.loaded else {}
-            return 0, json.dumps(out), ""
+        if " list table" in script and "delete" not in script:      # egress_loaded's reading, or the look
+            return nft_lists(script, self.loaded)
         if "useradd --system" in script:
             self.state["euser"] = "yes"
         for line in script.splitlines():
@@ -2100,8 +2162,10 @@ class Machine:
                                   elisten="1" if self.gate_stays else "0")
             if line.startswith("systemctl enable --now fleet-egress-rules.path"):
                 self.state.update(epath="active", erules="enabled")
-            if "delete table inet founderizer_egress" in line and not self.table_stays:
-                self.loaded = None
+            if "delete table inet founderizer_egress" in line:
+                self.loaded = self.loaded if self.table_stays else None
+                if self.loaded:
+                    return 9, "", ""        # what root's shell says of a table that is still there (GoneForSure)
         return 0, "", ""
 
 
@@ -2271,7 +2335,8 @@ class ConfigureEgress(unittest.TestCase):
         # under the rules' step's lock: no step that read the rules file loads the table after its delete; and root's
         # files go only once the table is gone, so a table that stays keeps the swap proxy and the records as they are
         self.assertLess(off.index(f"flock {vault.EGRESS_LOCK} sh -c "), off.index("delete table"))
-        self.assertIn("delete table inet founderizer_egress || exit 1; fi; rm -f", off)
+        self.assertLess(off.index("delete table"), off.index("nft list tables"))
+        self.assertLess(off.index("nft list tables"), off.index("rm -f"))
         self.assertLess(off.index("rm -f " + vault.EGRESS_RULES), off.index("disable --now fleet-egress >"))
         # root's off keeps the gate's configuration: the owner's Mac makes a gate on the hub's own server only where
         # that file is not there (KeySwapRemote.gate), so without it the Mac's next keys step there undoes root's off
@@ -2284,6 +2349,210 @@ class ConfigureEgress(unittest.TestCase):
             self.step(machine, egress="off")
         self.assertIn("did not go", str(stop.exception))
         self.assertNotIn("disable --now fleet-egress >", "\n".join(machine.ran[at:]))
+
+
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("flock"), "root's shell of the gate needs flock")
+class GoneForSure(unittest.TestCase):
+    """The table counts as gone only when nft gave its list of the tables and the list does not name it. The bug it
+    catches: an nft that gave no answer, and a table with another comment, counted as no table, so root's files, the
+    setting and the gate went while the kernel still sent the agents to the gate: they lost the network until the next
+    step or the next start of the machine (two readers, 25 December 2026).
+
+    Each script runs in root's real shell, on a folder in the place of the machine's own /etc, /run, /proc and /usr,
+    with stand-ins of nft and systemctl."""
+    OWN, CONF = '\tcomment "founderizer-egress 1"\n', {
+        "user": "founderizer-egress", "service_user": "fleet", "swap_user": "founderizer-swap", "group": "fleet-agents",
+        "hub": "100.64.0.1", "hub_ports": [8765]}
+    # The kernel's table is the file `table`; each line of the file `fails` names a call that gives an error and no
+    # answer: load, delete, list (each listing), or `look 1`, `look 2` (the first or the second list of the tables)
+    NFT = """#!/bin/sh
+cd %s
+fails() { ! grep -qxF "$1" fails || { echo "Error: Could not process rule" >&2; exit 1; }; }
+case "$*" in
+"-f -") cat >/dev/null; fails load; echo >table ;;
+"delete table inet founderizer_egress") fails delete; rm table ;;
+"list table inet founderizer_egress") fails list; cat table ;;
+"list tables") echo >>looks; fails list; fails "look $(($(wc -l <looks)))"
+    cat others; [ ! -e table ] || echo "table inet founderizer_egress" ;;
+*) exit 1 ;;
+esac
+"""
+    SYSTEMCTL = """#!/bin/sh
+cd %s
+case "$1" in is-active) cat active ;; is-enabled|show) ;; *) echo "$*" >>systemctl ;; esac
+"""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="egress-gone-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.kernel, self.paths = os.path.join(self.root, "kernel"), []
+        for name, value in [*vars(vault).items()]:
+            if name == "INSTALLED" or name.startswith("EGRESS_") and isinstance(value, str) and value[:1] == "/":
+                self.paths.append(value)
+                self.swapped(name, self.root + value)
+        self.swapped("ROOT_PATH", f"{self.root}/bin:{vault.ROOT_PATH}")
+        self.swapped("unchangeable", lambda path, what: None)               # the test's own user owns the files
+        self.swapped("egress_uid_of", lambda name: None)
+        self.swapped("egress_caller_clash", lambda run: None)
+        self.swapped("egress_subids_heal", lambda agents, load: None)
+
+    def swapped(self, name, value):
+        change = patch.object(vault, name, value)
+        change.start()
+        self.addCleanup(change.stop)
+
+    def put(self, path, text, mode=0o644):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(text)
+        os.chmod(path, mode)
+
+    def machine(self, fails=(), table=OWN, nft=True, gate=True, conf=False):
+        """A machine whose gate is on. fails: the calls of nft that fail. table: the text in the kernel's table, None:
+        none. nft: whether it has the program. gate: False: a machine that never had it. conf: with egress.json."""
+        shutil.rmtree(self.root)
+        for name, text in (("fails", "".join(f"{call}\n" for call in fails)), ("others", "table inet filter\n"),
+                           ("active", "active\n" if gate else "inactive\n"), ("systemctl", ""), ("looks", "")):
+            self.put(f"{self.kernel}/{name}", text)
+        self.put(f"{self.root}/bin/systemctl", self.SYSTEMCTL % self.kernel, 0o755)
+        if nft:
+            self.put(vault.EGRESS_NFT, self.NFT % self.kernel, 0o755)
+        if table is not None:
+            self.put(f"{self.kernel}/table", f"table inet founderizer_egress {{\n{table}}}\n")
+        for path in (vault.EGRESS_LOCK, vault.EGRESS_SUBUID, vault.EGRESS_SUBGID):
+            self.put(path, "")
+        files = {path: text for path, (text, _) in vault.egress_files(json.dumps(dict(self.CONF, egress=1))).items()}
+        if gate:
+            files.update({vault.EGRESS_LOADED: "1\n", vault.EGRESS_FEATURES: "step_guard\ncaller_mark\n",
+                          vault.EGRESS_CALLER_WHY: "on\n", vault.EGRESS_CALLER_SET: "", vault.EGRESS_SAFE: "# safe\n",
+                          vault.EGRESS_CALLER_ACCEPT: "1\n", vault.EGRESS_CONTROL: "", vault.EGRESS_DBUS: "<!-- -->"})
+        for path, text in files.items() if gate else [(vault.EGRESS_CONF, files[vault.EGRESS_CONF])] if conf else []:
+            self.put(path, text)
+
+    def state(self):
+        """Each file of the machine with its text, and what systemctl was asked to change."""
+        return ({str(p): p.read_text() for p in sorted(Path(self.root).rglob("*"))
+                 if p.is_file() and Path(self.kernel) not in p.parents}, Path(self.kernel, "systemctl").read_text())
+
+    def there(self, *paths):
+        return [os.path.exists(path) for path in paths]
+
+    def run_here(self, script, timeout=120):
+        rest = script.replace(self.root + "/", "")
+        self.assertEqual([path for path in self.paths if path != "/proc" and path in rest], [])
+        return vault.root_shell(script, timeout)
+
+    def step(self):
+        return vault.egress_rules(self.CONF, run=self.run_here, agents=[2001], table_only=True)
+
+    def off(self, check=False):
+        """What `--egress off` gives: its changes, or the words of its stop; and the closures that it opened."""
+        opened = []
+        try:
+            done = vault.configure_egress("off", check, self.run_here, self.CONF, 0, close=opened.append)[0]
+        except vault.ConfigureStop as stop:
+            done = str(stop)
+        return done, len(opened)
+
+    # The table's text, the calls of nft that fail, and whether nft then says that the table is there
+    STAYS = ((OWN, ["delete"], True), ('\tcomment "another table"\n', ["delete"], True), ("", ["delete"], True),
+             (OWN, ["list"], False), (OWN, ["delete", "list"], False), (OWN, ["look 1"], False),
+             (OWN, ["delete", "look 1"], False))
+
+    def test_the_step_without_a_rules_file_takes_nothing_away_before_the_table_is_gone(self):
+        not_known = "it is not known whether the table went (no list of the tables came from nft)"
+        for table, fails, named in self.STAYS:
+            with self.subTest(table=table, fails=fails):
+                self.machine(fails, table)
+                os.unlink(vault.EGRESS_RULES)
+                before = self.state()
+                self.assertEqual(self.step(), {"ok": False, "reason": "the table did not go" if named else not_known})
+                self.assertEqual(self.state(), before)
+                self.put(f"{self.kernel}/fails", "")            # nft answers again: the next step ends the work
+                self.assertEqual(self.step(), {"ok": True, "table": "none"})
+                self.assertEqual(self.there(vault.EGRESS_LOADED, vault.EGRESS_FEATURES, vault.EGRESS_CALLER_WHY,
+                                            vault.EGRESS_CALLER_SET, f"{self.kernel}/table"), [False] * 5)
+                self.assertEqual(Path(vault.EGRESS_CALLER_ACCEPT).read_text(), "0\n")
+        self.machine(nft=False)
+        os.unlink(vault.EGRESS_RULES)
+        before = self.state()
+        self.assertEqual((self.step(), self.state()), ({"ok": False, "reason": not_known}, before))
+
+    def test_only_the_gates_own_table_counts_as_there(self):
+        """Another table with a name like it, the same name in another family, and a machine with no table at all."""
+        for others in ("table inet founderizer_egress2\ntable ip founderizer_egress\ntable inet founderizer_ports\n",
+                       ""):
+            self.machine(table=None)
+            os.unlink(vault.EGRESS_RULES)
+            self.put(f"{self.kernel}/others", others)
+            self.assertEqual(self.step(), {"ok": True, "table": "none"})
+        self.machine(["delete"])
+        os.unlink(vault.EGRESS_RULES)
+        self.put(f"{self.kernel}/others", "table ip a\n")
+        self.assertFalse(self.step()["ok"])
+
+    def test_off_takes_nothing_away_before_the_table_is_gone(self):
+        for table, fails, named in self.STAYS:
+            with self.subTest(table=table, fails=fails):
+                self.machine(fails, table)
+                before = self.state()
+                said, opened = self.off()
+                self.assertEqual((self.state(), opened), (before, 0))
+                why = "The gate's kernel rules did not go" if named else \
+                    "It is not known whether the gate's kernel rules went (no list of the tables came from nft)"
+                self.assertEqual(said, f"{why}, so nothing else of the gate changed. Run this step again.")
+                self.put(f"{self.kernel}/fails", "")
+                self.gate_is_off()
+
+    def gate_is_off(self):
+        """`--egress off` ends its work: only egress.json, the safe copy and the machine's own files stay."""
+        self.assertEqual(self.off(), (["the gate"], 1))
+        files, asked = self.state()
+        self.assertEqual({path for path in files if "egress" in path[len(self.root):] or "fwmark" in path},
+                         {vault.EGRESS_CONF, vault.EGRESS_SAFE, vault.EGRESS_LOCK, vault.EGRESS_CALLER_ACCEPT})
+        self.assertEqual(files[vault.EGRESS_CALLER_ACCEPT], "0\n")
+        self.assertIn(f"disable --now {vault.EGRESS_SERVICE}\n", asked)
+        self.assertFalse(os.path.exists(f"{self.kernel}/table"))
+
+    def test_off_stops_before_the_gate_when_the_second_look_does_not_say_gone(self):
+        """The rules file is gone by then, so the stop does not say that nothing else changed."""
+        self.machine(["look 2"])
+        files, asked = self.state()
+        said, opened = self.off()
+        gone = [vault.EGRESS_RULES, vault.EGRESS_LOADED, vault.EGRESS_FEATURES, vault.EGRESS_CALLER_WHY,
+                vault.EGRESS_CALLER_SET]
+        want = {path: text for path, text in files.items() if path not in gone}
+        self.assertEqual((self.state(), opened), ((dict(want, **{vault.EGRESS_CALLER_ACCEPT: "0\n"}), asked), 0))
+        self.assertEqual(said, "The gate's rules file is gone, but a second look could not confirm that its kernel "
+                               "rules are gone, so this step did not stop the gate. Run this step again.")
+        self.gate_is_off()
+
+    def test_off_without_the_nft_program(self):
+        """A machine that never had the gate has nothing to do, also without nft. One that has a file of the gate stops:
+        without the program nobody can say whether the kernel still holds the table."""
+        for nft in (True, False):
+            self.machine(table=None, nft=nft, gate=False)
+            before = self.state()
+            self.assertEqual((self.off(), self.state()), (([], 0), before))
+        for state in ({}, {"gate": False, "conf": True}):
+            for check in (False, True):
+                with self.subTest(state=state, check=check):
+                    self.machine(nft=False, **state)
+                    before = self.state()
+                    self.assertEqual((self.off(check), self.state()), ((
+                        f"This machine has no {vault.EGRESS_NFT} (the package nftables) any more, so this step cannot "
+                        f"see whether the gate's kernel rules are gone. Nothing of the gate changed. Install the "
+                        f"package and run this step again.", 0), before))
+
+    def test_a_load_that_fails_clears_roots_files_only_when_the_table_is_gone(self):
+        for table, fails, clears in ((self.OWN, [], False), (self.OWN, ["list"], False), ("", [], False),
+                                     (self.OWN, ["look 1"], False), (None, ["list"], False), (None, [], True)):
+            with self.subTest(table=table, fails=fails):
+                self.machine(["load", *fails], table)
+                before = self.state()
+                answer = self.step()
+                self.assertEqual((answer["ok"], answer["reason"][:23]), (False, "the table did not load:"))
+                gone = [vault.EGRESS_LOADED, vault.EGRESS_FEATURES] if clears else []
+                self.assertEqual(self.state(), ({p: t for p, t in before[0].items() if p not in gone}, before[1]))
 
 
 class Install(unittest.TestCase):

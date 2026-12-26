@@ -11829,17 +11829,28 @@ def egress_load_text(rules, elements):
 
 
 def egress_loaded(run):
-    """The version of the table that the kernel has now, or None: its comment, read as JSON."""
-    code, out, _ = run(f"{EGRESS_NFT} -j list table inet founderizer_egress 2>/dev/null || true")
-    try:
-        for item in json.loads(out or "{}").get("nftables", []):
-            comment = (item.get("table") or {}).get("comment") if isinstance(item, dict) else None
-            if isinstance(comment, str):
-                found = re.fullmatch(r"founderizer-egress ([0-9]{1,6})", comment)
-                return int(found.group(1)) if found else None
-    except (ValueError, AttributeError):
-        pass
-    return None
+    """The version of the table that the kernel has now, or None: its comment, a line of its own in nft's text. Not from
+    nft's JSON, which names no table's comment in nft 1.0.2 and 1.0.6 (Ubuntu 22.04 and Debian 12). A text that nft
+    gave with an error is no version: it can be a part of the table."""
+    code, out, _ = run(f"{EGRESS_NFT} list table inet founderizer_egress 2>/dev/null")
+    found = re.search(r'^\tcomment "founderizer-egress ([0-9]{1,6})"$', out or "", re.M) if code == 0 else None
+    return int(found.group(1)) if found else None
+
+
+def egress_look():
+    """The shell that looks whether the gate's table is gone; its exit code is for egress_left. 0 only when nft gave its
+    list of the tables and the list does not name this one, 9 when it does, else the code of the nft that failed.
+    egress_loaded cannot say this: its None is also an nft that gave no answer, and a table with another comment. Only
+    nft and the shell itself, so no other missing program counts as gone; no single quote, for egress_unload."""
+    return (f't=$({EGRESS_NFT} list tables 2>/dev/null) && case "\n$t\n" in '
+            f'*"\ntable inet founderizer_egress"[[:space:]]*) (exit 9);; esac')
+
+
+def egress_left(code, what="the table"):
+    """Why the table does not count as gone, from the exit code of egress_look, or "" when it is gone. While it can be
+    in the kernel, root's files, the setting and the gate stay: the table sends each agent to the gate."""
+    return "" if code == 0 else f"{what} did not go" if code == 9 else \
+        f"it is not known whether {what} went (no list of the tables came from nft)"
 
 
 # POSIX ACLs as the kernel keeps them (system.posix_acl_access and system.posix_acl_default): a version word, then
@@ -12043,8 +12054,9 @@ def egress_table_step(conf, run, agents):
         rules = None
     if rules is None:
         run(f"{EGRESS_NFT} delete table inet founderizer_egress >/dev/null 2>&1 || true")
-        if egress_loaded(run) is not None:
-            return {"ok": False, "reason": "the table did not go"}
+        left = egress_left(run(egress_look())[0])
+        if left:
+            return {"ok": False, "reason": left}
         for path in (EGRESS_LOADED, EGRESS_FEATURES, EGRESS_CALLER_WHY):
             try:
                 os.unlink(path)
@@ -12059,7 +12071,6 @@ def egress_table_step(conf, run, agents):
         # has, and never gets one whose @subagents misses a range
         return {"ok": False, "reason": f"the sub-uids could not be read ({e.__class__.__name__}): the table stays as "
                                        f"it is"}
-    loaded = egress_loaded(run)
     # A file of words that the text to load does not hold goes before the load: a load or a write that fails after it
     # then leaves no file (the gate cannot say), never the yes of a table that the kernel may no longer have. The same
     # words keep the file, so a reload every 5 minutes leaves no gap.
@@ -12086,7 +12097,7 @@ def egress_table_step(conf, run, agents):
     code, out, err = run(f"{EGRESS_NFT} -f - <<'FOUNDERIZER_EGRESS'\n"
                          f"{egress_load_text(rules, elements)}FOUNDERIZER_EGRESS\n")
     if code != 0:
-        if loaded is None:              # nft applies a file whole or not at all: still no table
+        if not egress_left(run(egress_look())[0]):      # nft applies a file whole or not at all: still no table
             for path in (EGRESS_LOADED, EGRESS_FEATURES):
                 try:
                     os.unlink(path)
@@ -14443,11 +14454,12 @@ def egress_watch_units():
 def egress_unload():
     """The shell that takes the table and the rules file away, under the rules' step's lock, so that no step that read
     the rules file before loads the table after its delete. The table first, and root's files only once it is gone:
-    each agent then connects as before, and the swap proxy by itself."""
-    return (f"flock {EGRESS_LOCK} sh -c 'if {EGRESS_NFT} list table inet founderizer_egress >/dev/null 2>&1; then "
-            f"{EGRESS_NFT} delete table inet founderizer_egress || exit 1; fi; "
+    each agent then connects as before, and the swap proxy by itself. Its exit code is for egress_left: with any but 0
+    no file went."""
+    return (f"flock {EGRESS_LOCK} sh -c '{EGRESS_NFT} delete table inet founderizer_egress >/dev/null 2>&1; "
+            f"{egress_look()} || exit; "
             f"rm -f {EGRESS_LOADED} {EGRESS_FEATURES} {EGRESS_CALLER_WHY}; {egress_caller_back()}; "
-            f"rm -f {EGRESS_RULES}' || true\n")
+            f"rm -f {EGRESS_RULES}; :'\n")
 
 
 def egress_dropin(section, key, which):
@@ -14570,6 +14582,10 @@ def configure_egress(egress, check, run, broker, settle, rules=None, close=None)
         on_disk = any(hashes.get(p) for p in egress_files("").keys())
         if not on_disk and loaded is None and before.get("eactive") in ("", "inactive", "failed", "unknown"):
             return [], state
+        if before.get("enft") != "yes":         # the kernel keeps a table whose program is gone
+            raise ConfigureStop(f"This machine has no {EGRESS_NFT} (the package nftables) any more, so this step "
+                                f"cannot see whether the gate's kernel rules are gone. Nothing of the gate changed. "
+                                f"Install the package and run this step again.")
         if check:
             return ["the gate"], state
         try:
@@ -14579,10 +14595,13 @@ def configure_egress(egress, check, run, broker, settle, rules=None, close=None)
         # The order of the way back: the table first (each agent connects as before, and the swap proxy's own way
         # goes on through the gate that still runs), then the rules file (the swap proxy connects by itself), then the
         # gate, the units, the drop-ins and the closures.
-        run(egress_unload(), timeout=300)
-        if egress_loaded(run) is not None:      # the gate still runs, and the agents still connect through it
-            raise ConfigureStop("The gate's kernel rules did not go, so nothing else of the gate changed. Run this "
-                                "step again.")
+        left = egress_left(run(egress_unload(), timeout=300)[0], "the gate's kernel rules")
+        if left:                                # the gate still runs, and the agents still connect through it
+            raise ConfigureStop(f"{left[0].upper()}{left[1:]}, so nothing else of the gate changed. Run this step "
+                                f"again.")
+        if egress_left(run(egress_look())[0]):  # the table came back, or nft gives no answer now: the gate stays
+            raise ConfigureStop("The gate's rules file is gone, but a second look could not confirm that its kernel "
+                                "rules are gone, so this step did not stop the gate. Run this step again.")
         script = (f"systemctl disable --now {egress_watch_units()} >/dev/null 2>&1 || true\n"
                   f"systemctl disable {EGRESS_RULES_SERVICE}.service >/dev/null 2>&1 || true\n"
                   f"systemctl disable --now {EGRESS_SERVICE} >/dev/null 2>&1 || true\nrm -rf {EGRESS_RUN}\n"

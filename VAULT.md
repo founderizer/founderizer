@@ -937,7 +937,9 @@ host.
   and only then loads the kernel rules, so no connection meets a table without a gate. A gate that does not start leaves no
   table: each agent then connects as before. It stops where each user can listen on the gate's ports (877 to 880).
   A second run changes nothing. `--egress off` takes the table first, then the rules file, the gate, its units, the
-  drop-ins and the closures; it keeps `/etc/founderizer-egress/egress.json`. The owner's Mac's step on the hub's own
+  drop-ins and the closures; it keeps `/etc/founderizer-egress/egress.json`. It takes no file away and stops no gate
+  before nft's own list of the tables says that the table is gone; where the program nft is gone, it stops and changes
+  nothing. The owner's Mac's step on the hub's own
   server runs `--egress on` only where that file is not there, so root's off stays there too (UI-API.md 1.327).
 - **A gate that does not run.** The table stays (`agent-outgoing-connections-proposal.md`, section 5.4): an agent's DNS
   and TCP fail at once, and the hub and each other Tailscale machine still answer. Nothing falls back to a direct connection, because a gap with no
