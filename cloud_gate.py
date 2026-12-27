@@ -25,7 +25,7 @@ Trust and isolation boundary:
 - Ordinary UI JSON requests are capped at `BODY_MAX` (1 MiB); `POST /ui/restore` (which streams arbitrary backup
   archives locally) is deliberately NOT exempted here so a single device cannot allocate unbounded gate memory.
 - The hub may stay silent for `HUB_TIME` (60 s); only `GET /ui/backup`, whose hub packs the whole fleet copy before
-  its first byte, may stay silent for `BACKUP_HUB_TIME` (600 s). Revocation and expiry checks continue meanwhile.
+  its first byte, may stay silent for `BACKUP_HUB_TIME` (3,600 s). Revocation and expiry checks continue meanwhile.
 - The service runs as its own non-root user `founderizer-gate` with `AmbientCapabilities=CAP_NET_BIND_SERVICE` for
   port 443, and takes its settings only from the explicit flags below (no configuration file).
 
@@ -71,7 +71,7 @@ TLS_LOG_WINDOW = 60                     # seconds per rate-limit window for hand
 TLS_LOG_BURST = 10                      # max handshake failure log lines emitted per window
 TRAILERS_MAX = HEAD_MAX
 HUB_TIME = 60                           # seconds of silence from hub during response relay
-BACKUP_HUB_TIME = 600                   # seconds of hub silence on GET /ui/backup (the hub packs the copy first)
+BACKUP_HUB_TIME = 3600                  # seconds of hub silence on GET /ui/backup (the hub packs the copy first)
 WRITE_TIME = 10                         # seconds allowed for client to accept forwarded response chunk
 
 METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE")

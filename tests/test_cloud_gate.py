@@ -879,6 +879,18 @@ class FramingLimitsAndDoS(CloudGateBase):
                 self.assertEqual(s.recv(4096), b"")
         self.wait_log(f"stream cut revoked={self.mac_tbs[:12]} dev=mac-owner-1 from=127.0.0.1")
 
+    def test_the_fleet_copy_alone_waits_an_hour_for_the_hub_s_first_byte(self):
+        """The hub packs the whole copy before the first byte of GET /ui/backup, and a large fleet takes longer than
+        the 600 s that the gate waited: its owner got a 502 and no copy. The gate waits 3,600 s now, as the Mac app
+        does (FleetCopy.takeCopy). start_gate names no wait, as cloud_gate.main names none, so these are the
+        service's own. Each other request still ends after 60 s of silence."""
+        self.start_gate()
+        self.assertEqual(self.gate.hub_timeout_for("GET", "/ui/backup"), 3600)
+        for method, path in (("HEAD", "/ui/backup"), ("POST", "/ui/backup"), ("POST", "/ui/backup/confirm"),
+                             ("GET", "/ui/state"), ("POST", "/ui/restore"), ("GET", "/health")):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.gate.hub_timeout_for(method, path), 60)
+
     def test_slow_headers_slow_body_rate_and_hub_down(self):
         self.start_gate(head_time=0.45, body_time=0.6, body_rate=2000)
         ctx = _client_ctx(self.ca_crt, self.mac_crt, self.mac_key)

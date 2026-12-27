@@ -17,6 +17,7 @@ python3 -m unittest -v test_cloud_hub_mode
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import inspect
 import json
 import os
@@ -718,6 +719,99 @@ class TcpPort(CloudHub):
         for table in ("ui_requests", "ui_controls", "events"):
             self.assertEqual(self.count(table), 0, table)
         self.assertEqual(self.request("/health", source="10.77.0.11")[0], 200)
+
+    def test_a_cloud_hub_has_no_practice_site_and_its_health_names_no_agent(self):
+        """The practice site (/site/, /api/price, /outbox) knows no caller: each address of the private network could
+        write hits, sends, sign-ins and the fingerprint of a key with it, and GET /health named the agents to each
+        one, and through the gate to each certificate. On a cloud hub the site's addresses are no routes and write
+        nothing, and /health says only that the hub answers. A hub of one's own keeps both."""
+        def answer(method, path, body=None):
+            """(status, body) of a call from a server of the fleet: a page is no JSON, and a 303 is not followed."""
+            link = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+            try:
+                link.request(method, path, None if body is None else json.dumps(body),
+                             {"Content-Type": "application/json", "X-Test-Source": "10.77.0.11"})
+                said = link.getresponse()
+                return said.status, said.read()
+            finally:
+                link.close()
+
+        def written():
+            return {what: [tuple(row) for row in hub.q(sql)] for what, sql in (
+                ("hits", "SELECT * FROM hits"), ("sends", "SELECT * FROM outbox"),
+                ("visits", "SELECT k, v FROM kv WHERE k LIKE 'site%' ORDER BY k"),
+                ("keys", "SELECT * FROM secrets"), ("log", "SELECT * FROM log WHERE agent IN ('site','outside')"))}
+        send = {"key": "K-1", "text": "one"}
+        before = written()
+        for method, path, body in [("GET", f"/site/{page}", None) for page in (
+                "blue", "orange", "price", "login", "account", "logout", "mfa", "mfa/expire", "key", "check")] + [
+                ("GET", "/api/price", None), ("GET", "/outbox?key=K-1", None), ("GET", "/%73ite/key", None),
+                ("GET", "/api/%70rice", None), ("POST", "/outbox", send), ("POST", "/site/login", {"username": "a"}),
+                ("POST", "/site/check", {"code": "ABCDEF"}), ("POST", "/site/mfa", {"username": "a"})]:
+            with self.subTest(method=method, path=path):
+                self.assertEqual(answer(method, path, body), (404, b'{"error": "not found"}'))
+                self.assertEqual(written(), before)
+        with self.subTest(health="the hub's port"):
+            self.assertEqual(self.request("/health", source="10.77.0.11"), (200, {"ok": True}))
+        with self.subTest(health="the gate"):
+            self.assertEqual(self.cloud("GET", "/health", self.owner), (200, {"ok": True}))
+        with patch.dict(hub.CFG, cloud_mode=False):
+            self.assertEqual([answer(*call)[0] for call in (("GET", "/site/blue"), ("GET", "/api/price"),
+                                                            ("POST", "/outbox", send))], [200, 200, 200])
+            self.assertEqual(self.request("/health"), (200, {"ok": True, "agents": ["manager"]}))
+
+    @contextlib.contextmanager
+    def line(self, gate=False):
+        """A connection to the hub's port, or to the gate's socket of it, as a function that sends one head on it and
+        gives (status, the answer's Connection header, body); its `ended()` is True once the hub ended it."""
+        with socket.socket(socket.AF_UNIX if gate else socket.AF_INET, socket.SOCK_STREAM) as link:
+            link.settimeout(self.patience)
+            link.connect(str(self.dir / "hub.sock") if gate else ("127.0.0.1", self.server.server_port))
+            host = test_cloud_hub.CLOUD_HOST if gate else f"127.0.0.1:{self.server.server_port}"
+
+            def ask(method, path, *head):
+                link.sendall("\r\n".join((f"{method} {path} HTTP/1.1", f"Host: {host}", *head, "", "")).encode())
+                said = http.client.HTTPResponse(link, method=method)
+                said.begin()
+                return said.status, said.getheader("Connection"), said.read()
+
+            def ended():
+                try:
+                    return link.recv(1) == b""
+                except TimeoutError:
+                    return False
+            ask.ended = ended
+            yield ask
+
+    def test_a_closed_address_of_a_cloud_hub_waits_for_no_body(self):
+        """A POST to a closed address that declared a body and sent none got its 404 at once, but the hub then waited
+        for that body, 60 seconds of silence or 120 in all. The thread and the place of its connection were busy so
+        long, for a caller with no key, and a full hub ends no busy connection. The connection now ends with the 404,
+        also when it is a kept one's second request, on the hub's port and on the gate's socket."""
+        for gate in (False, True):
+            for path in ("/outbox", "/door/sealed/fresh"):
+                for kept in (False, True):
+                    with self.subTest(gate=gate, path=path, kept=kept), self.line(gate) as ask:
+                        if kept:
+                            self.assertEqual(ask("GET", "/health"), (200, None, b'{"ok": true}'))
+                        self.assertEqual(ask("POST", path, "Content-Length: 1000"),
+                                         (404, "close", b'{"error": "not found"}'))
+                        self.assertTrue(ask.ended(), "the hub waits for the body of a request that it refused")
+
+    def test_a_closed_address_is_closed_in_each_spelling_and_to_each_method(self):
+        """Each method gets the one 404 of a closed address, a HEAD its head alone, before the method's own answers
+        (a PUT's 405, the 501 of a method that the hub does not have). For this refusal the names are read without
+        their case, and a "/" that came encoded is one. Nothing of it goes into the log."""
+        def logged():
+            return [tuple(row) for row in hub.q("SELECT agent, what FROM log")]
+        before = logged()
+        for path in ("/outbox", "/OutBox", "/%6Futbox", "/outbox%2F", "/Door/Sealed", "/door%2Fsealed%2ffresh",
+                     "/SITE/key", "/site%2Fkey", "/API/Price", "/api%2Fprice?a=b"):
+            for method in ("GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"):
+                with self.subTest(method=method, path=path), self.line() as ask:
+                    self.assertEqual(ask(method, path),
+                                     (404, "close", b"" if method == "HEAD" else b'{"error": "not found"}'))
+        self.assertEqual(logged(), before)
 
     def test_the_fleet_s_code_goes_with_a_key_alone(self):
         """C-S6: a cloud hub serves its code to a join code's or a server key's fetch, from its own address, never to

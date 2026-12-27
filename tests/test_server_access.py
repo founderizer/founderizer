@@ -2358,6 +2358,44 @@ class DoorCalls(Access):
                          (200, {"fresh": 1}))
         self.assertIsNone(hub.q1("SELECT 1 FROM door_copies WHERE login=?", (self.ref,)))
 
+    def door_calls(self):
+        """The door's six routes, each as (path, body), with what they read and write: a signed release, a copy that
+        waits for the door (its id is in one path) and one that the door opened."""
+        (self.kit / "release.json").write_text(json.dumps({"version": "2026.12.1"}))
+        self.owner("/ui/secrets/grant", login=self.ref, agent="door", grant="use")
+        waiting = hub.ins("INSERT INTO door_copies(login,sealed,created) VALUES(?,?,?)",
+                          (self.ref, "a sealed copy", hub.now()))
+        hub.ins("INSERT INTO door_copies(login,sealed,created,fetched,sha256) VALUES(?,'',?,?,?)",
+                (self.ref, hub.now(), hub.now(), "b" * 64))
+        return (("/door/sealed", None), ("/door/release", None), ("/door/peer-policy", None), ("/door/approvals", None),
+                (f"/door/sealed/{waiting}", {"sha256": "a" * 64}), ("/door/sealed/fresh", {"logins": [self.ref]}))
+
+    def test_the_door_s_routes_are_no_routes_of_a_cloud_hub(self):
+        """The door's six routes know their caller by its address alone. On a cloud hub no address alone is anybody
+        (Cloud A1a), and a cloud hub has no door: each of the six answers 404 there, also to the address that team.json
+        names as the door's, and the door's copies and the time of its last read stay as they were."""
+        calls = self.door_calls()
+
+        def held():
+            return [tuple(row) for row in hub.q("SELECT * FROM door_copies ORDER BY id")], hub.DOOR["approvals_at"]
+        with patch.dict(hub.DOOR, approvals_at=1.0), patch.dict(hub.CFG, cloud_mode=True):
+            before = held()
+            for path, body in calls:
+                for spelled in (path, path.replace("/door", "/%64oor")):
+                    with self.subTest(path=spelled):
+                        self.assertEqual(self.request(spelled, body, source=DOOR), (404, {"error": "not found"}))
+                        self.assertEqual(held(), before)
+
+    def test_a_hub_of_one_s_own_answers_each_door_route_to_its_door_alone(self):
+        """What a cloud hub does not have (the test before this one) stays as it was on a hub of one's own."""
+        with patch.dict(hub.DOOR, approvals_at=1.0):
+            for path, body in self.door_calls():
+                with self.subTest(path=path):
+                    self.assertEqual(self.request(path, body, source=OWNER)[0], 403)
+                    self.assertEqual(self.request(path, body, source=DOOR)[0], 200)
+            self.assertGreater(hub.DOOR["approvals_at"], 1.0)
+        self.assertEqual(hub.q("SELECT * FROM door_copies"), [], "it opened the waiting one and asked for new ones")
+
     def test_the_owners_signed_yes_to_a_door_call_reaches_only_the_door(self):
         """DevOps plan 5.4 (D11, D22): the manager names the call hash that the door refused; the app signs the
         owner's yes to it, the hub keeps it with his answer, and only the door's address reads it."""

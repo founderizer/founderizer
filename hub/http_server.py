@@ -100,7 +100,9 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         `came` is when this request came. The first request of a fresh connection came with that connection (setup): a
         helper opens one for each request and sends at once. Each next one comes now, with its first line. A request can
         wait for LOCK for many seconds after that, and what its sender says in it is from before the wait: a route that
-        keeps such words with their time takes this one (window_list_write)."""
+        keeps such words with their time takes this one (window_list_write).
+
+        A route that a cloud hub does not have gets its 404 here, before its method runs (cloud_route_absent)."""
         if self.conn_state != "fresh":
             self.came = now(), time.monotonic()
         with CALLS:
@@ -123,7 +125,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         if late:
             self.close_connection = True
             return False
-        return self.long_wait_admitted()
+        return not self.cloud_route_absent() and self.long_wait_admitted()
 
     def waits_long(self):
         """True for a request whose route waits for news before it answers: GET /ui/stream always (until its client or
@@ -372,6 +374,24 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         """The refusal of an owner or device check on the hub's port of a cloud hub (cloud_tcp_refused): True."""
         self.close_connection = True
         self.json(403, {"error": CLOUD_TCP_REFUSED, "auth": "cloud_tcp"}, {"Connection": "close"})
+        return True
+
+    def cloud_route_absent(self):
+        """The routes that know no caller, or know one by its address alone, are none of a cloud hub's, where no
+        address alone is anybody (Cloud A1a): the door's (/door/: a cloud hub has no door, and a door sends no key)
+        and the practice site's (/site/, /api/price, /outbox: they write for any caller). Each answers 404 there, to
+        each method, once its head came (parse_request): before any other check, read or write. Its connection ends
+        with that answer (refused_end), and the hub waits for no byte of a body that the head declared: that wait held
+        a thread and its place, busy, up to BODY_MOST seconds for any caller. By the route's own parts, as get() and
+        post() read them, and for this refusal alone in capitals and with an encoded "/" too. True when it answered."""
+        if not cloud_mode():
+            return False
+        names = [name for name in "/".join(self.route()[0]).lower().split("/") if name]
+        if names[:1] not in (["door"], ["site"], ["outbox"]) and names[:2] != ["api", "price"]:
+            return False
+        self.close_connection = True
+        self.json(404, {"error": "not found"}, {"Connection": "close"})
+        refused_end(self.connection)
         return True
 
     def funnel_refused(self):
@@ -1454,7 +1474,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 return
             return self.send(200, overview_text(OWNER_VIEW) + "\n", "text/plain; charset=utf-8")
         if parts == ["health"]:
-            return self.json(200, {"ok": True, "agents": list(agents())})
+            # it knows no caller: a cloud hub names no agent to an address, nor to a certificate at its gate
+            return self.json(200, {"ok": True} if cloud_mode() else {"ok": True, "agents": list(agents())})
         if parts[:1] == ["mcp"]:
             return self.send(405, b"", headers={"Allow": "POST, DELETE"})
         if parts[:1] == ["events"] and len(parts) == 2:
