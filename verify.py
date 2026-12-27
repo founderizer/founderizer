@@ -702,12 +702,17 @@ class Verify:
                 return False, False
             return "state = running" in out, True
         unit = f"fleet-{name}.service"
+        # A machine-wide environment can point even the service user at another user's manager.
+        runtime = f"/run/user/{self.my_uid}"
+        prefix = []
+        if (not user or user == self.me) and os.environ.get("XDG_RUNTIME_DIR") != runtime and os.path.isdir(runtime):
+            prefix = ["env", f"XDG_RUNTIME_DIR={runtime}"]
         said = []
         for what in ("is-active", "is-enabled"):
             argv = self.as_user(user, ["systemctl", "--user", what, unit])
             if argv is None:
                 return None, None
-            _code, out, _err = self.run(argv)
+            _code, out, _err = self.run(prefix + argv)
             said.append((out or "").strip())
         return (said[0] == "active" if said[0] else None, said[1] == "enabled" if said[1] else None)
 
