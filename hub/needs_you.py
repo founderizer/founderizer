@@ -3759,15 +3759,19 @@ def desktop_busy(name, needs="screen"):
         return None
     beside = needs == "browser" and browser_tabs(name)
     marks, quiet = ",".join("?" * len(here)), {}
-    for t in q(f"SELECT t.id, t.owner, t.state, t.needs, a.alive, a.alive_ts, (SELECT MAX(e.helper_ack) FROM events e "
-               f"WHERE e.task=t.id AND e.kind='stop') AS closed FROM tasks t LEFT JOIN agents a ON a.name=t.owner "
+    windows = {r["name"]: r for r in q(f"SELECT name, alive, alive_ts FROM agents WHERE name IN ({marks})", here)}
+    # an agent's browser and screen tasks alone, from the index task_desktop: its tasks are the fleet's whole history,
+    # and the owner's team page asks this for each agent
+    for t in q(f"SELECT t.id, t.owner, t.state, t.needs, (SELECT MAX(e.helper_ack) FROM events e "
+               f"WHERE e.task=t.id AND e.kind='stop') AS closed FROM tasks t "
                f"WHERE t.needs IN ('browser','screen') AND t.owner IN ({marks}) ORDER BY t.id", here):
         if beside and t["needs"] == "browser" and browser_tabs(t["owner"]):
             continue
         if t["owner"] not in quiet:     # a helper from before 1.12 acknowledges a stop after it closes the window only
             quiet[t["owner"]] = "agent_key" in helper_features(t["owner"])
-        if t["state"] not in TERMINAL or not t["closed"] or not quiet[t["owner"]] or not t["alive_ts"] or \
-                t["alive_ts"] <= t["closed"] or tref(t["id"]) in (t["alive"] or "").split(","):
+        a = windows.get(t["owner"])
+        if t["state"] not in TERMINAL or not t["closed"] or not quiet[t["owner"]] or not a or not a["alive_ts"] or \
+                a["alive_ts"] <= t["closed"] or tref(t["id"]) in (a["alive"] or "").split(","):
             return t
     return None
 

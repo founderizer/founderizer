@@ -502,6 +502,7 @@ def rename_rows(old, new, t0, key_moves=False):
         DB.execute("DELETE FROM agent_keys WHERE agent=?", (old,))
     for table, column in AGENT_COLUMNS:
         DB.execute(f"UPDATE {table} SET {column}=? WHERE {column}=?", (new, old))
+    DB.execute("INSERT INTO kv(k,v) VALUES(?,'1') ON CONFLICT(k) DO UPDATE SET v=CAST(v+1 AS TEXT)", (AGENTS_RENAMED,))
     # A saved check names the agent that answers for its code (wakeups.code_grant), and a check from before plan P4
     # the agent that runs it. Under the old name, the hub paused every check of the agent as another agent's code.
     for t in DB.execute("SELECT id, check_spec FROM triggers WHERE check_spec IS NOT NULL").fetchall():

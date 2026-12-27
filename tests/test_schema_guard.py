@@ -360,7 +360,7 @@ class StartingHub(unittest.TestCase):
 
     def model_reads(self, path):
         """What reported_model says of each agent of the test below on the records at `path`, main and screen, and the
-        plans of the statement that it ran itself (made_reads), each different one once."""
+        plans of its own read of the agent's tasks (made_reads), each different one once."""
         db = sqlite3.connect(path)
         self.addCleanup(db.close)
         db.row_factory = sqlite3.Row
@@ -370,7 +370,9 @@ class StartingHub(unittest.TestCase):
                 for screen in (False, True):
                     said = hub.reported_model(agent, screen=screen)
                     says[agent, screen] = said and (said["model"], said["effort"], said["at"])
-                    plan = query_plans.plan_lines(db, *kept.ran[-1])    # after its read of runtime_since
+                    (read,) = [one for one in kept.ran if "FROM tasks t" in one[0]]      # nothing is kept of it yet
+                    del kept.ran[:]
+                    plan = query_plans.plan_lines(db, *read)
                     if plan not in plans:
                         plans.append(plan)
         return says, plans
@@ -401,8 +403,7 @@ class StartingHub(unittest.TestCase):
         self.assertEqual(get(base + "/ui/health?db=a-fleet")[1]["hub"]["schema"], [])           # no step refused
         says, plans = self.model_reads(path)
         self.assertEqual(says, right)
-        self.assertEqual(plans, [["SEARCH thread_events USING INTEGER PRIMARY KEY (rowid=?)", "SCALAR SUBQUERY 1",
-                                  "SEARCH t USING INDEX task_owner_state (owner=?)",
+        self.assertEqual(plans, [["SEARCH t USING INDEX task_owner_state (owner=?)",
                                   "SEARCH te USING COVERING INDEX thread_model_of (task=?)"]])
 
 

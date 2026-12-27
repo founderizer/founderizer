@@ -1109,6 +1109,9 @@ def migrate(schema_stepped=False):
         # the model that each session reported, for reported_model's two reads of each agent on the owner's team page:
         # with no index each one read every record of the agent's tasks. With `created` it opens the newest record alone
         "CREATE INDEX IF NOT EXISTS thread_model_of ON thread_events(task, id, created) WHERE type='model'",
+        # an agent's browser and screen tasks, for desktop_busy's read of each agent on the same page: with no index
+        # each one read every task that the agent ever had, with its texts
+        "CREATE INDEX IF NOT EXISTS task_desktop ON tasks(owner, id, state, needs) WHERE needs IN ('browser','screen')",
     ]:
         sql_step(statement, problems)
     chat_stop_uid_migrate(problems)

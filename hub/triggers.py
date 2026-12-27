@@ -2886,15 +2886,53 @@ def verify_view(agent, desired=None):
             "items": [dict(i, required=item_required(agent, i)) for i in json.loads(c["verify"])]}
 
 
+# The newest model record of each agent and of its screen sessions, kept in memory for reported_model: a read of the
+# owner's team page asks for each of them, and each ask went through every task that the agent ever had. A kept record is
+# never the answer by itself. Each ask reads the session records since the last ask, and the kept record's own row and
+# its task again, all in the moment of the caller's read: so what a session reported, a rename (AGENTS_RENAMED) and a
+# removed record are in the next answer, as with no kept record.
+MODELS_KEPT = {"db": None, "rows": {}}      # (agent, screen) -> (renames, since, last record read, its time, id or None)
+MODELS_NEAR = 2000                          # more session records since the last ask, and the tasks are read instead
+AGENTS_RENAMED = "agents_renamed"           # kv: how many times an agent of this fleet took a new name (rename_rows)
+MODEL_LANE = "t.owner=? AND (COALESCE(t.needs,'none')='screen')=? AND te.type='model' AND te.created>?"
+
+
+def newest_model(agent, screen, since):
+    """The row (id, data, created) of the agent's newest model record after `since`, or None."""
+    lane = (agent, int(screen), since)
+
+    def row(newest):
+        return q1("SELECT te.id, te.data, te.created FROM thread_events te CROSS JOIN tasks t ON t.id=te.task "
+                  f"WHERE te.id=? AND {MODEL_LANE}", (newest, *lane)) if newest else None
+
+    if MODELS_KEPT["db"] is not DB:
+        MODELS_KEPT.update(db=DB, rows={})
+    rows, renames = MODELS_KEPT["rows"], kv_get(AGENTS_RENAMED)
+    last = q1("SELECT id, created FROM thread_events ORDER BY id DESC LIMIT 1")
+    kept, found, known = rows.get((agent, screen)), None, False
+    if kept and last and kept[:2] == (renames, since) and 0 <= last["id"] - kept[2] <= MODELS_NEAR:
+        then = q1("SELECT created FROM thread_events WHERE id=?", (kept[2],))
+        if then and then["created"] == kept[3]:         # the same record still has that id
+            later = q1("SELECT MAX(te.id) id FROM thread_events te CROSS JOIN tasks t ON t.id=te.task "
+                       f"WHERE te.id>? AND {MODEL_LANE}", (kept[2], *lane))["id"]
+            found = row(later or kept[4])
+            known = found is not None or kept[4] is None
+    if not known:
+        # the agent's tasks first (CROSS JOIN keeps that order), then their model records from the index thread_model_of
+        found = row(q1("SELECT MAX(te.id) id FROM tasks t CROSS JOIN thread_events te ON te.task=t.id "
+                       f"WHERE {MODEL_LANE}", lane)["id"])
+    # only what is committed: the open rows of a write that this thread is in can go again with it
+    if last and (SNAP.conn is not None or not DB.in_transaction):
+        rows[agent, screen] = (renames, since, last["id"], last["created"], found and found["id"])
+    return found
+
+
 def reported_model(agent, screen=False):
     """The model and effort that the agent's newest session reported, from its own records: of its primary runtime,
     or with screen of its screen runtime (owner API 1.11), so that one never stands for the other. After a runtime
     switch only the new runtime's records count, so it is None until the new runtime reports."""
     since = 0.0 if screen else float(kv_get("runtime_since:" + agent) or 0)
-    # the agent's tasks first (CROSS JOIN keeps that order), then their model records from the index thread_model_of
-    r = q1("SELECT data, created FROM thread_events WHERE id=(SELECT MAX(te.id) FROM tasks t CROSS JOIN thread_events te "
-           "ON te.task=t.id WHERE t.owner=? AND te.type='model' AND (COALESCE(t.needs,'none')='screen')=? AND "
-           "te.created>?)", (agent, int(screen), since))
+    r = newest_model(agent, screen, since)
     if not r:
         return None
     d = json.loads(r["data"])
@@ -3545,10 +3583,14 @@ def switch_busy(name):
     unknown when a switch loses its late report, and that is true. Only a report finishes such a job, so it kept
     its agent busy for a switch with no end."""
     tasks = [tref(i) for i in running_turns(owner=name)]
-    chats = 0 if role_of(name) == "manager" else q1(     # (a message that the owner stopped keeps none: NOT_STOPPED)
+    # (a message that the owner stopped keeps none: NOT_STOPPED.) Only the agent that got a message can answer it, and
+    # its correction goes to the same agent. So both are looked for in this agent's own rows, by owner_reply_identity and
+    # ui_request_recipient: without that, each message of each agent went through every reply and message of the fleet
+    chats = 0 if role_of(name) == "manager" else q1(
         "SELECT COUNT(*) c FROM ui_requests u WHERE u.kind='message' AND u.recipient=? AND NOT EXISTS "
-        "(SELECT 1 FROM owner_reports r WHERE r.in_reply_to=u.request_id) AND NOT EXISTS "
-        f"(SELECT 1 FROM ui_requests n WHERE n.replaces_request_id=u.request_id) AND {NOT_STOPPED}", (name,))["c"]
+        "(SELECT 1 FROM owner_reports r WHERE r.agent=u.recipient AND r.in_reply_to=u.request_id) AND u.request_id NOT IN "
+        "(SELECT n.replaces_request_id FROM ui_requests n WHERE n.recipient=? AND n.replaces_request_id IS NOT NULL) "
+        f"AND {NOT_STOPPED}", (name, name))["c"]
     desk = desktop_busy(name)
     desk = tref(desk["id"]) if desk and desk["owner"] == name else None
     checks = checks_running(runner=name, online=False)

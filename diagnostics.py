@@ -614,6 +614,9 @@ def watch_stalls():
 #   request until its route begins, and the end. It has no call for a connection of a server in a protected file.
 # - A name comes from the code alone: a route of CPU_ROUTES with its method, a tool of the hub's list, a function of
 #   the timers, a thread of CPU_THREADS. Everything else is "other", so no id, value or text of a request is kept.
+# - A route of the owner's apps and tools ("/ui/") says who asked, with the calls of each: "(270 Mac app 553 + 15 owner
+#   tool)". That is a kind of CPU_ASKERS, by the User-Agent, and for the two apps of Apple's systems the build number
+#   beside it, the one value of a request in this line. It is what the program says of itself, and no proof of it.
 # - It takes no lock but its own, for one update of a small dict, and an error of the count fails nothing.
 
 CPU_EVERY = 600.0       # seconds between two lines
@@ -683,10 +686,19 @@ CPU_THREADS = frozenset("""
     session-token-count skill-marks stall-watch tailnet-names teams-sweep timers w1-sent
     watchdog-pings""".split())
 CPU_CONNECTIONS = "connections"
+# Who asks on a route of "/ui/": the kind and how its User-Agent begins, with the build number as the group where the
+# line says it. The PC's app sends no User-Agent, so "no name" is that app or a program that sends none either.
+CPU_ASKERS = tuple((kind, re.compile(begins)) for kind, begins in (
+    ("Mac app", r"Founderizer/([0-9]{1,6}) CFNetwork/"), ("iPhone app", r"FleetMobile/([0-9]{1,6}) CFNetwork/"),
+    ("owner tool", r"founderizer-(?:cli|owner)/"), ("script", r"(?:Python-urllib|curl)/"), ("browser", r"Mozilla/"),
+    ("no name", r"\Z")))
+CPU_ASKERS_KEPT = 8     # kinds and builds kept for one route in a window: a caller can send any number as its build
+CPU_ASKERS_SAID = 3     # and of them in the line, those with the most calls
 
 _own_time = time.thread_time
 _cpu_lock = threading.Lock()
 _cpu = {}               # name -> [calls that ended, seconds, wakes], since the last line
+_cpu_asked = {}         # name of a route of "/ui/" -> {who asked: calls that ended}, since the last line
 _cpu_window = 0         # the number of the window that these rows are of
 
 
@@ -801,9 +813,39 @@ def counted_route(kind=""):
         @functools.wraps(answer)
         def run(handler, *args, **kwargs):
             with counted(kind, route_name, handler):
-                return answer(handler, *args, **kwargs)
+                try:
+                    return answer(handler, *args, **kwargs)
+                finally:
+                    counted_asker(handler)
         return run
     return decorate
+
+
+def asker_name(words):
+    """The kind of CPU_ASKERS of a request with this User-Agent, with the build number of an app that gives it, else
+    "other": no other part of the words."""
+    for kind, begins in CPU_ASKERS:
+        found = begins.match(words)
+        if found:
+            return f"{kind} {int(found[1])}" if begins.groups else kind
+    return "other"
+
+
+def counted_asker(handler):
+    """Who asked, for the request that this thread has open: one more call of its kind, on a route of "/ui/" alone."""
+    try:
+        with _cpu_lock:
+            name = _account(threading.current_thread()).open[-1]
+        if " /ui/" not in name:
+            return
+        asker = asker_name(handler.headers.get("User-Agent") or "")
+        with _cpu_lock:
+            asked = _cpu_asked.setdefault(name, {})
+            if asker not in asked and len(asked) >= CPU_ASKERS_KEPT:
+                asker = "other"
+            asked[asker] = asked.get(asker, 0) + 1
+    except Exception:
+        pass
 
 
 def counted_as(kind, name, *args):
@@ -838,11 +880,20 @@ def counted_rest():
         pass
 
 
-def cpu_line(took, process, threads, rows):
+def askers_said(asked):
+    """" (270 Mac app 553 + 15 owner tool)" of the calls of each asker of one route, the most first, or nothing."""
+    most = sorted(asked.items(), key=lambda a: (-a[1], a[0]))
+    said = [f"{calls} {asker}" for asker, calls in most[:CPU_ASKERS_SAID]]
+    rest = sum(calls for _, calls in most[CPU_ASKERS_SAID:])
+    return f" ({' + '.join(said + [f'{rest} more'] * bool(rest))})" if said else ""
+
+
+def cpu_line(took, process, threads, rows, asked=None):
     """The journal's line of a window of `took` seconds in which the process ran `process` seconds, with its threads
     now and its rows of _cpu: "<name> <seconds>/<calls>" (a thread has no calls), with "(<n> wakes)" for a held request
-    that changes woke. That one and the connections have their own number also when it is small, and the names that do
-    not fit in CPU_LINE are in one sum."""
+    that changes woke, and with who asked (its rows of _cpu_asked) for a route of "/ui/". A held request and the
+    connections have their own number also when it is small, and the names that do not fit in CPU_LINE are in one
+    sum."""
     big, small, ended = [], [], {"tool": 0, "timer": 0, CPU_CONNECTIONS: 0, "request": 0}
     for name, (calls, s, wakes) in rows.items():
         (big if s >= CPU_LEAST or wakes or name == CPU_CONNECTIONS else small).append((s, name, calls, wakes))
@@ -857,7 +908,7 @@ def cpu_line(took, process, threads, rows):
             f"{seconds_of_few:.1f}/{few}. Seconds/calls by name:")
     for i, (seconds, name, calls, wakes) in enumerate(big):
         item = (f" {name} {seconds:.1f}" + ("" if name.startswith("thread ") else f"/{calls}") +
-                (f" ({wakes} wakes)" if wakes else "") + ",")
+                (f" ({wakes} wakes)" if wakes else "") + askers_said((asked or {}).get(name, {})) + ",")
         if len(line) + len(item) > CPU_LINE - 50:       # room for the words of the rest
             return line + f" and {len(big) - i} more {sum(b[0] for b in big[i:]):.1f}/{sum(b[2] for b in big[i:])}"
         line += item
@@ -890,13 +941,14 @@ class Spent:
                         read.append(account)
             if self.since is None or clock - self.since[0] >= CPU_EVERY:
                 with _cpu_lock:     # in one moment: a piece that ended since the reading is in the rows
-                    clock, process, rows = self.clock(), self.process(), dict(_cpu)
+                    clock, process, rows, asked = self.clock(), self.process(), dict(_cpu), dict(_cpu_asked)
                     _cpu.clear()
+                    _cpu_asked.clear()
                     _cpu_window += 1
                     for account in read:
                         account.window = _cpu_window
                 if self.since is not None:
-                    self.say(cpu_line(clock - self.since[0], process - self.since[1], len(threads), rows))
+                    self.say(cpu_line(clock - self.since[0], process - self.since[1], len(threads), rows, asked))
                 self.since = clock, process
         except Exception:
             self.say = None

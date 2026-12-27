@@ -102,8 +102,10 @@ class UiTeamRoutes:
             # only the agents of these lines: every released app refuses the whole answer for another name in
             # open_tasks (TeamSnapshot.validate since 1.6), such as an open task of an agent that team.json lost
             named = {line["agent"] for line in lines}
-            busy = {r["owner"]: r["c"] for r in q(f"SELECT owner, COUNT(*) c FROM tasks WHERE {OPEN_TASK} GROUP BY owner")
-                    if r["owner"] in named}
+            # the open tasks from their own index, as TASK_WAITS: grouped alone, SQLite goes through every task
+            busy = {r["owner"]: r["c"] for r in q(
+                f"SELECT owner, COUNT(*) c FROM tasks WHERE id IN (SELECT id FROM tasks WHERE {OPEN_TASK} AND id>0) "
+                "GROUP BY owner") if r["owner"] in named}
             team = json.loads(git_blob(rev, "team.json"))
             for line in lines:              # owner API 1.9: the settings at this revision, and what the runtime reported
                 line.update(team_line_settings(team, line["agent"]))

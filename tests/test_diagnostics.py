@@ -620,10 +620,10 @@ class Stalls(unittest.TestCase):
 
 def spent_rows(line):
     """The names of the journal's line of the hub's CPU time: {name: (seconds, calls)}, a thread's calls as None; the
-    wakes of a held request are left out."""
+    wakes of a held request and who asked are left out."""
     rows = {}
     for item in line.partition("by name:")[2].split(","):
-        name, seconds, calls = re.fullmatch(r"(?: and)? (.+?) (-?[0-9.]+)(?:/([0-9]+))?(?: \([0-9]+ wakes\))?",
+        name, seconds, calls = re.fullmatch(r"(?: and)? (.+?) (-?[0-9.]+)(?:/([0-9]+))?(?: \([^()]*\))*",
                                             item).groups()
         rows[name] = (float(seconds), calls and int(calls))
     return rows
@@ -638,7 +638,8 @@ class Spending(unittest.TestCase):
         diagnostics.pending()
         self.addCleanup(diagnostics.pending)
         self.now, self.process, self.journal, self.spent = [5000.0], [70.0], io.StringIO(), {}
-        for name, value in (("_own_time", lambda: self.spent.get(threading.get_native_id(), 0.0)), ("_cpu", {})):
+        for name, value in (("_own_time", lambda: self.spent.get(threading.get_native_id(), 0.0)), ("_cpu", {}),
+                            ("_cpu_asked", {})):
             patch = unittest.mock.patch.object(diagnostics, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -812,6 +813,45 @@ class Spending(unittest.TestCase):
             self.run_for(0.5)
         (line,) = self.ended(w)             # the two small names are /health and this thread's own
         self.assertIn(" 2 names under 1 s have 0.5/1. Seconds/calls by name: GET /events/* 0.5/1 (2 wakes)", line)
+
+    def asked(self, path, *words, seconds=1.0):
+        """One request to this route for each User-Agent of `words` (None: a request without one)."""
+        @diagnostics.counted_route()
+        def answer(handler):
+            self.run_for(seconds)
+        for agent in words:
+            answer(types.SimpleNamespace(command="GET", path=path, headers={"User-Agent": agent} if agent else {}))
+
+    def test_a_route_of_the_owners_apps_says_who_asked(self):
+        """The hub kept no word of who reads a page: a program that asked for the team page every two seconds could
+        not be told from the owner's (26 December 2026)."""
+        w, mac = self.watch(threading.current_thread()), "Founderizer/553 CFNetwork/3860.200.71 Darwin/25.1.0"
+        self.asked("/ui/team?db=a", mac, "founderizer-cli/1/mcp", mac, mac)
+        self.asked("/ui/state", "FleetMobile/97 CFNetwork/3860.200.71 Darwin/25.1.0", None, None)
+        self.asked("/health", mac)
+        (line,) = self.ended(w)
+        self.assertIn(" GET /ui/team 4.0/4 (3 Mac app 553 + 1 owner tool),", line)
+        self.assertIn(" GET /ui/state 3.0/3 (2 no name + 1 iPhone app 97),", line)
+        self.assertRegex(line, r" GET /health 1\.0/1(,|$)")          # no route of the apps: nobody is named
+        self.asked("/ui/team", "Mozilla/5.0 (X11; Linux x86_64)")
+        self.assertIn(" GET /ui/team 1.0/1 (1 browser)", self.ended(w)[0])          # the next window begins with nobody
+
+    def test_who_asked_is_a_kind_of_the_code_and_no_word_of_the_request(self):
+        secret = uuid.uuid4().hex
+        for words, kind in ((f"Founderizer/553 CFNetwork/{secret}", "Mac app 553"), ("Founderizer/ CFNetwork/1", "other"),
+                            (f"Founderizer/{secret} CFNetwork/1", "other"), ("Founderizer/1234567 CFNetwork/1", "other"),
+                            (f"founderizer-cli/1/{secret}", "owner tool"), ("founderizer-owner/1", "owner tool"),
+                            (f"curl/{secret}", "script"), ("Python-urllib/3.12", "script"), (secret, "other"),
+                            (f"x Founderizer/553 CFNetwork/{secret}", "other"), ("", "no name"), ("\n", "other")):
+            self.assertEqual(diagnostics.asker_name(words), kind, words)
+
+    def test_who_asked_has_a_bound_also_for_a_caller_that_sends_any_number(self):
+        w = self.watch(threading.current_thread())
+        self.asked("/ui/team", *(f"Founderizer/{n} CFNetwork/1" for n in range(100, 500)), seconds=0.01)
+        (kept,) = diagnostics._cpu_asked.values()
+        self.assertEqual((len(kept), sum(kept.values())), (diagnostics.CPU_ASKERS_KEPT + 1, 400))
+        (line,) = self.ended(w)
+        self.assertIn(" GET /ui/team 4.0/400 (392 other + 1 Mac app 100 + 1 Mac app 101 + 6 more)", line)
 
     def test_a_line_has_a_bound_and_says_how_much_it_left_out(self):
         rows = {f"GET /{'long/' * 20}{n}": [n, 1.0 + n, 0] for n in range(400)}
@@ -1090,6 +1130,7 @@ class OnTheHub(OwnerAPI):
         self.assertEqual(calls, {"GET /ui/state": 1, "GET /ui/tasks/*/events": 2, "route other": 2,
                                  "POST /ui/needs/*": 1, "apps GET /authorize": 1, "connections": 7})
         self.assertIn(" 7 connections, 7 requests, 0 tool calls, ", line)
+        self.assertRegex(line, r" GET /ui/tasks/\*/events [0-9.]+/2 \(2 script\),")        # who asked, by its User-Agent
         self.assertNotIn(secret, line)
         self.assertNotRegex(line, "471[12]")
 
