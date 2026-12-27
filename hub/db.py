@@ -528,6 +528,12 @@ CREATE TABLE IF NOT EXISTS owner_knowledge_ref(path TEXT NOT NULL, oid TEXT NOT 
 CREATE TABLE IF NOT EXISTS task_output_files(task INTEGER NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL,
   size INTEGER NOT NULL, updated_at REAL NOT NULL, lost REAL, PRIMARY KEY (task, path));
 CREATE INDEX IF NOT EXISTS task_output_blob ON task_output_files(sha256);
+-- B-538: one row for each file that the manager removed from a finished task's folder (outputs_remove), kept for good:
+-- what went (its SHA-256 and size), when, by whom and why. It holds no name of a file, because a name can hold a
+-- customer's: read_output counts these rows, and commit_outputs takes no later send of a folder that has one.
+CREATE TABLE IF NOT EXISTS task_output_removals(id INTEGER PRIMARY KEY, task INTEGER NOT NULL, sha256 TEXT NOT NULL,
+  size INTEGER NOT NULL, at REAL NOT NULL, by TEXT NOT NULL, why TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS task_output_removed ON task_output_removals(task);
 CREATE TABLE IF NOT EXISTS duty_history(id INTEGER PRIMARY KEY, responsibility INTEGER NOT NULL, ts REAL NOT NULL,
   by TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT);
 CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, about TEXT NOT NULL,

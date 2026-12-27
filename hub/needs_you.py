@@ -164,11 +164,11 @@ CLOUDFLARE_KEY_FORM = ("https://dash.cloudflare.com/?to=/:account/api-tokens&per
                        "%22%2C%22type%22%3A%22read%22%7D%5D&name=Founderizer%20door%20key%20maker")
 DOOR_CLOUDFLARE_KEY = (
     "A cloudflare key is one that only makes tokens. The owner makes it one time for that account, on Cloudflare's "
-    f"own form for it: {CLOUDFLARE_KEY_FORM} Give that address with nothing changed: never put a name or an id in "
-    "place of :account. It opens the form in the account that Cloudflare asks the owner to choose, or else in the one "
-    "whose name shows at the top left: if that is another account, the owner switches there and opens the address "
-    "again. The form comes filled in with the token's name, its two permissions, Account API Tokens: Edit and Account "
-    "Settings: Read, and no end date: the owner clicks Review token, makes the token and copies it into the card. "
+    f"own form: {CLOUDFLARE_KEY_FORM} Give that address with nothing changed: never a name or an id in place of "
+    ":account. It opens in the account that Cloudflare asks the owner to choose, or else in the one named at the top "
+    "left: if that is another, the owner switches there and opens the address again. The form comes filled in with "
+    "the token's name, its two permissions, Account API Tokens: Edit and Account Settings: Read, and no end date: the "
+    "owner clicks Review token, makes the token and copies it into the card. "
     "Write those steps in details, in your own words, with that full address and the account to choose. Ask for no "
     "other permission: the door makes its own work key from this key each day, with the permissions that its "
     "Cloudflare forms need")

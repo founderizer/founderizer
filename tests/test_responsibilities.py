@@ -2551,7 +2551,7 @@ TASK_CASE_COLUMNS = {
     **{f"{t}.task": _ONE for t in (
         "acts", "agent_limits", "attempts", "calls", "door_record", "history", "holds", "home_items", "mac_setups",
         "outcomes", "placements", "session_credentials", "signin_records", "task_labels", "thread_events",
-        "page_rows", "page_record", "task_output_files", "task_repo_refs")},
+        "page_rows", "page_record", "task_output_files", "task_output_removals", "task_repo_refs")},
 }
 
 

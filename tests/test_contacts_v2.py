@@ -1143,6 +1143,10 @@ class Conversations(Base):
         for key, task in (("work", work["id"]), ("part", part), ("own", own)):
             hub.q("INSERT INTO page_rows(page,list,key,value,by,made_by,updated,revision,task) "
                   "VALUES(1,'months',?,'1','agent:studio',?,1,1,?)", (key, ana["id"], task))
+        # B-538: why the manager removed a file of the open work's folder, and one of her conversation's
+        for task in (work["id"], own):
+            hub.q("INSERT INTO task_output_removals(task,sha256,size,at,by,why) VALUES(?,?,1,1,'manager','A phone "
+                  "number.')", (task, "a" * 64))
         for agent in ("studio", "vps"):
             helper_reports(agent, hub.CONVERSATION_TASKS, hub.FORGET_FEATURE)
         hub.history_catch_up(60)
@@ -1163,6 +1167,9 @@ class Conversations(Base):
         self.assertEqual([r["key"] for r in hub.q("SELECT key FROM page_rows ORDER BY key")], ["part", "work"])
         # her conversation task is the conversation: it goes as before
         self.assertEqual(tuple(self.task(own)[k] for k in ("title", "state")), (hub.REMOVED_TITLE, "canceled"))
+        # with why a file of its folder was removed; the record stays (B-538), and the open work's is whole
+        self.assertEqual({r["task"]: r["why"] for r in hub.q("SELECT task, why FROM task_output_removals")},
+                         {work["id"]: "A phone number.", own: hub.REMOVED_WORDS})
         # its sessions and its part's stay ones that a contact drives: no owner's file, no secret, no takeover
         part_ctx = ("test-generation", hub.tref(part), "1")
         for agent, here in (("studio", opened), ("vps", part_ctx)):

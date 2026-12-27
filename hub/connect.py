@@ -519,7 +519,8 @@ def cursor_triggers():
     for table in ("attempts", "reminders", "conversation_messages"):
         watch(table, [ident("tasks", "task")])
     # The files of a task's output in the hub's store (R15, commit_outputs): its row, for the apps' own pages of its
-    # files. A folder of before R15 that a send emptied has only its kv mark (OUTPUTS_CLEARED, below).
+    # files. A removal (outputs_remove) is such a change too. A folder that a send or a removal emptied has only its kv
+    # mark (OUTPUTS_CLEARED, below).
     watch("task_output_files", [ident("tasks", "task")])
     # A check-in (touch, a presence ping) moves its agent's row once in AGENT_PULSE_STEP seconds at most, and any other
     # column of it at once.

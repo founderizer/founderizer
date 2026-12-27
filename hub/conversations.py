@@ -514,6 +514,8 @@ def removed_words_rows(tids):
     DB.execute(f"UPDATE notes SET text=? WHERE task IN ({marks})", (REMOVED_WORDS, *tids))
     # Local Work Bridge (section 2.2): their handed-off and delivered branches go; open_work's tasks keep theirs
     DB.execute(f"DELETE FROM task_repo_refs WHERE task IN ({marks})", tuple(tids))
+    # why the manager removed files of them (outputs_remove): the record itself stays
+    DB.execute(f"UPDATE task_output_removals SET why=? WHERE task IN ({marks})", (REMOVED_WORDS, *tids))
     DB.execute(f"UPDATE questions SET text=?, answer=CASE WHEN answer IS NULL THEN NULL ELSE ? END, assumed=NULL, "
                f"access=NULL, "        # the thing that a question named as the access that it needs, in free words
                f"proposal=NULL "       # and the email or the change that it proposed to the owner

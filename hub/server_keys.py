@@ -373,7 +373,8 @@ AGENT_COLUMNS = (
     ("page_keeper_bytes", "agent"),         # artifacts stage 1: the bytes of the artifacts that the agent keeps
     ("company_layout", "agent"),            # Living Company canvas: persisted (x, y) node coordinates
     ("repo_writers", "agent"),              # B-374: who ever held write or deploy on a repository, under the new name
-    ("owner_knowledge_shares", "anchor"))   # Wave 2B: manager/lead anchor sharing an owner knowledge file to its subtree
+    ("owner_knowledge_shares", "anchor"),   # Wave 2B: manager/lead anchor sharing an owner knowledge file to its subtree
+    ("task_output_removals", "by"))         # B-538: who removed files of a finished task (outputs_remove)
 # The tables with one row for each agent. A row under the new name is what an agent of that name left before it
 # was removed by hand, so it goes first, and the renamed agent's own row takes the name.
 AGENT_ROWS = {"agents": "name", "agent_usage": "name", "machine_status": "agent", "machine_updates": "agent",
@@ -1291,6 +1292,8 @@ AGENT_REMOVAL = {
     ("company_layout", "agent"): "delete",
     # Wave 2B: removing an anchor agent deletes its knowledge-inheritance share rows (never widening access)
     ("owner_knowledge_shares", "anchor"): "delete",
+    # B-538: the record of a removal is kept for good, with the name of who made it
+    ("task_output_removals", "by"): "stays",
     # G-19: a readiness read is its agent's own (readiness_reads): it goes with it, so that a new agent of the name
     # never holds an earlier agent's read, and another agent's read of the row stays; who wrote a row stays as words
     ("readiness_agent_reads", "agent"): "delete", ("readiness_rows", "checked_by"): "stays"}

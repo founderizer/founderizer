@@ -11,6 +11,7 @@ import os
 import random
 import secrets
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -653,6 +654,44 @@ class Copies(OwnerAPI):
                     hub.read_bundle(path, str(other / "records"))
                     self.assertEqual(hub.blob_bytes(hashlib.sha256(text).hexdigest()), text)
                 hub.BLOB_KEY.update(key=None, dir=None)
+
+    def test_a_copy_made_after_a_removal_does_not_hold_the_file_and_its_restore_says_that_it_went(self):
+        """remove_outputs (B-538). The bugs: a copy of the fleet made after the removal that still holds the file, by
+        its name, its bytes or its SHA-256's blob; one that is refused, because a row names a blob that is gone."""
+        secret = b"Qu, Ana; 14 Elm Street\n"
+        tid = self.delivered({"ana-qu.csv": secret, "report.md": b"# Report\n\nDone.\n"})
+        hub.q("UPDATE tasks SET state='completed' WHERE id=?", (tid,))
+        name = f"outputs/T-{tid}/ana-qu.csv"
+        before, manifest = hub.backup_bundle(tempfile.mkdtemp(dir=self.tmp.name))
+        self.assertIn(name, manifest["files"])
+        gone, _ = hub.outputs_remove("manager", tid, [name], "It holds an address.")
+        self.assertEqual(set(gone), {name})
+        kept, left = hub.backup_outputs({}, {}, None)
+        self.assertEqual(([p for p, _, _ in kept], left), ([f"outputs/T-{tid}/report.md"], 0))
+        path, manifest = hub.backup_bundle(tempfile.mkdtemp(dir=self.tmp.name))
+        self.assertEqual((manifest["outputs"]["files"], manifest["outputs"]["left"]), (1, 0))
+        with zipfile.ZipFile(path) as zf:
+            self.assertFalse([n for n in zf.namelist() if "ana-qu" in n])
+            self.assertFalse([n for n in zf.namelist() if secret in zf.read(n)])
+        other = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        with patch.dict(hub.CFG, {"blob_dir": str(other / "blobs")}):
+            hub.BLOB_KEY.update(key=None, dir=None)
+            bundle = hub.read_bundle(path, str(other / "records"))
+            self.assertFalse(os.path.exists(hub.blob_path(hashlib.sha256(secret).hexdigest())))
+        # the copy's own records: the removal is in them, and the row of the file that stays is the only one
+        with contextlib.closing(sqlite3.connect(f"file:{other / 'records'}?mode=ro", uri=True)) as records:
+            self.assertEqual(records.execute("SELECT task, sha256, size, by, why FROM task_output_removals").fetchall(),
+                             [(tid, hashlib.sha256(secret).hexdigest(), len(secret), "manager",
+                               "It holds an address.")])
+            self.assertEqual(records.execute("SELECT task, path FROM task_output_files").fetchall(),
+                             [(tid, f"outputs/T-{tid}/report.md")])
+        self.assertNotIn(b"ana-qu", (other / "records").read_bytes())
+        hub.BLOB_KEY.update(key=None, dir=None)
+        self.assertNotIn(name, bundle["config"])
+        hub.outputs_not_copied(True)            # a restored hub's start: the removed file is no "lost" one
+        self.assertEqual((hub.outputs_lost(tid), sorted(hub.outputs_rows(tid))),
+                         (set(), [f"outputs/T-{tid}/report.md"]))
+        self.assertIn("1 file of this folder was removed by the manager on ", hub.outputs_removed_words(tid))
 
     def test_a_copy_is_refused_while_an_owner_file_of_the_store_cannot_be_read(self):
         """The bug (the R15 second reader's M2): a copy left out an owner's knowledge file whose blob or key the store

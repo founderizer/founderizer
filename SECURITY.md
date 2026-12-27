@@ -210,6 +210,50 @@ Known limits, each for the lane that owns its part (28 November 2026):
   tasks with their results and notes, those tasks' session steps (TR records), wake-ups and cases. Only the people's
   labels apart (B5) will narrow it.
 
+## Removing files of a finished task
+
+The manager alone can take named files of a finished task out of the hub's store, with the fleet tool `remove_outputs`
+(`outputs_remove` in `hub/task_outputs.py`); no session of the manager that a person's conversation drives has it. The
+hub deletes the rows of these files and then their bytes, and keeps no way back: a call without `why` changes nothing
+and shows what a removal would take, and that look is the only safety. So the answer of each look has a code of its own,
+and a call with `why` gives back the code of the look that its caller read: it takes a file only when that look, at the
+same task, showed it with the same SHA-256; else it removes nothing and asks for a new look. A code is good for one
+removal. The hub keeps these looks in memory, the newest 20 of all tasks together, and none over a restart. A look and
+a removal also work where `read_output` keeps the files from the manager (an agent with its Shell box off, a sealed run,
+a review pair, a redacted fault): a file with a customer's data or a leaked key must be removable whoever made it, and
+the tool shows the size and the SHA-256 of the files that the caller named, and never their content.
+
+For each file the hub keeps for good its task, SHA-256 and size, when it was removed, by whom and why
+(`task_output_removals`), and never its name. The reason is checked for keys as an agent's memory is (`PATTERN_FIELDS`
+in `hub/scrub.py`): a marker takes the place of a key that nobody registered, and the owner is asked to replace that
+key. The record of the call keeps only how many names it had, and how long its reason and the code of its look were, so
+that the removal of a person, which clears the reason for their tasks, leaves no second copy there.
+
+From then on the task's folder takes no files that come late, because they are the agent's folder of before the removal.
+Bytes that another task's file or an owner's knowledge file holds too stay for those, also while the hub saves that
+owner's file (`commit_kit_file` pins them until the row names them). Bytes that a copy of the fleet reads at that
+moment, or that a helper sent in the last 30 minutes, or that the disk does not let go, stay on the hub's disk for now:
+the answer counts them, the hub tries again by itself about once an hour, and nobody reads them under the removed file's
+name meanwhile. A name that can mean two files of the folder is refused, and nothing is removed.
+
+A removal does not reach:
+
+- Copies of the fleet that were made before. The Mac keeps the newest 7 of its automatic copies, so the file leaves
+  them as newer ones take their place; a copy that somebody saved by hand keeps it. A restore of a copy of before the
+  removal brings the file back, and the hub then has no record that it was removed.
+- An image or a snapshot of the hub's server at its provider, until it is deleted there.
+- The folder `outputs/T-<id>` on the agent's own machine, and each copy of the file that a session fetched
+  (`read_output`'s download line, `fleet.py fetch-output`).
+- The step records of the sessions that wrote or read the file, which `search_history` and `read_history` show until 90
+  days after that session's task ended (`RAW_KEEP` in `hub/sweeps.py`).
+- The same content in another place: a file sent with `attach_file`, a page, a message, or the words of a result.
+- The file's name in older records, with no end date: the arguments of earlier `read_output` calls, the hub's log line
+  of a download, and the hub's line to the requester that lists the files of a delivery. The step records of the
+  manager's own session that made the removal hold its whole call, with the names and the reason, for 90 days.
+- The git history of the configuration ref, for a task delivered before R15.
+
+A key or a password that a removed file held must still be replaced: whoever read the file may still hold it.
+
 ## Text from external tools and web pages
 
 The helper starts the fleet's external MCP servers through `tool_proxy.py` on

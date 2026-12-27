@@ -21,6 +21,7 @@ import copy
 import datetime
 import errno
 import fcntl
+import grp
 import gzip
 import hashlib
 import io
@@ -7335,6 +7336,43 @@ class AppSettingsPath(HostPath):
         for said in (json.dumps([first, second]), slurp(self.root + door.RECORD_FILE, "r")):
             self.assertNotIn("sk_test", said)
             self.assertNotIn(value, said)
+
+    @unittest.skipUnless(hasattr(fcntl, "F_SETLEASE"), "a lease on a file is Linux's own")
+    def test_env_add_gives_an_older_app_only_the_owner_s_turnstile_key_of_this_name(self):
+        """An app from before app-new: root's service file names its settings file under /var/www/<app>-nonroot. The
+        door needs no change for it: it sends the key that the owner saved for this app and this name, and no other."""
+        name, env = "WEB_TURNSTILE_SECRET_KEY", "/var/www/shop-api-nonroot/shared/.env"
+        os.makedirs(self.host + os.path.dirname(env))
+        with open(self.host + env, "w") as f:
+            f.write("PORT=8080\n")
+        os.chmod(self.host + env, 0o640)
+        os.chown(self.host + env, -1, os.getgid())      # macOS gives a new file the group of its folder
+        with open(self.host + "/etc/systemd/system/shop-api@.service", "w") as f:
+            f.write(f"[Service]\nUser={pwd.getpwuid(os.getuid()).pw_name}\nGroup={grp.getgrgid(os.getgid()).gr_name}\n"
+                    f"EnvironmentFile={env}\n")
+        self.names({f"app:shop-api:{name}": ref(21), "app:shop-api:OTHER_TOKEN": ref(22)})
+        self.hold(ref(21), self.KEY + "\n")
+        self.hold(ref(22), "another-value\n")
+        said = [self.call(ONE, "web-1", "env-add", "shop-api", "API_TURNSTILE_SECRET_KEY", "key")]
+        self.assertIn("no key of yours is saved for the door as app:shop-api:API_TURNSTILE_SECRET_KEY", said[0]["why"])
+        self.assertEqual(self.sent, [])
+        said.append(self.call(ONE, "web-1", "env-add", "shop-api", "OTHER_TOKEN", "key"))
+        said.append(self.call(ONE, "web-1", "env-add", "shop-api", name, "random"))
+        for got in said[1:]:
+            self.assertFalse(got["ok"], got)
+            self.assertIn("only a setting whose name ends in _TURNSTILE_SECRET_KEY, and only from key", json.dumps(got))
+        self.assertEqual(slurp(self.host + env, "r"), "PORT=8080\n")
+        said.append(self.call(ONE, "web-1", "env-add", "shop-api", name, "key"))
+        self.assertEqual((said[-1]["ok"], said[-1]["kind"]), (True, "own"), said[-1])
+        self.assertEqual(slurp(self.host + env, "r"), f'PORT=8080\n{name}="sk_test_a\\"b\\$c"\n')
+        self.assertEqual(os.stat(self.host + env).st_mode & 0o777, 0o640)
+        said.append(self.call(ONE, "web-1", "app-check", "shop-api"))
+        got = json.loads(said[-1]["out"])
+        self.assertEqual((got["file"], got["turnstile"], got["env-add"]), (env, [name], "ok"))
+        self.assertNotIn("PORT", said[-1]["out"])
+        for text in (json.dumps(said), slurp(self.root + door.RECORD_FILE, "r")):
+            self.assertNotIn("sk_test", text)
+            self.assertNotIn("another-value", text)
 
     def test_env_new_takes_no_value_and_no_key_that_is_not_the_caller_s(self):
         got = self.call(ONE, "web-1", "env-new", "shop", "SESSION_SECRET", "random", content=b"mine")

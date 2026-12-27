@@ -4195,24 +4195,30 @@ def commit_kit_file(path, data, message, more=None, author=None, allow=None, che
     owned = {one: content for one, content in writes.items() if owner_store_path(one)}
     if not owned:
         return kit_commit_again(writes, message, author, allow, check, pushing)
-    for content in owned.values():      # the blobs first: one that a later step does not name goes at the sweep
-        if content is not None:
-            blob_put(content)
-    rest = {one: content for one, content in writes.items() if one not in owned}
-    rev = kit_revision(fresh=True)
-    on_ref = {one: oid for one, oid in (owner_ref_files(rev) or {}).items() if one in owned}
-    rest.update({one: None for one in on_ref})      # the ref's own copies of these files go with the rest of the write
-    if rest:
-        commit = kit_commit_again(rest, message, author, allow, check, pushing)
-    else:
-        if check:
-            check(rev)
-        commit = rev
-    owner_ref_seen(on_ref)              # each text of the ref that this write took off never comes back (M1)
-    if getattr(TX, "open", 0):          # inside the caller's transaction: its commit is this write's
-        owner_store_rows(owned, author or "owner", now())
-    else:
-        owner_store_write(owned, author or "owner")
+    # Pinned from before the first blob until the rows name them: the git below can run with no LOCK, and a removal of a
+    # task's file with the same bytes (outputs_remove) dropped them meanwhile, so the saved file's row named bytes that
+    # were gone. Inside the caller's transaction the pin ends before that transaction's commit and still holds long
+    # enough: this thread has LOCK until the commit, and blob_drop looks at the pins and the rows under LOCK, so it
+    # finds the pin or the row; the sweep takes no blob that was written a short time ago (BLOB_SWEEP_AFTER).
+    with blob_pinned([hashlib.sha256(content).hexdigest() for content in owned.values() if content is not None]):
+        for content in owned.values():  # the blobs first: one that a later step does not name goes at the sweep
+            if content is not None:
+                blob_put(content)
+        rest = {one: content for one, content in writes.items() if one not in owned}
+        rev = kit_revision(fresh=True)
+        on_ref = {one: oid for one, oid in (owner_ref_files(rev) or {}).items() if one in owned}
+        rest.update({one: None for one in on_ref})  # the ref's own copies of these files go with the rest of the write
+        if rest:
+            commit = kit_commit_again(rest, message, author, allow, check, pushing)
+        else:
+            if check:
+                check(rev)
+            commit = rev
+        owner_ref_seen(on_ref)          # each text of the ref that this write took off never comes back (M1)
+        if getattr(TX, "open", 0):      # inside the caller's transaction: its commit is this write's
+            owner_store_rows(owned, author or "owner", now())
+        else:
+            owner_store_write(owned, author or "owner")
     changed()                           # an owner's knowledge file: the apps read the catalog again (live_changes)
     return commit
 

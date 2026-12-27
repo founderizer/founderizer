@@ -2572,6 +2572,12 @@ def call_record_args(name, args):
     if name == "review_verdict":        # review plan R1: a pair's verdicts stay hidden until both are in
         return json.dumps(dict(args, verdict="[kept apart]",
                                findings=f"[{len(args.get('findings') or [])} findings, kept apart]"))
+    if name == "remove_outputs":        # B-538: how many files, and no name of one, which can hold a customer's
+        # nor the reason: task_output_removals is the one place that keeps it, and a person's removal clears it there
+        # (removed_words_rows), but not in this record, which is of the manager's own session; nor the look's code: a
+        # caller can write a name or a customer's number there, also one of a code's form, and nothing reads it later
+        sizes = {k: f"[{len(str(args[k]))} characters]" for k in ("why", "look") if args.get(k)}
+        return json.dumps(dict(args, paths=f"[{len(args.get('paths') or [])} names]", **sizes))
     if name == "page_data" and "value" in args:
         return json.dumps(dict(args, value=f"[{len(json.dumps(args['value'], ensure_ascii=False))} bytes]"))
     return json.dumps(args)

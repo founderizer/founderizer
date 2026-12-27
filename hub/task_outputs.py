@@ -1990,9 +1990,10 @@ def output_sum(data):
     return hashlib.sha256(data).hexdigest(), len(data)
 
 
-# kv "outputs_cleared:<task id>": a task of before R15 whose folder on the configuration ref a send to the hub's store
-# took the place of with no file at all (commit_outputs). With no row and no such mark, a task's folder is the one that
-# the configuration ref holds, read only (task_outputs).
+# kv "outputs_cleared:<task id>": a task whose folder in the hub's store holds no file, because a send with no file at
+# all took its place (commit_outputs) or because the manager removed its last file (outputs_remove, also for a task
+# that was only ever in the store). With no row and no such mark, a task's folder is the one that the configuration ref
+# holds, from before R15, read only (task_outputs).
 OUTPUTS_CLEARED = "outputs_cleared:"
 
 
@@ -2008,8 +2009,8 @@ def outputs_on_ref(ref, rev=None):
 
 
 def outputs_stored(tid):
-    """True when the hub's store holds task `tid`'s folder (R15): a row of it, or the mark that a send cleared it
-    (OUTPUTS_CLEARED). Else its folder is the configuration ref's, from before R15, read only."""
+    """True when the hub's store holds task `tid`'s folder (R15): a row of it, or the mark that a send or a removal
+    cleared it (OUTPUTS_CLEARED). Else its folder is the configuration ref's, from before R15, read only."""
     return bool(read_row("SELECT 1 FROM task_output_files WHERE task=? LIMIT 1", (tid,))) or \
         kv_get(OUTPUTS_CLEARED + str(tid)) is not None
 
@@ -2203,8 +2204,16 @@ def commit_outputs(agent, t, files, early=False, facts=None):
     helper's bytes too, before they are stored: else an owner's change that dropped the same bytes at that moment
     (blob_drop) left a row with no blob (the R15 second reader's B2-3, round 2). One that left the store before
     (blob_touched) is a KitFault 503: the helper sends it again. A file of the mark `lost` (outputs_not_copied) that
-    comes again is kept again, and its mark goes."""
+    comes again is kept again, and its mark goes.
+
+    A finished task that the manager removed files of takes no send at all any more (OutputsClosed): files that come
+    late (late_outputs) are the agent's folder of before the removal, and a changed file has another SHA-256. Its
+    callers and outputs_remove hold OUTPUTS_COMMIT, so no removal comes between this read and the rows."""
     ref, tid = tref(t["id"]), t["id"]
+    if outputs_closed(tid):
+        raise OutputsClosed(409, f"The hub did not keep the files of outputs/{ref}/ that came late: the manager "
+                                 f"removed files of this finished task, so its folder takes no more files. Nothing is "
+                                 f"needed from you")
     held = outputs_rows(tid)
     old = [] if held or outputs_stored(tid) else outputs_held(ref)     # a task of before R15: its folder on the ref
     sums = {path: output_sum(data) for path, data in files.items()}
@@ -2245,6 +2254,295 @@ def commit_outputs(agent, t, files, early=False, facts=None):
     if facts is not None:
         facts["gone"] = left
     return outputs_digest(files)
+
+
+# ---- the removal of named files of a finished task (remove_outputs, the manager's tool; B-538)
+OUTPUTS_WHY_MAX = 300                   # characters of a removal's reason
+OUTPUTS_SAME_NAMED = 10                 # tasks with the same bytes that one line of the answer names
+# What a removal does not reach, in the two sentences of its answer; SECURITY.md has the whole list ("Removing files of
+# a finished task").
+OUTPUTS_NOT_REACHED = ("Not reached: older copies of the fleet (a restore of one brings the file back and loses this "
+                       "record), server images, the agent's own folder, fetched copies, session records (90 days after "
+                       "the task), files sent or on a page, the file's name in older records, and old git history. A "
+                       "leaked key must still be replaced.")
+# and what a look says of it before the removal, when its caller can still act on it
+OUTPUTS_BEFORE = ("A restore of an older copy of the fleet brings a removed file back, and a leaked key must still be "
+                  "replaced.")
+# {the look's code: (task id, {whole path: sha256})} of the files that each look showed (t_remove_outputs without why),
+# the oldest look first, under LOCK. Only the answer of a look has its code, and a removal gives it back, so a removal
+# takes a file only as the answer that its caller read showed it (outputs_as_looked). In memory alone, so a restart of
+# the hub loses them, and OUTPUTS_LOOKS_MOST at most, of all tasks together: the caller then looks again.
+OUTPUTS_LOOKS = {}
+OUTPUTS_LOOKS_MOST = 20
+# What the answer says of a name that the configuration ref tracks, where a removal from the store does not reach
+OUTPUTS_ON_BRANCH = "the fleet's configuration branch holds a file of this name, which this tool does not remove"
+
+
+def outputs_closed(tid):
+    """True when task `tid` has ended and the manager removed files of its folder: it takes no send any more."""
+    return bool(read_row(f"SELECT 1 FROM task_output_removals r JOIN tasks t ON t.id=r.task WHERE r.task=? AND "
+                         f"t.state IN ({','.join('?' * len(TERMINAL))}) LIMIT 1", (tid, *TERMINAL)))
+
+
+def outputs_removed_words(tid):
+    """What a reader of task `tid`'s folder is told of its removed files: how many and when, or "" with none. The
+    record holds no name, so it never says that a name which a reader asked for was one of them."""
+    r = read_row("SELECT COUNT(*) n, MIN(at) first, MAX(at) last FROM task_output_removals WHERE task=?", (tid,))
+    if not r["n"]:
+        return ""
+    first, last = owner_day(r["first"]), owner_day(r["last"])
+    return (f"{r['n']} file{' of this folder was' if r['n'] == 1 else 's of this folder were'} removed by the manager "
+            f"on {last}." if first == last else
+            f"{r['n']} files of this folder were removed by the manager, the last on {last}.")
+
+
+def outputs_named(ref, paths):
+    """The files that a call of remove_outputs names: ({whole path: the place of its first name in `paths`}, the same
+    of the names alone that were given whole, from outputs/<ref>/ on), or a ToolError. The refusal gives the place of a
+    bad name and never the name, because a refusal goes into the hub's log."""
+    folder, allow, named, whole = f"outputs/{ref}/", outputs_allow(ref), {}, {}
+    if not isinstance(paths, list) or not 1 <= len(paths) <= OUTPUTS_FILES:
+        raise ToolError(f"paths is a list of 1 to {OUTPUTS_FILES} names of files in {folder}. Nothing was removed.")
+    for place, path in enumerate(paths, 1):
+        path = path.strip() if isinstance(path, str) else ""
+        given_whole = path.startswith(folder)
+        path = path if given_whole else folder + path
+        if not allow.match(path):
+            raise ToolError(f"Name {place} of paths is not a file inside {folder}, so nothing was removed: "
+                            f"{OUTPUTS_BAD_NAME}, or it goes outside the folder.")
+        named.setdefault(path, place)
+        if given_whole:
+            whole.setdefault(path, place)
+    return named, whole
+
+
+def outputs_one_meaning(ref, whole, rows):
+    """Raise a ToolError, with nothing changed, when a name of a removal can mean two files that are there (rows: the
+    folder's). A folder may hold a.csv and, in a folder outputs/<ref>/ of its own, outputs/<ref>/a.csv. read_output
+    lists the second by that short name, which is also the whole path of the first: the first went for good when the
+    second was meant. whole: the names given from outputs/<ref>/ on (outputs_named); every other name has one meaning.
+
+    Known limit: with a third such folder inside the second, the middle file goes only after the innermost one."""
+    folder = f"outputs/{ref}/"
+    for path, place in whole.items():
+        if path in rows and folder + path in rows:
+            raise ToolError(f"Name {place} of paths can mean two files of {ref}, so nothing was removed: one of them "
+                            f"is in a folder {folder} inside the task's folder. For that one, give its whole path, "
+                            f"with {folder} two times in front. For the other one, give its short name, without "
+                            f"{folder}.")
+
+
+def outputs_look_kept(tid, found):
+    """Keep what a look at task `tid` showed (found: {whole path: (sha256, size)}), and return the look's code, for its
+    answer: the one removal that gives this code back takes these files, with these bytes, and no others
+    (outputs_as_looked). The looks of before stay, also of the same task: nobody has read this one's answer yet."""
+    with LOCK:
+        code = secrets.token_hex(6)
+        while code in OUTPUTS_LOOKS:    # drawn a second time: the look that has it keeps it, with its own bytes
+            code = secrets.token_hex(6)
+        OUTPUTS_LOOKS[code] = (tid, {path: sha for path, (sha, _) in found.items()})
+        while len(OUTPUTS_LOOKS) > OUTPUTS_LOOKS_MOST:
+            OUTPUTS_LOOKS.pop(next(iter(OUTPUTS_LOOKS)))
+    return code
+
+
+def outputs_as_looked(tid, named, rows, look):
+    """Raise a ToolError, with nothing changed, unless the look with the code `look` was at task `tid` and showed each
+    named file that is there (rows: the folder's) with the bytes that it has now. The files of a delivery can come late,
+    between the look and the call with why (late_outputs): other bytes under the same name then went for good, and
+    nobody had seen them. The caller gives the code, because the task's newest look can be one whose answer is still on
+    its way, with bytes that nobody saw either. named: {whole path: its place} (outputs_named). Under LOCK, in the
+    removal's transaction."""
+    there = [path for path in named if path in rows]
+    if not there:
+        return                              # nothing goes, and the answer says so
+    again = "call remove_outputs with the same task and paths, and without why."
+    task, shown = OUTPUTS_LOOKS.get(look, (None, {}))
+    if task != tid:
+        raise ToolError(f"Look first, so nothing was removed: {again} Then give the code of its answer as look. The "
+                        f"hub has no look at {tref(tid)} with the code of this call: it keeps only its newest looks, "
+                        f"each for one removal, and none when it starts again.")
+    for path in there:
+        if shown.get(path) != rows[path][0]:
+            raise ToolError(f"Name {named[path]} of paths changed since that look at {tref(tid)}, or the look did not "
+                            f"show it, so nothing was removed. Look again: {again}")
+
+
+def outputs_same_bytes(agent, tid, sha, left):
+    """Who else holds the bytes of a file that a removal takes from task `tid`'s folder, in words, or "": another file
+    of the folder (left: its rows without the named ones), an owner's knowledge file (never which one), and other
+    tasks by their numbers; a task that `agent` does not see (narrowed_from) only as one."""
+    held = [f"another file of {tref(tid)}"] if any(row[0] == sha for row in left.values()) else []
+    if read_row("SELECT 1 FROM owner_knowledge WHERE sha256=? LIMIT 1", (sha,)):
+        held.append("an owner's knowledge file")
+    others = [r["task"] for r in read_rows("SELECT DISTINCT task FROM task_output_files WHERE sha256=? AND task<>? "
+                                           "ORDER BY task", (sha, tid))]
+    seen = [n for n in others if (t := read_row("SELECT * FROM tasks WHERE id=?", (n,))) is not None and
+            not narrowed_from(t, None, agent)]
+    held += [tref(n) for n in seen[:OUTPUTS_SAME_NAMED]]
+    more = len(others) - len(seen[:OUTPUTS_SAME_NAMED])
+    if more:
+        held.append(f"{more} more task{'' if more == 1 else 's'}")
+    return ", ".join(held)
+
+
+def outputs_removable(agent, tid):
+    """Raise a ToolError, with nothing changed, unless task `tid` is one whose named files a removal takes: it exists,
+    `agent` sees it, and it has ended. Asked again inside the removal's transaction.
+
+    It asks less than read_output on purpose: a look and a removal also work where that tool keeps the files from the
+    manager (t_read_output: an agent with its Shell box off, a sealed run, a review pair, a redacted fault). A file with
+    a customer's data or a leaked key must be removable whoever made it, and remove_outputs shows only what the caller
+    named, with its size and SHA-256, and never a file's content."""
+    ref = tref(tid)
+    t = read_row("SELECT * FROM tasks WHERE id=?", (tid,))
+    if t is None or narrowed_from(t, None, agent):
+        raise ToolError(f"There is no task {ref} here. Nothing was removed.")
+    if t["state"] not in TERMINAL:
+        raise ToolError(f"{ref} has not ended ({t['state']}), so nothing was removed: its own session replaces the "
+                        f"folder. Ask it to take the file out and to send the folder again (report_progress with "
+                        f"outputs).")
+
+
+def outputs_in_store(tid):
+    """Raise a ToolError when the files of task `tid` are still those of before R15 on the configuration ref, which a
+    removal from the store does not reach."""
+    ref = tref(tid)
+    if outputs_stored(tid):
+        return
+    try:
+        on_ref = outputs_on_ref(ref)
+    except Refusal:
+        raise ToolError(f"The hub cannot read where the files of {ref} are now, so nothing was removed. Try again in a "
+                        f"minute.") from None
+    if on_ref:
+        raise ToolError(f"{ref} is a task of before the hub's own store: its files are still on the fleet's "
+                        f"configuration branch, where this tool removes nothing. Nothing was removed.")
+
+
+def outputs_branch_names(ref):
+    """The paths of outputs/<ref>/ that the configuration ref tracks, or None when git gives no answer now. A task of
+    before R15 that sent its folder again later has its files in the store and the older ones on the ref."""
+    try:
+        return {e[4] for e in outputs_on_ref(ref)}
+    except Refusal:
+        return None
+
+
+def outputs_remove(agent, tid, named, why, whole=None, look=None):
+    """Remove the files `named` (whole paths) of the finished task `tid` from the hub's store, for good:
+    ({path: (sha256, size)} of the removed ones, the folder's rows that stay). A name that is not there is no error,
+    and a call that finds none of its names writes nothing. whole: the names that the caller gave whole
+    (outputs_named), none of which may mean two files (outputs_one_meaning). look: the code of the look that the caller
+    read, or "" for none: take a file only as that look showed it (outputs_as_looked), as the tool does; `named` is then
+    outputs_named's. None asks for no look.
+
+    One transaction under OUTPUTS_COMMIT, as each send of the folder takes it: the task's state read again, the rows,
+    one record for each file (task_output_removals: no name), the folder's mark when its last file went
+    (OUTPUTS_CLEARED, else its readers would fall back to the configuration ref), the digest of its last send
+    (OUTPUTS_SENT, which no longer says what the folder holds) and one line of the log. Then the bytes leave the disk,
+    but those that another row names, a copy reads now or a helper sent a short time ago, and those that the disk did
+    not let go (blob_drop, which says nothing of it; blob_sweep takes the last three later). A download line of
+    read_output for one of them ends by itself: attachment_file looks for its row."""
+    ref = tref(tid)
+    with OUTPUTS_COMMIT:
+        outputs_removable(agent, tid)
+        outputs_in_store(tid)               # git, so before the transaction
+        with transaction():
+            outputs_removable(agent, tid)
+            rows = outputs_rows(tid)
+            outputs_one_meaning(ref, whole or {}, rows)
+            if look is not None:            # here, with the rows that go: a send can land until this transaction
+                outputs_as_looked(tid, named, rows, look)
+            gone = {path: rows.pop(path) for path in named if path in rows}
+            if gone:
+                t0 = now()
+                DB.executemany("DELETE FROM task_output_files WHERE task=? AND path=?", [(tid, path) for path in gone])
+                DB.executemany("INSERT INTO task_output_removals(task, sha256, size, at, by, why) VALUES(?,?,?,?,?,?)",
+                               [(tid, sha, size, t0, agent, why) for sha, size in gone.values()])
+                if not rows:
+                    kv_set_rows(OUTPUTS_CLEARED + str(tid), str(t0))
+                kv_set_rows(OUTPUTS_SENT + str(tid), None)
+                log_row(agent, f"removed {len(gone)} file{'' if len(gone) == 1 else 's'} of {ref}'s output for good")
+        if gone:                            # one removal for each look; a call that removed nothing keeps it, and so
+            with LOCK:                      # does one whose commit failed: used up only here, after the commit
+                OUTPUTS_LOOKS.pop(look, None)
+    blob_drop({sha for sha, _ in gone.values()})
+    return gone, rows
+
+
+def t_remove_outputs(agent, a):
+    """remove_outputs: the manager takes named files of a finished task out of the hub's store, for good (B-538). With
+    no `why` it only shows what a removal would take: that look is the one safety, since nothing brings a file back, so
+    its answer has a code of its own (outputs_look_kept), and a call with `why` gives that code as `look` and takes only
+    files that this look showed, with the same bytes (outputs_as_looked).
+
+    Only the manager has it (TOOLS), and none of its sessions that a contact drives (tools_for, as request_secret and
+    note_secret); a session with the Shell box off has the closed lists of its kind, which do not name it. The first
+    line of the answer names no file, because the record of the call keeps that line (CALLS_FIRST_LINE), as it keeps
+    the count of `paths` and not the names, and of `why` and `look` the length (call_record_args). `why` stays for good
+    in task_output_removals alone, as one line in which no key stands (PATTERN_FIELDS); when it cannot be checked, the
+    removal stands and keeps [withheld] (pattern_reason)."""
+    if not re.fullmatch(r"T-[1-9][0-9]{0,14}", str(a.get("task") or "").strip()):      # nothing around it to guess from
+        raise ToolError("task is the id of one task, for example T-7. Nothing was removed.")
+    tid = parse_task(a["task"])
+    ref, folder = tref(tid), f"outputs/{tref(tid)}/"
+    named, whole = outputs_named(ref, a.get("paths"))
+    why = a.get("why")
+    if why is not None and not isinstance(why, str) or len((why or "").strip()) > OUTPUTS_WHY_MAX:
+        raise ToolError(f"why is a text of 1 to {OUTPUTS_WHY_MAX} characters. Nothing was removed.")
+    sent, unchecked = (why or "").strip(), ""
+    why = " ".join(sent.split())
+    guard(agent, why)
+    if why:                                 # as it was sent, and as the line that the hub keeps of it
+        why, unchecked = pattern_reason(sent, pattern_line)
+    if any(re.search(rf"(?<![\w+-]){re.escape(path.rpartition('/')[2])}(?![\w+-])", why, re.I) for path in named):
+        raise ToolError("why names one of the files, and the hub keeps it for good: say why without a file's name. "
+                        "Nothing was removed.")
+    outputs_removable(agent, tid)
+    branch = outputs_branch_names(ref)      # git, so before the removal: a fault of it stops nothing
+    if why:
+        gone, left = outputs_remove(agent, tid, named, why, whole, str(a.get("look") or "").strip())
+    else:
+        outputs_in_store(tid)
+        left = outputs_rows(tid)
+        outputs_one_meaning(ref, whole, left)
+        gone = {path: left.pop(path) for path in named if path in left}
+        code = outputs_look_kept(tid, gone) if gone else ""     # one that finds nothing is no look to go by
+    lines, stay = [], 0                     # stay: removed files whose bytes no other file holds and the disk still has
+    for path in named:
+        name = path[len(folder):]
+        too = path in (branch or ())
+        if path not in gone:
+            lines.append(f"- {name}: not there" + (f", but {OUTPUTS_ON_BRANCH}" if too else "") +
+                         (f"; the file that read_output lists as {path} is another one, whose whole path is "
+                          f"{folder}{path}" if path in whole and (folder + path in left or folder + path in gone)
+                          else ""))
+            continue
+        sha, size = gone[path]
+        there = blob_there(sha)             # not for a file that a restored copy did not hold (outputs_not_copied)
+        same = outputs_same_bytes(agent, tid, sha, left) if there else ""
+        stay += bool(why and there and not same)
+        lines.append(f"- {name}: {'removed, ' if why else ''}{size:,} bytes, SHA-256 {sha}" +
+                     (f"; the same bytes stay with {same}" if same else
+                      "; its bytes are still on the hub's disk, and the hub tries again by itself to remove them"
+                      if why and there else "") +
+                     (f"; {OUTPUTS_ON_BRANCH}" if too else ""))
+    if branch is None:
+        lines.append("The hub cannot read now whether the fleet's configuration branch holds one of these names.")
+    count, away = len(gone), len(named) - len(gone)
+    files = f"{count} file{'' if count == 1 else 's'}"
+    if not count:
+        return "\n".join([f"Nothing to remove: {ref}'s folder on the hub holds none of the {len(named)} named "
+                          f"file{'' if len(named) == 1 else 's'}.", *lines])
+    missing = f" {away} name{' is' if away == 1 else 's are'} not there." if away else ""
+    if why:
+        still = f" The bytes of {stay} are still on the hub's disk." if stay else ""
+        return "\n".join([f"Removed {files} of {ref} for good.{missing}{still}{unchecked}", *lines,
+                          OUTPUTS_NOT_REACHED])
+    return "\n".join([f"Nothing is removed yet. A removal takes {files} of {ref} and cannot be undone.{missing}",
+                      *lines, OUTPUTS_BEFORE, f"To remove, call remove_outputs again with the same task and paths, "
+                                              f"with look {code} and with why."])
 
 
 # kv "outputs_early:<task id>": "<attempt>:<count>" of the sends of its folder before delivery (report_progress
@@ -2463,6 +2761,10 @@ def outputs_sentence(agent, t, answer, delivered=False, completed=False, early=N
                 kv_set(OUTPUTS_SENT + str(tid), "?")     # until the commit is known: a send meanwhile asks git
             try:
                 commit = commit_outputs(agent, t, files, early=bool(early), facts=facts)
+            except OutputsClosed as e:
+                with area("quiet"):
+                    kv_set(OUTPUTS_SENT + str(tid), None)       # as the removal left it: no send holds the folder
+                return " ".join(part for part in (f"{e}.", aside) if part)
             except Refusal as e:
                 if isinstance(e, KitFault) and completed and not delivered:
                     with LOCK:

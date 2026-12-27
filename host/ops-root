@@ -6304,9 +6304,14 @@ def do_app_new(req, data):
 
 
 @form("app-check", write=False, help="the checks of an app's shape, as root: its users, owners and modes, its release "
-                                      "helper, its service and its runner")
+                                      "helper, its service and its runner; of an older app, which app-new did not "
+                                      "make: its settings file, its Turnstile secrets by name, and if env-add writes "
+                                      "there")
 def do_app_check(req, data):
     name = req["args"][0]
+    older = older_app(name)
+    if older:
+        return check_older(older)
     n = app_names(name)
     out = {}
     for user, shell in ((f"{name}-app", "/usr/sbin/nologin"), (f"{name}-deploy", "/bin/bash")):
@@ -6608,17 +6613,34 @@ def do_unit_new(req, data):
     return f"{unit} is installed and enabled: the app's first release starts it"
 
 
-def add_setting(req, data):
-    app, name, source = req["args"]
-    n = app_names(app)
-    if not os.path.isfile(P(n["settings"])):
-        raise Refused(f"{app} is no app of this host: app-new makes it first")
+def setting_value(data):
+    "The value that the door sent on stdin: one line of text. No refusal shows it."
     try:
         value = (data or b"").decode("utf-8")
     except UnicodeDecodeError:
         raise Refused("the value is UTF-8 text") from None
     if not value or len(value) > VALUE_MAX or re.search(r"[\x00-\x1f\x7f]", value):
         raise Refused(f"the value comes on stdin, one line of at most {VALUE_MAX} characters")
+    return value
+
+
+def with_setting(app, text, name, value, names=()):
+    "The bytes of a settings file with one more line; Refused when the name is there already, in a line or in `names`."
+    for line in [f"{known}=" for known in names] + text.split("\n"):
+        s = line.strip()
+        if s and s[0] not in "#;" and s.partition("=")[0].strip() == name:
+            raise Refused(f"{name} is in {app}'s settings already: a new value of a key goes where the old one is")
+    if not VALUE_PLAIN.fullmatch(value):        # systemd's own quotes: a backslash keeps \ " ` and $ as they are
+        value = '"' + re.sub(r'([\\"`$])', r"\\\1", value) + '"'
+    return (text + ("\n" if text and not text.endswith("\n") else "") + f"{name}={value}\n").encode()
+
+
+def add_setting(req, data):
+    app, name, source = req["args"]
+    n = app_names(app)
+    if not os.path.isfile(P(n["settings"])):
+        raise Refused(f"{app} is no app of this host: app-new makes it first")
+    value = setting_value(data)
     try:
         st = os.lstat(P(n["env"]))
         with open(P(n["env"]), encoding="utf-8") as f:
@@ -6627,13 +6649,7 @@ def add_setting(req, data):
         raise Refused(f"{n['env']} cannot be read here: app-new makes it") from None
     if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or (os.geteuid() == 0 and st.st_uid != 0):
         raise Refused(f"{n['env']} is not root's file of mode 0600: app-check says what is wrong")
-    for line in text.split("\n"):
-        s = line.strip()
-        if s and s[0] not in "#;" and s.partition("=")[0].strip() == name:
-            raise Refused(f"{name} is in {app}'s settings already: a new value of a key goes where the old one is")
-    if not VALUE_PLAIN.fullmatch(value):        # systemd's own quotes: a backslash keeps \ " ` and $ as they are
-        value = '"' + re.sub(r'([\\"`$])', r"\\\1", value) + '"'
-    replace(n["env"], (text + ("\n" if text and not text.endswith("\n") else "") + f"{name}={value}\n").encode(), 0o600)
+    replace(n["env"], with_setting(app, text, name, value), 0o600)
     said = "32 random bytes of the door" if source == "random" else f"the key that the owner saved as app:{app}:{name}"
     return f"{name} is in {app}'s settings, from {said}: the app reads it when it next starts"
 
@@ -6647,9 +6663,419 @@ def do_env_new(req, data):
 
 
 @form("env-add", kind="own", help="a new setting in an app's settings file, after its first release: <app> <NAME> "
-                                  "random|key, the value on stdin (the door's), on a fix host only")
+                                  "random|key, the value on stdin (the door's), on a fix host only; an older app, "
+                                  "which app-new did not make, takes only a <NAME> that ends in "
+                                  "_TURNSTILE_SECRET_KEY, from key")
 def do_env_add(req, data):
-    return add_setting(req, data)
+    older = older_app(req["args"][0])
+    return add_older_setting(older, req, data) if older else add_setting(req, data)
+
+
+# ---- the settings file of an older app
+#
+# An older app came to its host before app-new: it has no record in APPS and no /var/www/<app>. Its one settings file is
+# /var/www/<app>-nonroot/shared/.env: code makes that path from the app's name, and no caller gives one. The file
+# counts only when a service file that only root writes names exactly it (older_units). Then env-add adds one Turnstile
+# secret to it, from the key that the owner saved for this app and this name, and app-check says how the file stands.
+#
+# The app's own user can own the file and its folder: it can put another file or a link under each name at any moment,
+# and a program of it can save the file. So root opens each folder with no link followed and works on the open file. It
+# never replaces the file: it adds its one line at the end, in place, while it holds a write lease on it (FileLease).
+# So no save of another program is lost, and no byte that was there changes. A program that waits to write can have read
+# the file before the line: the last looks see it, and the line is taken back. The very last look is at the file's
+# whole path, in one call of the kernel. A file of root's with the app's group, moved in under the name by a user who
+# may rename it, gains that user nothing: its bytes, owner and mode stay, and the line is the app's own secret.
+#
+# Two limits stay, by decision. A rename during that one call or after it counts as after env-add has ended: the new
+# file does not have the line, and app-check shows that. And when the line is taken back, a pause of this program
+# between the last check and the cut that is longer than half of the kernel's time for a lease, with a save by another
+# program in that pause, can cut bytes of that save (cut_back). With such a pause between the look at the time and the
+# write, longer than the lease holds, root's line lands at the end of that save, glued to its last setting when the save
+# has no line end: nothing is cut then, and the answer says to look there.
+
+UNITS = "/etc/systemd/system"
+SYSTEMD_SPACE = " \t\r\n"                  # systemd's white space: str.strip() alone takes more, U+00A0 too
+OLDER_SETTING = "_TURNSTILE_SECRET_KEY"     # the end of each setting's name that an older app takes
+OLDER_MAX = 256 * 1024                      # bytes of an older app's settings file
+LEASE_TRIES, LEASE_WAIT = 5, 0.2            # how often env-add asks for the lease, and the seconds between two tries
+LEASE_LEAST = 10                            # seconds: with a shorter lease-break-time env-add writes nothing
+LOOK_THERE = "The line, or a part of it, can stand at the end of the file: look there before you call env-add again"
+
+
+def service_says(text):
+    """(settings files, User, Group) of a unit's [Service], read as systemd reads its lines: a CR alone ends one too,
+    and a line whose last character is a backslash goes on, but not when that backslash belongs to the one before it.
+    The last User and Group win, and an empty EnvironmentFile forgets the files before it."""
+    files, who, section, held = [], {"User": "", "Group": ""}, "", ""
+    for line in re.split(r"\r\n|\n\r|\r|\n", text) + [""]:
+        s = line.lstrip(SYSTEMD_SPACE)
+        if s.startswith(("#", ";")):
+            continue
+        s, held = held + s, ""
+        if (len(s) - len(s.rstrip("\\"))) % 2:
+            held = s[:-1] + " "
+            continue
+        s = s.strip(SYSTEMD_SPACE)
+        if s.startswith("["):
+            section = s
+        key, eq, value = s.partition("=")
+        key, value = key.strip(SYSTEMD_SPACE), value.strip(SYSTEMD_SPACE)
+        if section != "[Service]" or not eq:
+            continue
+        if key in who:
+            who[key] = value
+        elif key == "EnvironmentFile":
+            files = files + [value.removeprefix("-")] if value else []
+    return files, who["User"], who["Group"]
+
+
+def older_units(env):
+    """[(unit, User, Group)] of the service files, templates too, that name exactly this settings file: regular files of
+    /etc/systemd/system that only root writes. A link, a file that others write and a drop-in do not count."""
+    found = []
+    for unit in sorted(os.listdir(P(UNITS))) if os.path.isdir(P(UNITS)) else []:
+        path = P(f"{UNITS}/{unit}")
+        try:
+            info = os.lstat(path)
+            if not unit.endswith(".service") or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or \
+                    info.st_uid != (os.geteuid() if ROOT else 0):
+                continue
+            with open(path, encoding="utf-8", errors="replace", newline="") as f:       # each CR as it is
+                files, user, group = service_says(f.read())
+        except OSError:
+            continue
+        if env in files:
+            found.append((unit, user, group))
+    return found
+
+
+def older_app(app):
+    """(settings file, the units that name it) of an older app, or None. An app with a record or a /var/www/<app> is
+    none, and neither is one whose -nonroot folder is the folder of an app that app-new made."""
+    n, env = app_names(app), f"{WWW}/{app}-nonroot/shared/.env"
+    if any(os.path.lexists(P(path)) for path in (n["settings"], n["tree"], app_names(f"{app}-nonroot")["settings"])):
+        return None
+    units = older_units(env)
+    return (env, units) if units else None
+
+
+def older_account(units):
+    "(uid, gid) of the one user and group that all these units run as."
+    found = set()
+    for unit, user, group in units:
+        try:
+            account = pwd.getpwnam(user or "root")
+            found.add((account.pw_uid, grp.getgrnam(group).gr_gid if group else account.pw_gid))
+        except (KeyError, ValueError):
+            raise Refused(f"{unit} runs as a user or a group that this host does not have") from None
+    if len(found) != 1:
+        raise Refused(f"{', '.join(unit for unit, _, _ in units)} name one settings file, and they do not run as one "
+                      f"user and group")
+    return found.pop()
+
+
+def access_list(fd):
+    "True when the open file has rights beside its mode: a POSIX access list. Its file system can have none."
+    try:
+        return hasattr(os, "getxattr") and bool(os.getxattr(fd, "system.posix_acl_access"))
+    except OSError as e:
+        if e.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+            return False
+        raise
+
+
+def second_names_guarded():
+    """Refused unless the kernel keeps a user from giving a second name to a file that the user may not write, such as a
+    file of root's: fs.protected_hardlinks is 1, read at run time."""
+    try:
+        with open("/proc/sys/fs/protected_hardlinks", encoding="ascii") as f:
+            says = f.read().strip()
+    except (OSError, ValueError):
+        says = ""
+    if says != "1":
+        raise Refused(f"env-add needs fs.protected_hardlinks at 1 on this host, and "
+                      f"{f'it is {says}' if says else 'the kernel does not say what it is'}: a user could give a file "
+                      f"of root's a second name")
+
+
+def settings_read(text, before_254=False):
+    """(names, open) of a settings file, read with the states of systemd's own reader (env-file.c): the names of its
+    settings, and True when systemd would read a line after this text as a part of what is before it: a quote that is
+    open at the end, or a backslash there. before_254: as a systemd before 254 reads it, where a comment that ends in a
+    backslash goes on in the next line."""
+    names, at, quote, escaped, start = [], "start", "", False, 0
+    goes_on = ("before", "value") + (("comment",) if before_254 else ())
+    for i, c in enumerate(text if text.endswith("\n") else text + "\n"):
+        if escaped:
+            escaped = False
+        elif c == "\\" and (quote == '"' or not quote and at in goes_on):
+            at, escaped = "value" if at == "before" and not quote else at, True
+        elif quote:
+            quote = "" if c == quote else quote
+        elif c in "\r\n":
+            at = "start"
+        elif at == "start":
+            at, start = "comment" if c in "#;" else at if c in " \t" else "name", i
+        elif at == "name" and c == "=":
+            names.append(text[start:i].strip(SYSTEMD_SPACE))
+            at = "before"
+        elif at == "before" and c in "\"'":
+            quote = c
+        elif at == "before" and c not in " \t":
+            at = "value"
+    return names, bool(quote) or escaped or at != "start"
+
+
+class FileLease:
+    """A write lease on the open file: the kernel gives it only while no other program has the file open, for reading or
+    writing, and a program that opens the file from then on waits until the lease is given back. A rename does not
+    wait. The kernel tells the holder with SIGIO that somebody waits, which ends a program that does not handle it, and
+    takes the lease away when somebody waited for lease-break-time (45 s). `until` is the time of time.monotonic() until
+    which root writes and cuts under the lease: half of that, so that a slow step has room. `asked` is True from the
+    moment that somebody waits."""
+
+    def __init__(self, fd, env):
+        self.fd, self.env, self.until, self.asked = fd, env, 0, False
+
+    def signalled(self, *_):
+        self.asked = True
+
+    def __enter__(self):
+        try:
+            with open("/proc/sys/fs/lease-break-time", encoding="ascii") as f:
+                whole = int(f.read())
+        except (OSError, ValueError):
+            raise Refused(f"{self.env} was not changed: the kernel does not say how long a lease holds") from None
+        if whole < LEASE_LEAST:
+            raise Refused(f"{self.env} was not changed: the kernel takes a lease away after {whole} s here "
+                          f"(fs.lease-break-time), and env-add needs {LEASE_LEAST}")
+        self.before = signal.signal(signal.SIGIO, self.signalled)
+        try:
+            for left in reversed(range(LEASE_TRIES)):
+                self.until = time.monotonic() + whole / 2
+                try:
+                    fcntl.fcntl(self.fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                    return self
+                except OSError as e:
+                    if e.errno != errno.EAGAIN:
+                        raise Refused(f"{self.env} was not changed: the kernel gives no lease on it "
+                                      f"({os.strerror(e.errno)})") from None
+                    if not left:
+                        raise Refused(f"{self.env} was not changed: another program has it open. Call env-add "
+                                      f"again") from None
+                    time.sleep(LEASE_WAIT)
+        except BaseException:
+            self.signal_back()
+            raise
+
+    def __exit__(self, kind, *_):
+        try:
+            fcntl.fcntl(self.fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+        except OSError:
+            if kind is None:        # else the error that comes says more
+                raise Failed(f"the write of {self.env} is not proven: the kernel took the lease on it away. "
+                             f"{LOOK_THERE}") from None
+        finally:
+            self.signal_back()
+
+    def signal_back(self):
+        signal.signal(signal.SIGIO, signal.SIG_DFL if self.before is None else self.before)
+
+    def state(self):
+        """One of "held", "wanted" (held, and a program waits to write the file) and "gone". F_GETLEASE answers the last
+        two alike. The kernel's own table tells them apart: it has a line for the lease until the lease is gone."""
+        if fcntl.fcntl(self.fd, fcntl.F_GETLEASE) != fcntl.F_UNLCK:
+            return "held"
+        mine, inode = ["LEASE", "BREAKING", "UNLCK", str(os.getpid())], f":{os.fstat(self.fd).st_ino}"
+        with open("/proc/locks", encoding="ascii") as f:
+            there = any(row[1:5] == mine and row[5].endswith(inode) for row in map(str.split, f))
+        return "wanted" if there else "gone"
+
+
+@contextlib.contextmanager
+def older_settings(env, units, write=False):
+    """(the open file, its text, its FileLease) of an older app's settings. Refused, with no word of the text, where
+    env-add writes nothing: app-check gives the same reason. write: open for more at its end, and leased before the
+    first check; without it there is no lease."""
+    uid, gid = older_account(units)
+    second_names_guarded()
+    root = os.geteuid() if ROOT else 0
+    shared, name = os.path.split(env)
+    top, lease, a_folder = os.path.dirname(shared), None, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with contextlib.ExitStack() as opened:
+        def keep(fd):
+            opened.callback(os.close, fd)
+            return fd
+        try:
+            www = keep(_open_dir_nofollow(WWW))
+            above = keep(os.open(os.path.basename(top), a_folder, dir_fd=www))
+            folder = keep(os.open(os.path.basename(shared), a_folder, dir_fd=above))
+            fd = keep(os.open(name, (os.O_RDWR | os.O_APPEND if write else os.O_RDONLY) | os.O_NOFOLLOW |
+                              os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder))
+            if write and stat.S_ISREG(os.fstat(fd).st_mode):
+                lease = opened.enter_context(FileLease(fd, env))
+            held, listed, www_listed = os.fstat(fd), access_list(fd), access_list(www)
+        except IsADirectoryError:
+            raise Refused(f"{env} is not a regular file") from None
+        except OSError as e:
+            raise Refused(f"{env} does not open with no link followed: {os.strerror(e.errno)}") from None
+        bits = stat.S_IMODE(held.st_mode)
+        # Some hosts let root's own group write /var/www. Any other group may not, and with an access list the group's
+        # bit in the mode can stand for anybody on that list.
+        all_apps, over = os.fstat(www), os.fstat(above)
+        roots_group = all_apps.st_gid == (os.getegid() if ROOT else 0) and not www_listed
+        for path, st, others in ((WWW, all_apps, 0o002 if roots_group else 0o022), (top, over, 0o022)):
+            if st.st_uid != root or st.st_mode & others:
+                raise Refused(f"{path} is not a folder that only root writes")
+        if not stat.S_ISREG(held.st_mode):
+            raise Refused(f"{env} is not a regular file")
+        if held.st_nlink != 1:
+            raise Refused(f"{env} has another name on this host (a hard link)")
+        if held.st_uid not in (root, uid) or held.st_gid != gid:
+            raise Refused(f"{env} is not of the user, or root, and the group that {units[0][0]} runs as")
+        if bits & ~0o750:
+            raise Refused(f"{env} has the mode {bits:o}: others have a right on it, or its group writes it")
+        if listed:
+            raise Refused(f"{env} has an access list beside its mode: others can have a right on it")
+        try:
+            with open(fd, "rb", closefd=False) as f:
+                data = f.read(OLDER_MAX + 1)
+        except OSError as e:
+            raise Refused(f"{env} cannot be read: {os.strerror(e.errno)}") from None
+        if len(data) > OLDER_MAX:
+            raise Refused(f"{env} is larger than {OLDER_MAX // 1024} KiB")
+        try:
+            text = data.decode("utf-8")
+            if "\0" in text:            # systemd reads no such file
+                raise ValueError
+        except ValueError:
+            raise Refused(f"{env} is not UTF-8 text") from None
+        read = settings_read(text)
+        if read != settings_read(text, before_254=True):
+            raise Refused(f"{env} has a comment that ends in a backslash: a systemd before 254 reads the line after it "
+                          f"as a part of the comment, and a later one does not")
+        if read[1]:
+            raise Refused(f"{env} ends in an open quote or a backslash: systemd would read a new line as a part of the "
+                          f"last one")
+        yield fd, text, lease
+
+
+def only_name(there, mine):
+    "Failed unless this answer for the file's name is about root's open file, and the file has no second name."
+    if not os.path.samestat(there, mine):
+        raise Failed("another program put another file in its place")
+    if there.st_nlink != 1:
+        raise Failed("it has another name on this host now (a hard link)")
+
+
+def older_write(env, fd, lease, old, line):
+    """Under the lease: `line` goes to the end of the file, whose bytes are `old`, in one write and to the disk. Then
+    the last looks, with nothing slow after them: the file has exactly these bytes, the lease is held and no program
+    waits to write, and the file's name, walked from the top with no link followed, leads to this file and is its only
+    name. As the very last one the whole path does so too, in one call of the kernel: a folder can be replaced during
+    the walk. When one of these fails, the line is taken back (cut_back), and the answer says if it was."""
+    if time.monotonic() > lease.until:
+        raise Refused(f"{env} was not changed: the checks took too long. Call env-add again")
+    wrote = 0
+    try:
+        wrote = os.write(fd, line)
+        if wrote != len(line):
+            raise Failed("only a part of the line was written")
+        os.fsync(fd)
+        if os.pread(fd, len(old) + len(line) + 1, 0) != old + line:
+            raise Failed("it does not have the bytes that ops-root wrote")
+        lease.asked, mine = False, os.fstat(fd)
+        state = lease.state()
+        if state != "held":
+            raise Failed("another program began to write it" if state == "wanted" else
+                         "the kernel took the lease on it away")
+        folder = _open_dir_nofollow(os.path.dirname(env))
+        try:
+            only_name(os.stat(os.path.basename(env), dir_fd=folder, follow_symlinks=False), mine)
+        finally:
+            os.close(folder)
+        only_name(os.stat(P(env), follow_symlinks=False), mine)
+        if lease.asked:             # since the look at the lease: this costs no time after the look at the path
+            raise Failed("another program began to open it")
+    except BaseException as e:
+        said = cut_back(fd, lease, old, line[:wrote])
+        if not isinstance(e, Exception):
+            raise
+        why = os.strerror(e.errno) if isinstance(e, OSError) else e if isinstance(e, Failed) else type(e).__name__
+        raise Failed(f"the setting was not added to {env}: {why}. {said}") from None
+
+
+def cut_back(fd, lease, old, wrote):
+    """Cuts `wrote`, what env-add wrote after `old`, from the file's end again. Gives the words of the answer for it.
+    The four checks are directly before the cut: the lease is held, also while a program waits to write; the file has
+    the length of `old` and `wrote`, and no more; its last bytes are `wrote`; and, as the last one, the time is inside
+    the limit, so that the kernel has not taken the lease away since. When one fails nothing is cut: the bytes there
+    can be another program's."""
+    try:
+        if lease.state() == "gone":
+            why = "the kernel took the lease on it away"
+        elif os.fstat(fd).st_size != len(old) + len(wrote):
+            why = "it does not have the length that env-add left"
+        elif os.pread(fd, len(wrote), len(old)) != wrote:
+            why = "its last bytes are not the ones that env-add wrote"
+        elif time.monotonic() > lease.until:
+            why = "it took too long"
+        else:
+            os.ftruncate(fd, len(old))
+            why = ""
+    except OSError as e:
+        why = os.strerror(e.errno)
+    if why:
+        return f"Nothing was cut from the file ({why}). {LOOK_THERE}"
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        return (f"What was written is cut off again, but the disk did not take that ({os.strerror(e.errno)}). "
+                f"{LOOK_THERE}")
+    return "What was written is cut off again, and you can call env-add again"
+
+
+def add_older_setting(older, req, data):
+    (env, units), (app, name, source) = older, req["args"]
+    if not name.endswith(OLDER_SETTING) or source != "key":
+        raise Refused(f"{app} is an older app, which app-new did not make: env-add gives it only a setting whose name "
+                      f"ends in {OLDER_SETTING}, and only from key, the key that the owner saved as app:{app}:{name}")
+    value = setting_value(data)
+    with older_settings(env, units, write=True) as (fd, text, lease):
+        old, new = text.encode(), with_setting(app, text, name, value, settings_read(text)[0])
+        if len(new) > OLDER_MAX:
+            raise Refused(f"{env} would be larger than {OLDER_MAX // 1024} KiB")
+        older_write(env, fd, lease, old, new[len(old):])
+    return (f"{name} is in {app}'s settings, from the key that the owner saved as app:{app}:{name}: the app reads it "
+            f"when it next starts")
+
+
+def check_older(older):
+    """app-check's answer for an older app: the file, its owner, group and mode, the units that name it, and "ok" or the
+    reason why env-add would refuse. With "ok", also the names in the file that end in OLDER_SETTING, so that a line
+    that went is seen: no other name, and no value. The app's user writes the file, so a name counts only when env-add
+    takes one like it."""
+    env, units = older
+    out = {"app": "older: app-new did not make it", "file": env, "units": [unit for unit, _, _ in units]}
+    with contextlib.suppress(OSError):
+        folder = _open_dir_nofollow(os.path.dirname(env))
+        try:
+            st = os.stat(os.path.basename(env), dir_fd=folder, follow_symlinks=False)
+        finally:
+            os.close(folder)
+        out.update(owner=str(st.st_uid), group=str(st.st_gid), mode=f"{stat.S_IMODE(st.st_mode):o}")
+        with contextlib.suppress(KeyError):
+            out["owner"] = pwd.getpwuid(st.st_uid).pw_name
+        with contextlib.suppress(KeyError):
+            out["group"] = grp.getgrgid(st.st_gid).gr_name
+    try:
+        with older_settings(env, units) as (_, text, _):
+            out["turnstile"] = sorted({name for name in settings_read(text)[0]
+                                       if name.endswith(OLDER_SETTING) and ENV_NAME.fullmatch(name)})
+            out["env-add"] = "ok"
+    except Refused as e:
+        out["env-add"] = str(e)
+    return json.dumps(out, sort_keys=True)
 
 
 # ---- the app's runner (new-projects plan N6)
@@ -6807,9 +7233,9 @@ def do_runner_new(req, data):
 # the key from its environment by the AWS SDK's own chain (0.63 expands no ${...} in its settings without a flag that
 # stays off). The door refuses a <host> that is not its target. The endpoint is Backblaze's own for the region, so the
 # words choose no other service. The health check is off: a key that may only write cannot list the bucket. A second
-# run writes the filter, the settings and the unit again, and puts the last ones back when the shipper does not start
-# with the new ones; it never empties a key that is there, and restarts the service, which is
-# also how a placed key starts working.
+# run writes the filter, the settings and the unit again, and keeps a record of them once the shipper started; when any
+# step up to that fails, log_ship_back puts the files of the last such run back and starts the shipper with them. It
+# never empties a key that is there, and restarts the service, which is also how a placed key starts working.
 LOG_SHIP_VERSION = "0.63.0"         # published 30 November 2026; the sums are from vector-0.63.0-SHA256SUMS
 LOG_SHIP_SHA256 = {"x86_64": "f69d412daca83eb4bd7bf561c92202b2ddf29123a8766412866a3d3a9a11f2cf",
                    "aarch64": "aec0855c07d594639ffb658640e4ae0efe2fec3dbb9a402c495887f4eab0bd76"}
@@ -6817,6 +7243,9 @@ LOG_SHIP_TRIPLE = {"x86_64": "x86_64-unknown-linux-musl", "aarch64": "aarch64-un
 LOG_SHIP_RELEASES = "https://github.com/vectordotdev/vector/releases/download"
 LOG_SHIP_MAX = 128 * 1024 * 1024            # bytes of the archive (57 MiB for 0.63.0)
 LOG_SHIP_LIB = "/usr/local/lib/ops-log-ship"
+LOG_SHIP_BINARY = f"{LOG_SHIP_LIB}/vector-{LOG_SHIP_VERSION}"
+LOG_SHIP_CONF = f"{LOG_SHIP_LIB}/vector.yaml"
+LOG_SHIP_GOOD = f"{STATE}/log-ship.json"    # {path: text} of the files of the last run that started
 LOG_SHIP_ENV = "/etc/credstore/ops-log-ship.env"
 # The unit reads this file as root, and a line of it decides what the shipper loads and runs (VECTOR_CONFIG_YAML adds
 # settings whose exec source runs commands as the shipper's user, which holds the writer key): so no file install
@@ -7022,7 +7451,13 @@ def log_row(pattern, out, once=()):
 def log_filter():
     """The filter file, bytes: one program in Vector's own language (VRL), made from log_lines. Both steps of a
     configuration use it. The first reads the journal. An error or an abort there gives the entry to the second, which
-    finds .metadata.dropped, reads nothing of the message, and builds the same new entry with LOG_WITHHELD."""
+    finds .metadata.dropped, reads nothing of the message, and builds the same new entry with LOG_WITHHELD.
+
+    Of an sshd line's SYSLOG_RAW it reads only the length, because sshd cuts a line at LOG_SSHD_CUT bytes and journald
+    strips the blanks at its end. That length is of what Vector made of the field: each byte that is no UTF-8 is
+    U+FFFD, and a field that is there twice is one text with [ first. So a raw text with [ first, a control character
+    (tab and line end aside) or U+FFFD proves no length, and its line is withheld at any length, also a short and whole
+    one: that is stricter than the design's prototype."""
     table = log_lines()
     fields = [f'{name} = string(.{field}) ?? ""\nif !match({name}, {log_pattern(table["outer"][field])}) '
               f'{{ {name} = "" }}' for name, field in (("unit", "_SYSTEMD_UNIT"), ("priority", "PRIORITY"),
@@ -7084,11 +7519,27 @@ def check_log_ship(args):
 
 
 def log_ship_settings(host, bucket, region):
+    """The shipper's settings, bytes. The journal is read on from the saved place, that of the last line that the store
+    took, in every boot: alone, journalctl --follow reads the present boot only, and the lines from just before a
+    restart of the host stay behind (B-1014). --boot=all and --merge stand together, because neither is enough with each
+    systemd: without --merge, --follow of most releases up to 257 sets the present boot in place of --boot=all; and
+    --merge alone ends journalctl with an error before 250, where Vector itself adds --boot, and in the first releases
+    of 250 to 253, where --follow does. Vector has no setting for it that starts with systemd 250 to 257.
+    since_now: a start that finds no saved place sends no older line. So until the first place is saved, each start
+    begins at its own moment, and the lines before it stay behind. A stop does not wait until the place of the last
+    lines is saved. With an earlier place, the next start goes on from there: those lines can come twice, none is lost.
+    Twice does no harm: it is the same line with the same time to the microsecond, so a reader can drop one of them.
+    retry_strategy: lines that the store refuses wait, and are sent again until it takes them. By itself Vector drops
+    them at most answers of 400 to 499, such as 403 for a wrong key, and the next batch that is taken moves the saved
+    place past them. While the store refuses, a stop takes up to 60 seconds: so long Vector tries to send the rest.
+    When it refuses for longer than the host keeps its journal, the oldest waiting lines are lost all the same."""
     return f"""# ops-root log-ship writes this file at each run: this host's known lines to the log store.
 data_dir: "{LOG_SHIP_DATA}"
 sources:
   journal:
     type: journald
+    since_now: true
+    extra_args: ["--boot=all", "--merge"]
 transforms:
   known_lines:
     type: remap
@@ -7120,6 +7571,7 @@ sinks:
       enabled: false
     acknowledgements:
       enabled: true
+    retry_strategy: {{type: all}}
 """.encode()
 
 
@@ -7163,18 +7615,17 @@ WantedBy=multi-user.target
 def log_ship_env_state():
     """None when the key's file is absent; "kept" when it is root's own plain file of mode 0600, which may hold a key
     that key-place put there; Refused otherwise, before anything is written."""
-    try:
-        st = os.lstat(P(LOG_SHIP_ENV))
-    except FileNotFoundError:
+    if log_ship_file(LOG_SHIP_ENV, 0) is None:
         return None
-    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or (os.geteuid() == 0 and st.st_uid != 0):
+    if stat.S_IMODE(os.lstat(P(LOG_SHIP_ENV)).st_mode) != 0o600:
         raise Refused(f"{LOG_SHIP_ENV} is there and is no plain file of mode 0600 that root owns: log-ship changes "
                       f"nothing while it is so")
     return "kept"
 
 
 def log_ship_binary(archive, triple, path):
-    """Vector's one program from the checked archive into path, by a rename; nothing else of the archive."""
+    """Vector's one program from the checked archive into path, by a rename once it is on the disk; nothing else of the
+    archive."""
     want = f"vector-{triple}/bin/vector"
     try:
         with tarfile.open(archive, "r:gz") as t:
@@ -7186,6 +7637,8 @@ def log_ship_binary(archive, triple, path):
             try:
                 with os.fdopen(fd, "wb") as f:
                     shutil.copyfileobj(source, f)
+                    f.flush()
+                    os.fsync(f.fileno())
                 os.chmod(temp, 0o755)
                 os.replace(temp, P(path))
             finally:
@@ -7193,6 +7646,88 @@ def log_ship_binary(archive, triple, path):
                     os.remove(temp)
     except (tarfile.TarError, OSError) as e:
         raise Failed(f"Vector's archive did not unpack: {e}") from None
+
+
+def log_ship_files(host, bucket, region):
+    """The three files of a run, {path: bytes}, in the order in which they are written: the filter comes before the
+    settings that name it."""
+    return {LOG_SHIP_FILTER: log_filter(), LOG_SHIP_CONF: log_ship_settings(host, bucket, region),
+            f"/etc/systemd/system/{LOG_SHIP_UNIT}": log_ship_unit(LOG_SHIP_BINARY, LOG_SHIP_CONF, host)}
+
+
+def log_ship_file(path, size=-1):
+    """The first size bytes of path, or all of them; None when it is not there. Refused when it, or a folder above it,
+    is a link, is not root's, or can be changed by its group or by others: root reads, puts back and runs nothing that
+    another user can change. The checks are of what was opened, not of its name."""
+    uid, flags = os.geteuid() if ROOT else 0, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    at, name = os.open(ROOT or "/", flags | os.O_DIRECTORY), ""
+    try:
+        for part in path.strip("/").split("/"):
+            name += f"/{part}"
+            kind, more = (stat.S_ISREG, 0) if name == path else (stat.S_ISDIR, os.O_DIRECTORY)
+            try:
+                above, at = at, os.open(part, flags | more, dir_fd=at)
+                os.close(above)
+                held = os.fstat(at)
+            except FileNotFoundError:
+                return None
+            except OSError:         # a link, or no folder
+                held = None
+            if held is None or not kind(held.st_mode) or held.st_uid != uid or held.st_mode & 0o022:
+                raise Refused(f"{name} is a link, or is not root's own {'file' if name == path else 'folder'} that "
+                              f"only root can change: log-ship changes nothing while it is so")
+        with os.fdopen(os.dup(at), "rb") as f:
+            return f.read(size)
+    finally:
+        os.close(at)
+
+
+def log_ship_good(old):
+    """The files of the last run that started, {path: bytes}, for the way back of a run that fails; None when none is
+    known. They come from the record that such a run keeps, never from the disk (old): a hand can have changed a file
+    there, and settings that still name the filter can send the journal past it. A host with no record had its last run
+    before there was one: its files count when each byte is what #411's release, or this one, makes for the host, the
+    bucket and the region that they name. That part can go when each host has had a run with a record."""
+    try:
+        kept = json.loads(log_ship_file(LOG_SHIP_GOOD) or b"")
+        return {path: kept[path].encode() for path in old}
+    except (ValueError, LookupError, TypeError, AttributeError):        # no record, or not one that a run wrote
+        pass
+    named = re.search(r'    region: "(.*)"\n    bucket: "(.*)"\n    key_prefix: "(.*)/%Y/%m/%d/"\n',
+                      (old[LOG_SHIP_CONF] or b"").decode("utf-8", "replace"))
+    try:
+        made = log_ship_files(*check_log_ship(list(named.group(3, 2, 1)) if named else []))
+    except Refused:
+        return None
+    of_411 = {**made, LOG_SHIP_CONF: re.sub(rb"(?m)^    (since_now|extra_args|retry_strategy): .*\n", b"",
+                                            made[LOG_SHIP_CONF])}
+    return old if old in (made, of_411) else None
+
+
+def log_ship_back(good, asked):
+    """The one way back of a log-ship that failed: the files of the last good run again, each one that differs, and the
+    shipper started with them. It is what do_log_ship's answer says of it. "" when no good run is known: what else was
+    there never comes back, because it can send the journal with no filter. asked: systemd was asked for something, so
+    the shipper can be down with no file changed. When systemd does not read the unit that is back, it can still hold
+    the one of the run that failed. So nothing is started then, and a shipper that still runs goes on as it was."""
+    if good is None:
+        return ""
+    try:
+        differ = [path for path, data in good.items() if log_ship_file(path) != data]
+        for path in differ:
+            replace(path, good[path], 0o644)
+    except (Refused, OSError) as e:             # no start with files of two runs
+        return f"\nThe files of the last good run are not all back: {e}"
+    if not differ and not asked:
+        return "\nNo file changed, and the shipper is as it was"
+    loaded, _ = systemctl("daemon-reload")
+    if loaded != 0:
+        return "\nThe way back is not verified: the files of the last good run are back, but systemd did not read " \
+               "the unit again. So the shipper was not started with them, and one that still runs goes on as it was. " \
+               "Run log-ship again"
+    again, _ = systemctl("restart", LOG_SHIP_UNIT)
+    return "\nThe files of the last good run are back, and the shipper " + \
+           ("runs with them" if again == 0 else "does not start with them either")
 
 
 @form("log-ship", kind="own", window="restart",
@@ -7204,9 +7739,10 @@ def do_log_ship(req, data):
     triple = LOG_SHIP_TRIPLE.get(machine())
     if triple is None:
         raise Refused(f"Vector has no pinned build for {machine()}")
-    env = log_ship_env_state()
-    binary, conf = f"{LOG_SHIP_LIB}/vector-{LOG_SHIP_VERSION}", f"{LOG_SHIP_LIB}/vector.yaml"
-    if not plain(binary):
+    env = log_ship_env_state()                  # from here to the download, a Refused comes before any change
+    new = log_ship_files(host, bucket, region)
+    good = log_ship_good({path: log_ship_file(path) for path in new})
+    if log_ship_file(LOG_SHIP_BINARY, 0) is None:
         name = f"vector-{LOG_SHIP_VERSION}-{triple}.tar.gz"
         archive = P(f"{STATE}/log-ship-{name}")
         try:
@@ -7216,36 +7752,30 @@ def do_log_ship(req, data):
                 raise Refused(f"{name} does not have the SHA-256 that Vector publishes with it: nothing was installed")
             os.makedirs(P(LOG_SHIP_LIB), exist_ok=True)
             os.chmod(P(LOG_SHIP_LIB), 0o755)
-            log_ship_binary(archive, triple, binary)
+            log_ship_binary(archive, triple, LOG_SHIP_BINARY)
         finally:
             with contextlib.suppress(OSError):
                 os.remove(archive)
     os.makedirs(P("/etc/systemd/system"), exist_ok=True)
-    new = {LOG_SHIP_FILTER: log_filter(), conf: log_ship_settings(host, bucket, region),
-           f"/etc/systemd/system/{LOG_SHIP_UNIT}": log_ship_unit(binary, conf, host)}
-    old = {path: read(path, None) for path in new}
-    for path, text in new.items():
-        replace(path, text, 0o644)
-    if env is None:
-        if not os.path.isdir(P(os.path.dirname(LOG_SHIP_ENV))):
-            os.makedirs(P(os.path.dirname(LOG_SHIP_ENV)), exist_ok=True)
-            os.chmod(P(os.path.dirname(LOG_SHIP_ENV)), 0o700)
-        replace(LOG_SHIP_ENV, "".join(f"{k}=\n" for k in LOG_SHIP_KEYS).encode(), 0o600)
-    checked(systemctl("daemon-reload"), None)
-    checked(systemctl("enable", LOG_SHIP_UNIT), None)
-    status, out = systemctl("restart", LOG_SHIP_UNIT)
-    if status != 0:
-        _, log = run(["journalctl", "--no-pager", "-o", "cat", "-n", "20", "-u", LOG_SHIP_UNIT], timeout=60)
-        said = f"{LOG_SHIP_UNIT} did not start: {out.strip()}\n{log[-2000:]}"
-        # The last good files come back, but never settings that send the journal with no filter
-        if None not in old.values() and f'file: "{LOG_SHIP_FILTER}"' in old[conf]:
-            for path, text in old.items():
-                replace(path, text.encode(), 0o644)
-            systemctl("daemon-reload")
-            again, _ = systemctl("restart", LOG_SHIP_UNIT)
-            said += "\nThe files of the run before are back, and the shipper " + \
-                    ("runs with them" if again == 0 else "does not start with them either")
-        raise Failed(said)
+    asked = False
+    try:
+        for path, text in new.items():
+            replace(path, text, 0o644)
+        if env is None:
+            if not os.path.isdir(P(os.path.dirname(LOG_SHIP_ENV))):
+                os.makedirs(P(os.path.dirname(LOG_SHIP_ENV)), exist_ok=True)
+                os.chmod(P(os.path.dirname(LOG_SHIP_ENV)), 0o700)
+            replace(LOG_SHIP_ENV, "".join(f"{k}=\n" for k in LOG_SHIP_KEYS).encode(), 0o600)
+        asked = True
+        checked(systemctl("daemon-reload"), None)
+        checked(systemctl("enable", LOG_SHIP_UNIT), None)
+        status, out = systemctl("restart", LOG_SHIP_UNIT)
+        if status != 0:
+            _, log = run(["journalctl", "--no-pager", "-o", "cat", "-n", "20", "-u", LOG_SHIP_UNIT], timeout=60)
+            raise Failed(f"{LOG_SHIP_UNIT} did not start: {out.strip()}\n{log[-2000:]}")
+        write_state(os.path.basename(LOG_SHIP_GOOD), json.dumps({path: text.decode() for path, text in new.items()}))
+    except (Failed, Refused, OSError) as e:
+        raise Failed(f"{e}{log_ship_back(good, asked)}") from None
     return (f"{LOG_SHIP_UNIT} ships this host's journal to {bucket} under {host}/ with Vector {LOG_SHIP_VERSION}; "
             f"{LOG_SHIP_ENV} " + ("is kept as it was" if env else "is new, with empty key lines") +
             f": key-place puts the writer key there with the old value {hashlib.sha256(b'').hexdigest()}, then "
@@ -7255,6 +7785,8 @@ def do_log_ship(req, data):
 @form("log-filter", write=False,
       help="print the log filter that log-ship uses, for a host that runs its own Vector: its SHA-256, then the file")
 def do_log_filter(req, data):
+    """It writes nothing itself. A call of it can: before every form, main repairs the door's own two drop-ins and has
+    systemd read them (keep_drop_ins)."""
     text = log_filter()
     return f"sha256 {hashlib.sha256(text).hexdigest()}\n{text.decode().rstrip()}"
 
@@ -7560,12 +8092,15 @@ def write_state(name, text):
 
 def replace(path, data, mode_bits):
     """A file's new bytes, put in its place by a rename, when no look runs (look_writes): a rename opens a file again
-    that a look's box hides by itself."""
+    that a look's box hides by itself. They are on the disk first, so after a power cut the file is the one before or
+    the new one, and never an empty one."""
     with look_writes():
         fd, temp = tempfile.mkstemp(dir=os.path.dirname(P(path)), prefix=".ops-root-")
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
             os.chmod(temp, mode_bits)
             os.replace(temp, P(path))
         finally:

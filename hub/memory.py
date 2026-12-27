@@ -3489,18 +3489,22 @@ def t_read_output(agent, a):
         raise ToolError(unread)
     files = [e for e in entries if e[0] in ("100644", "100755") and e[1] == "blob" and e[3] is not None and
              allow.match(e[4])]
+    removed = outputs_removed_words(tid)        # B-538: how many files the manager removed, and when, or ""
     if not path:
         if not files:
-            return f"The hub holds no file of {folder}: {ref} has sent none."
+            return f"The hub holds no file of {folder}" + (f". {removed}" if removed else f": {ref} has sent none.")
         lines = [f"- {e[4][len(folder):]} ({attachment_size(e[3])}" +
                  (", not in the copy that this hub was restored from)" if e[2].startswith("lost:") else ")")
                  for e in files[:OUTPUTS_FILES]]
         more = f"\n- and {len(files) - OUTPUTS_FILES} more" if len(files) > OUTPUTS_FILES else ""
         return (f"The hub holds {len(files)} file{'' if len(files) == 1 else 's'} of {folder}:\n" +
-                "\n".join(lines) + more)
+                "\n".join(lines) + more + (f"\n{removed}" if removed else ""))
     full = folder + path
+    absent = (f"{full} is not a file that the hub holds. {removed} read_output with no path lists the files that stay."
+              if removed else
+              f"{full} is not a file that {ref} sent. read_output with no path lists the files of {ref}.")
     if not any(e[4] == full for e in entries):
-        raise ToolError(f"{full} is not a file that {ref} sent. read_output with no path lists the files of {ref}.")
+        raise ToolError(absent)
     one = next((e for e in files if e[4] == full), None)
     if one is None:
         raise ToolError(f"{full} is a folder: read_output with no path lists the files of {ref}."
@@ -3512,6 +3516,9 @@ def t_read_output(agent, a):
     if one[2].startswith("lost:"):
         raise ToolError(OUTPUT_NOT_COPIED.format(full=full))
     data = output_bytes(one[2])
+    if data is None and outputs_removed_words(tid) and full not in outputs_rows(tid):   # removed since the list above
+        removed = outputs_removed_words(tid)
+        raise ToolError(f"{full} is not a file that the hub holds. {removed}")
     if data is None:
         raise ToolError(unread)
     size = attachment_size(len(data))

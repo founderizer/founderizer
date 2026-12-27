@@ -29,7 +29,7 @@ import types
 import unittest
 import urllib.parse
 import warnings
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import door_targets
 import lifecycle
@@ -7404,6 +7404,23 @@ WantedBy=multi-user.target
 """
 
 
+OLDER_UNIT = """[Unit]
+Description=shop-api
+
+[Service]
+Type=simple
+User=shopapi
+Group=shopweb
+WorkingDirectory=/var/www/shop-api-nonroot/current
+EnvironmentFile=-/var/www/shop-api-nonroot/shared/.env
+ExecStart=/usr/bin/node server.js
+
+[Install]
+WantedBy=multi-user.target
+"""
+LEASED = unittest.skipUnless(hasattr(fcntl, "F_SETLEASE"), "a lease on a file is Linux's own")
+
+
 class AppUnitAndSettings(AppShape):
     """New-projects plan N4: unit-new installs the app's unit only after code read each line of it, and env-new and
     env-add add one setting with the door's value, which no answer shows. The unit runs as the app's own user, with no
@@ -7820,6 +7837,1072 @@ class AppUnitAndSettings(AppShape):
         os.chmod(self.tmp + "/var/www/shop/shared/.env", 0o644)
         with self.assertRaisesRegex(ROOT.Refused, "not root's file of mode 0600"):
             self.call("env-add", "shop", "THIRD_KEY", "random", data=b"v")
+
+    # An older app: no record, no /var/www/<app>, and one settings file under /var/www/<app>-nonroot that root's
+    # service files name. Its file is 0640 and of the app's own user and group, in a folder that this user writes.
+    # The tests do not run as root, so self.owners gives a file another owner in each stat. The lease is the kernel's.
+    SHARED = "/var/www/shop-api-nonroot/shared"
+    OLDER = SHARED + "/.env"
+    KEY, SECRET = "WEB_TURNSTILE_SECRET_KEY", b"0x4AAA-example-secret"
+    BEFORE = "# the API's own\nNODE_ENV=production\nBILLING_OPS_TOKEN=tok-of-before\nDB_URL='pg://one'"
+    AFTER = BEFORE + "\nWEB_TURNSTILE_SECRET_KEY=0x4AAA-example-secret\n"
+    UNKNOWN = "shop-api is no app of this host: app-new makes it first"
+    LOOK = "The line, or a part of it, can stand at the end of the file: look there before you call env-add again"
+
+    def older(self, app="shop-api", units=("shop-api.service", "shop-api-job@.service"), text=OLDER_UNIT):
+        """An older app as its host has it, with these service files; the one with "@" is a template."""
+        if not hasattr(self, "owners"):
+            self.owners = {}
+
+            def seen(real):
+                def look(*args, **kwargs):
+                    st = real(*args, **kwargs)
+                    own = self.owners.get((st.st_dev, st.st_ino))
+                    fields = {name: getattr(st, name) for name in dir(st) if name.startswith("st_")}
+                    return types.SimpleNamespace(**dict(fields, st_uid=own[0], st_gid=own[1])) if own else st
+                return look
+
+            user, group = (__import__("collections").namedtuple("of", names) for names in ("pw_name pw_uid pw_gid",
+                                                                                           "gr_name gr_gid"))
+            users = {"root": user("root", os.geteuid(), 5009), "shopapi": user("shopapi", 5001, 5009),
+                     "other": user("other", 5003, 5009)}
+            groups = {"shopweb": group("shopweb", 5002), "others": group("others", 5004)}
+            self.addCleanup(signal.signal, signal.SIGIO, signal.signal(signal.SIGIO, signal.SIG_DFL) or signal.SIG_DFL)
+            for p in (patch.object(os, "fstat", seen(os.fstat)), patch.object(os, "stat", seen(os.stat)),
+                      patch.object(os, "lstat", seen(os.lstat)), patch.object(ROOT, "LEASE_WAIT", 0.01),
+                      patch.object(ROOT.pwd, "getpwnam", users.__getitem__),
+                      patch.object(ROOT.pwd, "getpwuid", {u.pw_uid: u for u in users.values()}.__getitem__),
+                      patch.object(ROOT.grp, "getgrnam", groups.__getitem__),
+                      patch.object(ROOT.grp, "getgrgid", {g.gr_gid: g for g in groups.values()}.__getitem__)):
+                p.start()
+                self.addCleanup(p.stop)
+        shared = f"/var/www/{app}-nonroot/shared"
+        os.makedirs(self.tmp + shared)
+        self.put(shared + "/.env", self.BEFORE, 0o640)
+        self.own(shared, 5001, 5002)
+        self.own(shared + "/.env", 5001, 5002)
+        for folder in ("/var/www", os.path.dirname(shared)):
+            os.chmod(self.tmp + folder, 0o755)
+        for unit in units:
+            self.put("/etc/systemd/system/" + unit, text.replace("shop-api", app))
+
+    def own(self, path, uid, gid):
+        st = os.lstat(self.tmp + path)
+        self.owners[st.st_dev, st.st_ino] = uid, gid
+
+    def fresh(self, *args, **kwargs):
+        "The older app from its beginning, for the next case of a table."
+        top = self.tmp + "/var/www/shop-api-nonroot"
+        if os.path.islink(top):
+            os.remove(top)
+        for folder in (top, top + ".real"):
+            shutil.rmtree(folder, True)
+        shutil.rmtree(self.tmp + "/etc/systemd/system")
+        os.mkdir(self.tmp + "/etc/systemd/system")
+        if os.path.exists(self.tmp + "/etc/second"):
+            os.remove(self.tmp + "/etc/second")
+        self.owners.clear()                 # a new file can have the inode number of one that went
+        self.older(*args, **kwargs)
+
+    def add(self, *args, op="env-add"):
+        return self.call(op, *(args or ("shop-api", self.KEY, "key")), data=self.SECRET)
+
+    def whole(self, text=None):
+        """The file has these bytes, those of before when none are given, nothing else is in its folder, and SIGIO is as
+        it was."""
+        with open(self.tmp + self.OLDER, "rb") as f:
+            self.assertEqual(f.read().decode(), self.BEFORE if text is None else text)
+        self.assertEqual(os.listdir(self.tmp + self.SHARED), [".env"])
+        self.assertEqual(signal.getsignal(signal.SIGIO), signal.SIG_DFL)
+
+    def at(self, name, act):
+        """While this runs, `act` runs one time, at the entry of the next call of this function of os: what another
+        program does in that moment. "lease" is the first look at the lease, "stat" the look at the name in the folder
+        that the walk opened, "last" the moment after that look, and "end" the one after the look at the whole path."""
+        of, what = (ROOT.fcntl, "fcntl") if name == "lease" else (os, "stat" if name in ("last", "end") else name)
+        real, left = getattr(of, what), [act]
+
+        def called(*args, **kwargs):
+            now = left and (of is os or args[1] == fcntl.F_GETLEASE) and (
+                what != "stat" or (args[0] == self.tmp + self.OLDER if name == "end" else "dir_fd" in kwargs))
+            if now and name not in ("last", "end"):
+                left.pop()()
+            got = real(*args, **kwargs)
+            if now and name in ("last", "end"):
+                left.pop()()
+            return got
+        return patch.object(of, what, called)
+
+    def add_and_first(self, change):
+        "env-add, with this change by another program between root's open of the file and the lease on it."
+        real, left = fcntl.fcntl, [change]
+
+        def lease(fd, what, *arg):
+            if left:
+                left.pop()()
+            return real(fd, what, *arg)
+        with patch.object(ROOT.fcntl, "fcntl", lease):
+            return self.add()
+
+    def fails(self, why, kept="", add=None):
+        """env-add fails with these words, and says that what it wrote is cut off again, or why nothing was cut."""
+        with self.assertRaises(ROOT.Failed) as failed:
+            (add or self.add)()
+        self.assertEqual(str(failed.exception), f"the setting was not added to {self.OLDER}: {why}. " + (
+            f"Nothing was cut from the file ({kept}). {self.LOOK}" if kept else
+            "What was written is cut off again, and you can call env-add again"))
+
+    @LEASED
+    def test_env_add_gives_an_older_app_a_turnstile_secret_and_keeps_owner_group_and_mode(self):
+        """The usual case is 0640 of the app's own user and group: the app's own check of its file and its jobs, which
+        run as that user, refuse root's 0600. The file stays the same one: root writes the line at its end, one time and
+        under the lease, and gives it no other owner, mode or name."""
+        self.older()
+        path, did = self.tmp + self.OLDER, []
+        before, write, fsync = os.lstat(path), os.write, os.fsync
+
+        def leased(fd):
+            return (fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK,
+                    signal.getsignal(signal.SIGIO) not in (signal.SIG_IGN, signal.SIG_DFL),
+                    bool(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_APPEND))
+        never = [patch.object(os, name, side_effect=AssertionError(name)) for name in (
+            "rename", "replace", "link", "unlink", "remove", "fchown", "chown", "fchmod", "chmod", "ftruncate")]
+        with patch.object(os, "write", lambda fd, data: did.append(("write", data, *leased(fd))) or write(fd, data)), \
+                patch.object(os, "fsync", lambda fd: did.append(("fsync", *leased(fd))) or fsync(fd)), \
+                contextlib.ExitStack() as patches:
+            for p in never:
+                patches.enter_context(p)
+            said = self.add()
+        self.assertEqual(said, "WEB_TURNSTILE_SECRET_KEY is in shop-api's settings, from the key that the owner saved "
+                               "as app:shop-api:WEB_TURNSTILE_SECRET_KEY: the app reads it when it next starts")
+        self.whole(self.AFTER)
+        self.assertEqual(did, [("write", self.AFTER[len(self.BEFORE):].encode(), True, True, True),
+                               ("fsync", True, True, True)])
+        after = os.lstat(path)
+        for field in ("st_dev", "st_ino", "st_uid", "st_gid", "st_mode", "st_nlink"):
+            self.assertEqual(getattr(after, field), getattr(before, field), field)
+        with open(path, "a"):       # the lease is given back: an open for writing does not wait
+            pass
+        for mode, uid in ((0o600, 5001), (0o640, os.geteuid()), (0o600, os.geteuid()), (0o750, 5001)):
+            with self.subTest(mode=oct(mode), uid=uid):
+                self.fresh()
+                os.chmod(self.tmp + self.OLDER, mode)
+                self.own(self.OLDER, uid, 5002)
+                self.add()
+                self.whole(self.AFTER)
+                st = os.lstat(self.tmp + self.OLDER)
+                self.assertEqual((st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)), (uid, 5002, mode))
+
+    def test_an_older_app_takes_only_a_turnstile_secret_of_the_owner_s(self):
+        self.older()
+        os.chmod(self.tmp + self.OLDER, 0o644)      # the name is refused before the file is read
+        for name, source in (("BILLING_OPS_TOKEN", "key"), ("OTHER_TOKEN", "key"), ("TURNSTILE_SECRET_KEY", "key"),
+                             ("WEB_TURNSTILE_SECRET_KEY_2", "key"), ("WEB_TURNSTILE_SITE_KEY", "key"),
+                             (self.KEY, "random"), ("SESSION_SECRET", "random")):
+            with self.subTest(name=name, source=source), self.assertRaises(ROOT.Refused) as refused:
+                self.add("shop-api", name, source)
+            self.assertEqual(str(refused.exception),
+                             "shop-api is an older app, which app-new did not make: env-add gives it only a setting "
+                             "whose name ends in _TURNSTILE_SECRET_KEY, and only from key, the key that the owner "
+                             f"saved as app:shop-api:{name}")
+        os.chmod(self.tmp + self.OLDER, 0o640)
+        for name, source in (("SESSION_SECRET", "random"), (self.KEY, "random"), (self.KEY, "key")):
+            with self.subTest(env_new=name, source=source), self.assertRaises(ROOT.Refused) as refused:
+                self.add("shop-api", name, source, op="env-new")
+            self.assertEqual(str(refused.exception), self.UNKNOWN)
+        for data in (None, b"", b"two\nlines", b"\xff\xfe", b"x" * 4097):
+            with self.subTest(data=data), self.assertRaisesRegex(ROOT.Refused, "value"):
+                self.call("env-add", "shop-api", self.KEY, "key", data=data)
+        with patch.object(ROOT, "mode", lambda: "rule-only"), self.assertRaisesRegex(ROOT.Refused, "rule-only"):
+            self.add()
+        self.whole()
+
+    @LEASED
+    def test_an_older_app_s_setting_that_is_there_already_is_refused(self):
+        self.older()
+        for line in (f"{self.KEY}=old", f"  {self.KEY} = old", f"{self.KEY}=", f"# one\r{self.KEY}=old",
+                     f"A=1\r\t{self.KEY}\t=old\rB=2"):     # systemd ends a line at a CR alone too
+            with self.subTest(line=line):
+                self.put(self.OLDER, self.BEFORE + "\n" + line + "\n", 0o640)
+                self.assertEqual(json.loads(self.call("app-check", "shop-api"))["turnstile"], [self.KEY])
+                with self.assertRaisesRegex(ROOT.Refused, f"^{self.KEY} is in shop-api's settings already"):
+                    self.add()
+                self.whole(self.BEFORE + "\n" + line + "\n")
+        self.put(self.OLDER, f"# {self.KEY}=old\n", 0o640)
+        self.own(self.OLDER, 5001, 5002)
+        self.add()
+        self.whole(f"# {self.KEY}=old\n{self.KEY}={self.SECRET.decode()}\n")
+
+    @LEASED
+    def test_an_app_with_a_record_or_a_folder_is_never_led_to_a_nonroot_file(self):
+        self.older()
+        self.older("shop", units=["shop-old.service"])
+        app_new = os.lstat(self.tmp + "/var/www/shop/shared/.env")
+        with patch.object(ROOT, "FileLease", side_effect=AssertionError("a lease")), \
+                patch.object(ROOT, "older_write", side_effect=AssertionError("a write in place")), \
+                open(self.tmp + "/var/www/shop/shared/.env"):       # app-new's app: its own file, any name and source,
+            self.add("shop", self.KEY, "key")                       # and a new file by a rename, all as before
+            self.add("shop", "SESSION_SECRET", "random")
+            now = os.lstat(self.tmp + "/var/www/shop/shared/.env")
+        self.assertEqual((now.st_ino != app_new.st_ino, stat.S_IMODE(now.st_mode)), (True, 0o600))
+        self.assertEqual(self.get("/var/www/shop/shared/.env"),
+                         "".join(f"{name}={self.SECRET.decode()}\n" for name in (self.KEY, "SESSION_SECRET")))
+        self.assertEqual(self.get("/var/www/shop-nonroot/shared/.env"), self.BEFORE)
+        record = "/etc/ops-root/apps/shop-api.json"
+        for why, path, words in (("a folder", "/var/www/shop-api", self.UNKNOWN),
+                                 ("a link", "/var/www/shop-api", self.UNKNOWN),
+                                 ("a record", record, "/var/www/shop-api/shared/.env cannot be read here: app-new "
+                                                      "makes it"),
+                                 ("the record of an app that has the -nonroot folder",
+                                  "/etc/ops-root/apps/shop-api-nonroot.json", self.UNKNOWN)):
+            with self.subTest(why):
+                if why == "a folder":
+                    os.mkdir(self.tmp + path)
+                elif why == "a link":
+                    os.symlink("nowhere", self.tmp + path)
+                else:
+                    self.put(path, "{}")
+                with self.assertRaises(ROOT.Refused) as refused:
+                    self.add()
+                self.assertEqual(str(refused.exception), words)
+                self.assertNotIn("-nonroot", self.call("app-check", "shop-api"))
+                self.whole()
+                (os.rmdir if why == "a folder" else os.remove)(self.tmp + path)
+        self.add()
+        self.whole(self.AFTER)
+
+    @LEASED
+    def test_the_name_of_one_older_app_never_reaches_the_file_of_another(self):
+        self.older()
+        self.older("blog-api", units=["blog-api.service"])
+        blog = "/var/www/blog-api-nonroot/shared/.env"
+        self.add("blog-api", self.KEY, "key")
+        self.assertEqual(self.get(blog), self.AFTER)
+        self.whole()
+        os.remove(self.tmp + "/etc/systemd/system/blog-api.service")        # now only shop-api's file is named
+        with self.assertRaisesRegex(ROOT.Refused, "^blog-api is no app of this host: app-new makes it first$"):
+            self.add("blog-api", "API_TURNSTILE_SECRET_KEY", "key")
+        for name in ("shop", "shop-ap", "shop-api-nonroot", "api"):
+            with self.subTest(name=name):
+                self.call("env-add", name, "API_TURNSTILE_SECRET_KEY", "key", data=b"v") if name == "shop" else \
+                    self.assertRaisesRegex(ROOT.Refused, f"^{name} is no app of this host", self.add, name, self.KEY,
+                                           "key")
+        for name in ("../shop-api", "shop-api/", "Shop-api", "/var/www/shop-api", ""):
+            with self.subTest(name=name), self.assertRaisesRegex(ROOT.Refused, "an app's name starts with a letter"):
+                self.add(name, self.KEY, "key")
+        self.assertEqual(self.get(blog), self.AFTER)
+        self.whole()
+
+    @LEASED
+    def test_only_root_s_service_file_that_names_exactly_this_file_makes_an_older_app(self):
+        line = "EnvironmentFile=-/var/www/shop-api-nonroot/shared/.env"
+        folder, unit = self.tmp + "/etc/systemd/system", "shop-api.service"
+        texts = {
+            "another file": line.replace(".env", ".env.old"),
+            "a way around": line.replace("shared/", "shared/../shared/"),
+            "a pattern": line.replace(".env", ".e*"), "a comment": "#" + line, "another setting": line.replace(
+                "EnvironmentFile", "ReadOnlyPaths"),
+            "a list that a later line empties": line + "\nEnvironmentFile=",
+            "another section": "[X-Other]\n" + line + "\n[Service]",
+            "a part of the line before it": "Environment=A=1 \\\n" + line,
+            "a part of it, after two backslashes that are one": "Environment=A=1\\\\\\\n" + line,
+            "a list that a line after a CR alone empties": line + "\nEnvironment=A=1\rEnvironmentFile=",
+            "a part of it, after an LF and a CR that are one end": "Environment=A=1 \\\n\r" + line}
+        for blank in ("\u00a0", "\u2003", "\v", "\x1f"):       # str.strip() takes these away, and systemd keeps them
+            texts.update({f"{blank!r} after the file": line + blank,
+                          f"{blank!r} before it": line.replace("=", "=" + blank),
+                          f"{blank!r} after the word": line.replace("=", blank + "="),
+                          f"{blank!r} before the line": blank + line,
+                          f"{blank!r} after the section": f"[Service]{blank}\n{line}\n[Service]"})
+        self.older()
+        for why, new in texts.items():
+            with self.subTest(why):
+                self.fresh(units=[unit], text=OLDER_UNIT.replace(line, new))
+                self.assertRaisesRegex(ROOT.Refused, f"^{self.UNKNOWN}$", self.add)
+                self.whole()
+
+        def link():
+            os.rename(f"{folder}/{unit}", self.tmp + "/etc/shop-api.service")
+            os.symlink(self.tmp + "/etc/shop-api.service", f"{folder}/{unit}")
+        for why, change in {
+                "no unit": lambda: os.remove(f"{folder}/{unit}"),
+                "its group writes the unit": lambda: os.chmod(f"{folder}/{unit}", 0o664),
+                "all write the unit": lambda: os.chmod(f"{folder}/{unit}", 0o646),
+                "the unit is another user's": lambda: self.own("/etc/systemd/system/" + unit, 5001, 5002),
+                "a link": link,
+                "a drop-in alone": lambda: (os.mkdir(f"{folder}/{unit}.d"),
+                                            os.rename(f"{folder}/{unit}", f"{folder}/{unit}.d/one.conf")),
+                "a copy that systemd does not read": lambda: os.rename(f"{folder}/{unit}", f"{folder}/{unit}.bak"),
+        }.items():
+            with self.subTest(why):
+                self.fresh(units=[unit])
+                change()
+                self.assertRaisesRegex(ROOT.Refused, f"^{self.UNKNOWN}$", self.add)
+                self.assertNotIn("-nonroot", self.call("app-check", "shop-api"))
+                self.whole()
+        for why, units, text in (
+                ("a template alone", ["shop-api-job@.service"], OLDER_UNIT),
+                ("no leading -", [unit], OLDER_UNIT.replace("=-/", "=/")),
+                ("a second file beside it", [unit], OLDER_UNIT.replace(line, line + "\nEnvironmentFile=/etc/one")),
+                ("a line that goes on", [unit], OLDER_UNIT.replace("=-/", "= \\\n# more\n  -/")),
+                ("lines that end in CR and LF", [unit],
+                 OLDER_UNIT.replace("=-/", "= \\\n -/").replace("\n", "\r\n")),
+                ("a line after a comment and a CR alone", [unit], OLDER_UNIT.replace(line, "# one\r" + line)),
+                ("a comment that a blank of another kind does not begin", [unit],
+                 OLDER_UNIT.replace(line, "\u00a0# no comment \\\n\n" + line)),
+                ("a line before it that ends in two backslashes", [unit],
+                 OLDER_UNIT.replace(line, "Environment=A=1\\\\\n" + line)),
+                ("a line before it that ends in a backslash and a space", [unit],
+                 OLDER_UNIT.replace(line, "Environment=A=1\\ \n" + line))):
+            with self.subTest(why):
+                self.fresh(units=units, text=text)
+                self.add()
+                self.whole(self.AFTER)
+
+    @LEASED
+    def test_the_units_of_an_older_app_agree_on_its_user_and_group(self):
+        self.older()
+        extra = "/etc/systemd/system/shop-api-more@.service"
+        for why, old, new, words in (
+                ("another user", "User=shopapi", "User=other", "do not run as one user and group"),
+                ("another group", "Group=shopweb", "Group=others", "do not run as one user and group"),
+                ("no user", "User=shopapi\n", "", "do not run as one user and group"),
+                ("no group", "Group=shopweb\n", "", "do not run as one user and group"),
+                ("a user that is not here", "User=shopapi", "User=gone", "a user or a group that this host does not"),
+                ("a user with a blank that systemd keeps", "User=shopapi", "User=shopapi\u00a0",
+                 "a user or a group that this host does not"),
+                ("a group that is not here", "Group=shopweb", "Group=gone", "a user or a group that this host does")):
+            with self.subTest(why):
+                self.put(extra, OLDER_UNIT.replace(old, new))
+                with self.assertRaisesRegex(ROOT.Refused, words):
+                    self.add()
+                self.assertRegex(json.loads(self.call("app-check", "shop-api"))["env-add"], words)
+                self.whole()
+        self.put(extra, OLDER_UNIT.replace("Type=simple", "User=other\nUser="))      # the last line of a name wins
+        self.add()
+        self.whole(self.AFTER)
+
+    @LEASED
+    def test_env_add_and_app_check_refuse_an_older_app_s_file_that_others_can_reach(self):
+        """One table for both: app-check gives, before any key is saved, the reason that env-add would give."""
+        self.older()
+        shared, env, top = self.tmp + self.SHARED, self.tmp + self.OLDER, "/var/www/shop-api-nonroot"
+
+        def link(path):
+            os.rename(path, path + ".real")
+            os.symlink(path + ".real", path)
+
+        def fifo():
+            os.remove(env)
+            os.mkfifo(env, 0o640)
+            self.own(self.OLDER, 5001, 5002)
+
+        def folder():
+            os.remove(env)
+            os.mkdir(env, 0o750)
+            self.own(self.OLDER, 5001, 5002)
+
+        def text(data):
+            with open(env, "wb") as f:
+                f.write(data)
+
+        def all_apps(uid, gid, mode):
+            os.chmod(self.tmp + "/var/www", mode)
+            self.own("/var/www", uid, gid)
+
+        def there():
+            data = None
+            if os.path.isfile(env):
+                with open(env, "rb") as f:
+                    data = f.read()
+            return sorted(os.listdir(shared)), data
+        rights, no_link = "others have a right on it, or its group writes it", "does not open with no link followed"
+        owner, last = "is not of the user, or root, and the group that shop-api-job@.service", "ends in an open quote"
+        above, comment = "/var/www is not a folder that only root writes", "has a comment that ends in a backslash"
+        cases = [(f"mode {mode:o}", lambda mode=mode: os.chmod(env, mode), rights)
+                 for mode in (0o644, 0o604, 0o642, 0o641, 0o660, 0o620, 0o666, 0o4640)]
+        cases += [
+            ("a link", lambda: link(env), no_link), ("its folder is a link", lambda: link(shared), no_link),
+            ("the app's folder is a link", lambda: link(self.tmp + top), no_link),
+            ("no file", lambda: os.remove(env), no_link),
+            ("a pipe", fifo, "is not a regular file"), ("a folder", folder, "is not a regular file"),
+            ("a hard link", lambda: os.link(env, self.tmp + "/etc/second"), "a hard link"),
+            ("another owner", lambda: self.own(self.OLDER, 5003, 5002), owner),
+            ("another group", lambda: self.own(self.OLDER, 5001, 5004), owner),
+            ("root's file of another group", lambda: self.own(self.OLDER, os.geteuid(), 5004), owner),
+            ("the app's folder is its user's", lambda: self.own(top, 5001, 5002), "a folder that only root writes"),
+            ("a group writes the app's folder", lambda: os.chmod(self.tmp + top, 0o775), "that only root writes"),
+            ("all write the app's folder", lambda: os.chmod(self.tmp + top, 0o757), "that only root writes"),
+            ("the folder of all apps is its user's", lambda: all_apps(5001, os.getegid(), 0o755), above),
+            ("another group writes the folder of all apps", lambda: all_apps(os.geteuid(), 5002, 0o775), above),
+            ("all write the folder of all apps", lambda: all_apps(os.geteuid(), os.getegid(), 0o757), above),
+            ("too large", lambda: text(b"A=" + b"x" * ROOT.OLDER_MAX), "is larger than 256 KiB"),
+            ("no text", lambda: text(b"A=\xff\xfe\n"), "is not UTF-8 text"),
+            ("a zero byte", lambda: text(b"A=1\0\n"), "is not UTF-8 text"),
+            ("a comment that older systemd reads on, over an open quote", lambda: text(b'# old \\\nA="x\n'), comment),
+            ("a comment that older systemd reads on, over a setting", lambda: text(b"; old \\\nB=2\n"), comment),
+            ("a comment that older systemd reads on, at the end", lambda: text(b"B=2\n# old \\\n"), comment),
+            ("an open quote", lambda: text(b"A='one\nB=2\n"), last),
+            ("an open double quote", lambda: text(b'A="one\\"\n'), last),
+            ("a line that goes on", lambda: text(b"A=one\\\n"), last),
+            ("a line that goes on after two backslashes", lambda: text(b"A=one\\\\\\\n"), last)]
+        for why, change, words in cases:
+            with self.subTest(why):
+                self.fresh()
+                self.assertEqual(json.loads(self.call("app-check", "shop-api"))["env-add"], "ok")
+                change()
+                before = there()
+                with self.assertRaises(ROOT.Refused) as refused:
+                    self.add()
+                self.assertIn(words, str(refused.exception))
+                self.assertEqual(json.loads(self.call("app-check", "shop-api"))["env-add"], str(refused.exception))
+                self.assertEqual(there(), before)
+                if os.path.islink(self.tmp + top):
+                    os.remove(self.tmp + top)
+                    shutil.rmtree(self.tmp + top + ".real")
+        self.fresh()
+        for text_there in ("", "A=1", "A='one'\n", 'A="a\\"b"\n', "A='one\\'\n", "# don't\n", "A=it's\n", "A=a\\\\\n",
+                           "# two \\\\\nB=2\n", "# a blank \\ \nB=2\n", "# one \\\n# two\nB=2\n"):
+            with self.subTest(taken=text_there):
+                self.fresh()
+                self.put(self.OLDER, text_there, 0o640)
+                self.add()
+                start = text_there + ("\n" if text_there and text_there[-1] != "\n" else "")
+                self.whole(f"{start}{self.KEY}={self.SECRET.decode()}\n")
+
+    @LEASED
+    def test_the_folder_of_all_apps_that_root_s_own_group_writes_is_taken(self):
+        """A host can have /var/www as 0775 root:root. The app's own folder stays strict."""
+        for mode, group in ((0o775, os.getegid()), (0o755, 5002)):
+            with self.subTest(mode=oct(mode), group=group):
+                (self.fresh if hasattr(self, "owners") else self.older)()
+                os.chmod(self.tmp + "/var/www", mode)
+                self.own("/var/www", os.geteuid(), group)
+                self.assertEqual(json.loads(self.call("app-check", "shop-api"))["env-add"], "ok")
+                self.add()
+                self.whole(self.AFTER)
+        self.fresh()
+        os.chmod(self.tmp + "/var/www/shop-api-nonroot", 0o775)
+        self.own("/var/www/shop-api-nonroot", os.geteuid(), os.getegid())
+        self.assertRaisesRegex(ROOT.Refused, "^/var/www/shop-api-nonroot is not a folder that only root", self.add)
+        self.whole()
+
+    @LEASED
+    def test_a_disk_error_while_an_older_app_s_file_is_read_is_a_plain_refusal(self):
+        self.older()
+        real = open
+
+        class Broken(io.FileIO):
+            def read(self, *_):
+                raise OSError(errno.EIO, "Input/output error")
+        with patch.object(ROOT, "open", lambda file, *args, **kwargs: (
+                Broken if isinstance(file, int) else real)(file, *args, **kwargs), create=True):
+            with self.assertRaises(ROOT.Refused) as refused:
+                self.add()
+            got = json.loads(self.call("app-check", "shop-api"))
+        words = f"{self.OLDER} cannot be read: Input/output error"
+        self.assertEqual((str(refused.exception), got["env-add"], "turnstile" in got), (words, words, False))
+        self.whole()
+
+    @LEASED
+    def test_an_older_app_s_file_with_an_access_list_is_refused_and_keeps_it(self):
+        """A real list of the kernel: a third user may read the file, and the mode does not show it."""
+        self.older()
+        path, name = self.tmp + self.OLDER, "system.posix_acl_access"
+        nobody, entries = 2 ** 32 - 1, ((1, 6, None), (2, 4, 5003), (4, 4, None), (16, 4, None), (32, 0, None))
+        rights = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, may, nobody if who is None else who)
+                                                 for tag, may, who in entries)
+        try:
+            os.setxattr(path, name, rights)
+        except OSError as e:
+            if os.environ.get("CI"):
+                self.fail(f"needs a file system with POSIX ACL in CI: {e}")
+            self.skipTest(f"no POSIX ACL here: {e}")
+        words = f"{self.OLDER} has an access list beside its mode: others can have a right on it"
+        with self.assertRaises(ROOT.Refused) as refused:
+            self.add()
+        got = json.loads(self.call("app-check", "shop-api"))
+        self.assertEqual((str(refused.exception), got["env-add"], got["mode"]), (words, words, "640"))
+        self.assertEqual(os.getxattr(path, name), rights)
+        self.whole()
+        os.removexattr(path, name)
+        # The same for the folder of all apps: its mode says "root's group writes", and the list means another user.
+        rights = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, may, nobody if who is None else who)
+                                                 for tag, may, who in ((1, 7, None), (2, 7, 5003), (4, 5, None),
+                                                                       (16, 7, None), (32, 5, None)))
+        os.setxattr(self.tmp + "/var/www", name, rights)
+        self.own("/var/www", os.geteuid(), os.getegid())
+        self.assertEqual(os.stat(self.tmp + "/var/www").st_mode & 0o777, 0o775)
+        self.assertRaisesRegex(ROOT.Refused, "^/var/www is not a folder that only root writes$", self.add)
+        self.whole()
+        os.removexattr(self.tmp + "/var/www", name)
+        self.add()
+        self.whole(self.AFTER)
+
+    @LEASED
+    def test_the_size_of_an_older_app_s_file_counts_with_the_new_line(self):
+        self.older()
+        line = f"{self.KEY}={self.SECRET.decode()}\n"
+        full = "A=" + "x" * (ROOT.OLDER_MAX - len(line) - 3) + "\n"
+        self.put(self.OLDER, "B" + full, 0o640)
+        self.own(self.OLDER, 5001, 5002)
+        self.assertRaisesRegex(ROOT.Refused, f"^{self.OLDER} would be larger than 256 KiB$", self.add)
+        self.whole("B" + full)
+        self.put(self.OLDER, full, 0o640)
+        self.own(self.OLDER, 5001, 5002)
+        self.add()
+        self.whole(full + line)
+        self.assertEqual(json.loads(self.call("app-check", "shop-api"))["env-add"], "ok")
+
+    @LEASED
+    def test_env_add_writes_nothing_while_another_program_has_the_older_app_s_file_open(self):
+        """The kernel gives no lease then: a few short tries, and then a refusal. No write goes without the lease."""
+        self.older()
+        env, waits = self.tmp + self.OLDER, []
+        with patch.object(ROOT.time, "sleep", waits.append), \
+                patch.object(os, "write", side_effect=AssertionError("a write without the lease")):
+            for why, flags in (("it reads", os.O_RDONLY), ("it writes", os.O_WRONLY), ("both", os.O_RDWR)):
+                with self.subTest(why):
+                    fd = os.open(env, flags)
+                    try:
+                        with self.assertRaisesRegex(ROOT.Refused, f"^{self.OLDER} was not changed: another program has "
+                                                                  f"it open. Call env-add again$"):
+                            self.add()
+                    finally:
+                        os.close(fd)
+                    self.assertEqual(waits, [ROOT.LEASE_WAIT] * (ROOT.LEASE_TRIES - 1))
+                    self.whole()
+                    waits.clear()
+            real = fcntl.fcntl
+
+            def none(fd, what, *arg):
+                if what == fcntl.F_SETLEASE:
+                    raise OSError(errno.EINVAL, "Invalid argument")
+                return real(fd, what, *arg)
+            with patch.object(ROOT.fcntl, "fcntl", none), \
+                    self.assertRaisesRegex(ROOT.Refused, "was not changed: the kernel gives no lease on it"):
+                self.add()
+            self.assertEqual(waits, [])
+            self.whole()
+        fd = os.open(env, os.O_WRONLY | os.O_APPEND)
+
+        def ends(seconds):              # it saves and closes the file between two tries: env-add reads what it saved
+            waits.append(seconds)
+            if len(waits) == 2:
+                os.write(fd, b"\nMORE=1\n")
+                os.close(fd)
+        with patch.object(ROOT.time, "sleep", ends):
+            self.add()
+        self.assertEqual(len(waits), 2)
+        self.whole(self.BEFORE + "\nMORE=1\n" + self.AFTER[len(self.BEFORE) + 1:])
+
+    @LEASED
+    def test_a_program_that_opens_an_older_app_s_file_during_the_write_waits_for_its_end(self):
+        """Another process opens the file at each moment under the lease. The kernel tells the holder with SIGIO, which
+        would end this process, and the other one waits. One that reads gets the whole new file. One that writes can
+        have read the file before: it saves what it has as soon as the lease is given back, so env-add takes its line
+        back and says that the setting was not added, and what the other one saves stays whole."""
+        self.older()
+        env = self.tmp + self.OLDER
+        reads = "import sys\nwith open(sys.argv[1]) as f:\n    sys.stdout.write(f.read())\n"
+        saves = "import sys\nwith open(sys.argv[1], 'w') as f:\n    f.write('OLD=1\\n')\n"
+        more = "import sys\nwith open(sys.argv[1], 'a+') as f:\n    f.seek(0)\n    sys.stdout.write(f.read())\n" \
+               "    f.write('MORE=1\\n')\n"
+        full, begun = "No space left on device", "another program began to write it"
+        cases = ((reads, None, self.AFTER, self.AFTER), (reads, full, self.BEFORE, self.BEFORE),
+                 (saves, begun, "", "OLD=1\n"), (saves, full, "", "OLD=1\n"),
+                 (more, begun, self.BEFORE, self.BEFORE + "MORE=1\n"),
+                 (more, full, self.BEFORE, self.BEFORE + "MORE=1\n"))
+        late = [(code, full if why == full else "another program began to open it", *(
+            (self.BEFORE, self.BEFORE) if code == reads else (got, left))) for code, why, got, left in cases]
+        for moment in ("write", "fsync", "pread", "stat", "last", "end"):   # after the look at the lease a flag tells
+            for code, fails, got, left in late if moment in ("stat", "last", "end") else cases:
+                with self.subTest(moment=moment, program=code, fails=fails):
+                    self.fresh()
+                    program, held, real = [], [], fcntl.fcntl
+
+                    def lease(fd, what, *arg):
+                        held.append(fd)
+                        return real(fd, what, *arg)
+
+                    def opens():
+                        program.append(subprocess.Popen([sys.executable, "-I", "-c", code, env], text=True,
+                                                        stdout=subprocess.PIPE))
+                        self.addCleanup(program[0].stdout.close)
+                        end = time.monotonic() + 60
+                        while real(held[-1], fcntl.F_GETLEASE) == fcntl.F_WRLCK and time.monotonic() < end:
+                            time.sleep(0.01)            # until its open waits for the lease
+                        self.assertEqual((real(held[-1], fcntl.F_GETLEASE), program[0].poll()),
+                                         (fcntl.F_RDLCK if code == reads else fcntl.F_UNLCK, None))
+                        if fails == full:
+                            raise OSError(errno.ENOSPC, full)
+                    with patch.object(ROOT.fcntl, "fcntl", lease), self.at(moment, opens):
+                        self.fails(fails) if fails else self.add()
+                    self.assertEqual((program[0].stdout.read(), program[0].wait(60)), (got, 0))
+                    self.whole(left)
+        self.fresh()
+
+        def asks():                     # a program that does not wait: it goes on without the file, or asks again
+            with self.assertRaises(BlockingIOError):
+                os.open(env, os.O_WRONLY | os.O_TRUNC | os.O_NONBLOCK)
+        with self.at("fsync", asks):
+            self.fails(begun)
+        self.whole()
+
+    @LEASED
+    def test_the_state_of_a_lease_tells_a_program_that_waits_from_a_lease_that_is_gone(self):
+        """F_GETLEASE answers both alike. Only the kernel's table shows the lease of this program on this file."""
+        self.older()
+        self.put("/etc/second", "")
+        fds = [os.open(self.tmp + path, os.O_RDWR) for path in (self.OLDER, "/etc/second")]
+        for fd in fds:
+            self.addCleanup(os.close, fd)
+
+        def asks(path, flags):
+            with self.assertRaises(BlockingIOError):
+                os.open(self.tmp + path, flags | os.O_NONBLOCK)
+        with self.assertRaisesRegex(ROOT.Failed, f"^the write of {self.OLDER} is not proven: the kernel took the lease "
+                                                 f"on it away. {self.LOOK}$"), \
+                ROOT.FileLease(fds[0], self.OLDER) as lease:
+            self.assertEqual((lease.state(), lease.asked), ("held", False))
+            asks(self.OLDER, os.O_RDONLY)
+            self.assertEqual((lease.state(), lease.asked), ("held", True))
+            asks(self.OLDER, os.O_WRONLY)
+            self.assertEqual(lease.state(), "wanted")
+
+            def table():
+                yield "1: FLOCK  ADVISORY  WRITE 1 08:01:2 0 EOF\n"
+                yield f"2: LEASE  BREAKING  UNLCK {os.getpid()} 08:01:{os.fstat(fds[0]).st_ino} 0 EOF\n"
+                self.fail("it read on after its own row")
+            with patch.object(ROOT, "open", lambda *_, **__: contextlib.nullcontext(table()), create=True):
+                self.assertEqual(lease.state(), "wanted")
+            with patch.object(os, "getpid", lambda: 1):         # another program's lease
+                self.assertEqual(lease.state(), "gone")
+            fcntl.fcntl(fds[0], fcntl.F_SETLEASE, fcntl.F_UNLCK)
+            self.assertEqual(lease.state(), "gone")
+            fcntl.fcntl(fds[1], fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            asks("/etc/second", os.O_WRONLY)                    # a lease on another file
+            self.assertEqual((fcntl.fcntl(fds[1], fcntl.F_GETLEASE), lease.state()), (fcntl.F_UNLCK, "gone"))
+        self.whole()
+
+    @LEASED
+    def test_a_lease_that_the_app_s_own_user_holds_is_a_refusal_and_no_wait(self):
+        """A user may take a lease on a file of its own, and then each open waits for up to 45 s. root does not wait."""
+        self.older()
+        holds = "import fcntl, os, signal, sys\nsignal.signal(signal.SIGIO, signal.SIG_IGN)\n" \
+                "fd = os.open(sys.argv[1], os.O_RDWR)\nfcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)\n" \
+                "print('held', flush=True)\nsys.stdin.read()\n"
+        with subprocess.Popen([sys.executable, "-I", "-c", holds, self.tmp + self.OLDER], text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as program:
+            self.assertEqual(program.stdout.readline(), "held\n")
+            words = f"{self.OLDER} does not open with no link followed: {os.strerror(errno.EAGAIN)}"
+            start = time.monotonic()
+            with self.assertRaises(ROOT.Refused) as refused:
+                self.add()
+            self.assertEqual((str(refused.exception), json.loads(self.call("app-check", "shop-api"))["env-add"]),
+                             (words, words))
+            self.assertLess(time.monotonic() - start, 20)
+            program.stdin.close()
+            self.assertEqual(program.wait(60), 0)
+        self.whole()
+        self.add()
+        self.whole(self.AFTER)
+
+    @LEASED
+    def test_env_add_writes_nothing_when_the_kernel_takes_a_lease_away_too_soon(self):
+        """The limit of env-add is half of lease-break-time, which root can set."""
+        self.older()
+        real, says = open, [""]
+
+        def opens(path, *args, **kwargs):
+            if path != "/proc/sys/fs/lease-break-time":
+                return real(path, *args, **kwargs)
+            if says[0] is None:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return io.StringIO(says[0])
+        with patch.object(ROOT, "open", opens, create=True):
+            with patch.object(os, "write", side_effect=AssertionError("a write")):
+                for says[0], words in (("0\n", "takes a lease away after 0 s here"), ("", "does not say how long"),
+                                       ("9\n", "takes a lease away after 9 s here"), (None, "does not say how long")):
+                    with self.subTest(says=says[0]):
+                        self.assertRaisesRegex(ROOT.Refused, f"^{self.OLDER} was not changed: the kernel {words}",
+                                               self.add)
+                        self.whole()
+            says[0] = "10\n"
+            with real(self.tmp + self.OLDER, "r+") as f, ROOT.FileLease(f.fileno(), self.OLDER) as lease:
+                self.assertAlmostEqual(lease.until - time.monotonic(), 5, delta=2)
+            self.add()
+        self.whole(self.AFTER)
+
+    @LEASED
+    def test_env_add_and_app_check_refuse_where_a_user_can_give_root_s_file_a_second_name(self):
+        """fs.protected_hardlinks, read at run time: only 1 is taken."""
+        self.older()
+        real, says = open, [""]
+
+        def opens(path, *args, **kwargs):
+            if path != "/proc/sys/fs/protected_hardlinks":
+                return real(path, *args, **kwargs)
+            if says[0] is None:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return io.StringIO(says[0])
+        unknown = "the kernel does not say what it is"
+        with patch.object(ROOT, "open", opens, create=True):
+            with patch.object(os, "write", side_effect=AssertionError("a write")):
+                for says[0], words in (("0\n", "it is 0"), ("2\n", "it is 2"), ("", unknown), (None, unknown)):
+                    with self.subTest(says=says[0]):
+                        with self.assertRaises(ROOT.Refused) as refused:
+                            self.add()
+                        self.assertEqual(str(refused.exception), (
+                            f"env-add needs fs.protected_hardlinks at 1 on this host, and {words}: a user could give a "
+                            f"file of root's a second name"))
+                        got = json.loads(self.call("app-check", "shop-api"))
+                        self.assertEqual((got["env-add"], "turnstile" in got), (str(refused.exception), False))
+                        self.whole()
+            says[0] = "1\n"
+            self.assertEqual(json.loads(self.call("app-check", "shop-api"))["env-add"], "ok")
+            self.add()
+        self.whole(self.AFTER)
+
+    @LEASED
+    def test_a_write_that_fails_leaves_the_bytes_of_an_older_app_s_file(self):
+        self.older()
+        full, write = OSError(errno.ENOSPC, "No space left on device"), os.write
+        env, line = self.tmp + self.OLDER, self.AFTER[len(self.BEFORE):]
+        inode, said = os.stat(env).st_ino, "No space left on device"
+
+        def writes(count, says, text=line):
+            return patch.object(os, "write", lambda fd, data: write(fd, text[:count].encode()) and says)
+        short, not_all = "only a part of the line was written", "it does not have the bytes that ops-root wrote"
+        length = "it does not have the length that env-add left"
+        last = "its last bytes are not the ones that env-add wrote"
+        for why, change, words, kept, left in (
+                ("no write", patch.object(os, "write", side_effect=full), said, "", ""),
+                ("a short write", writes(5, 5), short, "", ""),
+                ("fsync", patch.object(os, "fsync", side_effect=[full, None]), said, "", ""),
+                ("an error of another kind", patch.object(os, "fsync", side_effect=[ValueError("what"), None]),
+                 "ValueError", "", ""),
+                ("fewer bytes than it said", writes(9, len(line)), not_all, length, line[:9]),
+                ("more bytes than it said", writes(9, 5), short, length, line[:9]),
+                ("more bytes than the line", writes(99, len(line), line + "MORE=1\n"), not_all, length,
+                 line + "MORE=1\n"),
+                ("other bytes", writes(len(line), len(line), line.swapcase()), not_all, last, line.swapcase()),
+                ("other bytes, and fewer", writes(5, 5, line.swapcase()), short, last, line.swapcase()[:5]),
+                ("no cut", patch.multiple(os, fsync=Mock(side_effect=full), ftruncate=Mock(side_effect=full)),
+                 said, said, line)):
+            with self.subTest(why):
+                with change:
+                    self.fails(words, kept)
+                self.whole(self.BEFORE + left)
+                self.assertEqual(os.stat(env).st_ino, inode)
+                self.put(self.OLDER, self.BEFORE, 0o640)
+        with patch.object(os, "fsync", side_effect=[full, full]), self.assertRaises(ROOT.Failed) as failed:
+            self.add()
+        self.assertEqual(str(failed.exception), (
+            f"the setting was not added to {self.OLDER}: {said}. What was written is cut off again, but the disk did "
+            f"not take that ({said}). {self.LOOK}"))
+        self.whole()
+        with patch.object(os, "fsync", side_effect=[KeyboardInterrupt, None]) as fsync, \
+                self.assertRaises(KeyboardInterrupt):
+            self.add()
+        self.assertEqual(fsync.call_count, 2)           # the cut goes to the disk too
+        self.whole()
+        self.add()
+        self.whole(self.AFTER)
+
+    @LEASED
+    def test_a_lease_that_the_kernel_took_away_gives_no_success_and_cuts_nobody_s_bytes(self):
+        """After lease-break-time the kernel takes the lease from its holder, and the program that waited goes on. The
+        test gives the lease back in that moment, or sets the clock on: from half of that time on root writes and cuts
+        nothing, also while it holds the lease."""
+        self.older()
+        env, write, fsync, real = self.tmp + self.OLDER, os.write, os.fsync, fcntl.fcntl
+        start, short = self.AFTER[:len(self.BEFORE) + 5], "only a part of the line was written"
+        gone = "the kernel took the lease on it away"
+        with open("/proc/sys/fs/lease-break-time") as f:
+            clock, late, half = time.monotonic, [0], int(f.read()) / 2
+
+        def lost(fd):
+            real(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+
+        def then(name, call, act):
+            "This function of os, and after it `act`: the lease is lost, or the time is over."
+            def called(fd, *args):
+                done = call(fd, *args)
+                act(fd)
+                return done
+            return patch.object(os, name, called)
+
+        def cut_short(fd, data):
+            return write(fd, data[:5])
+        with patch.object(ROOT.time, "monotonic", lambda: clock() + late[-1]):
+            for why, change, words, kept, left in (
+                    ("lost after the whole line", then("fsync", fsync, lost), gone, gone, self.AFTER),
+                    ("lost after a part", then("write", cut_short, lost), short, gone, start),
+                    ("late after a part", then("write", cut_short, lambda fd: late.append(half)), short,
+                     "it took too long", start),
+                    ("late and lost", then("write", cut_short, lambda fd: late.append(half) or lost(fd)), short, gone,
+                     start)):
+                with self.subTest(why):
+                    self.fresh()
+                    with change:
+                        self.fails(words, kept)
+                    self.whole(left)
+                    late[:] = [0]
+            self.fresh()
+            with then("fsync", fsync, lambda fd: late.append(half)):    # late, but the line is in, and the lease held
+                self.add()
+            self.whole(self.AFTER)
+            late[:] = [0]
+
+            def lease(fd, what, *arg):
+                late.append(half if arg == (fcntl.F_WRLCK,) else late[-1])
+                return real(fd, what, *arg)
+            self.fresh()
+            with patch.object(ROOT.fcntl, "fcntl", lease), \
+                    patch.object(os, "write", side_effect=AssertionError("a write without the lease")), \
+                    self.assertRaisesRegex(ROOT.Refused, "was not changed: the checks took too long"):
+                self.add()
+            self.whole()
+        fds, look = [], os.pread
+        with then("pread", look, fds.append), self.at("stat", lambda: lost(fds[0])), self.assertRaisesRegex(
+                ROOT.Failed, f"^the write of {self.OLDER} is not proven: {gone}. {self.LOOK}$"):
+            self.add()                                  # after the look at the lease, before it is given back
+        self.whole(self.AFTER)
+
+        def asks(flags):
+            with self.assertRaises(BlockingIOError):
+                os.open(env, flags | os.O_NONBLOCK)
+        for moment in ("stat", "last", "end"):          # a program comes during the last looks, and the time is over
+            with self.subTest(moment=moment):
+                self.fresh()
+                late[:] = [0]
+                with patch.object(ROOT.time, "monotonic", lambda: clock() + late[-1]), \
+                        self.at(moment, lambda: late.append(half) or asks(os.O_RDONLY)):
+                    self.fails("another program began to open it", "it took too long")
+                self.whole(self.AFTER)
+                self.assertRaisesRegex(ROOT.Refused, "is in shop-api's settings already", self.add)
+
+        class Broken(io.StringIO):
+            def __next__(self):
+                raise OSError(errno.EIO, "Input/output error")
+        for table, words in ((PermissionError(errno.EACCES, "Permission denied"), "Permission denied"),
+                             ([Broken(), Broken()], "Input/output error")):
+            with self.subTest(table=words):             # the kernel's table of locks does not open, or cannot be read
+                self.fresh()
+                opens = Mock(side_effect=table)
+                with patch.object(ROOT, "open", lambda path, *args, **kwargs: (
+                        opens if path == "/proc/locks" else open)(path, *args, **kwargs), create=True), \
+                        self.at("fsync", lambda: asks(os.O_WRONLY)):
+                    self.fails(words, words)
+                self.assertEqual(opens.call_count, 2)   # for the look, and before the cut
+                self.whole(self.AFTER)
+        for mode, text, left in (("a", "MORE=1\n", start + "MORE=1\n"), ("w", "NEW=1\n", "NEW=1\n"),
+                                 ("w", self.BEFORE[:6], self.BEFORE[:6]), ("w", start, start)):
+            with self.subTest(mode=mode, text=text):
+                self.fresh()
+
+                def saves(fd):
+                    lost(fd)
+                    with open(env, mode) as f:
+                        f.write(text)
+                with then("write", cut_short, saves):
+                    self.fails(short, gone)
+                self.whole(left)
+
+    @LEASED
+    def test_another_program_or_the_app_s_own_user_changes_names_while_root_writes(self):
+        """The folder is the app's own, so its user can put another file, a link or another folder under each name at
+        any moment, and no lease stops a rename. What another program saved stays whole, root's line is in no other file
+        and is taken back from this one, and env-add says that the setting was not added."""
+        env, shared = self.tmp + self.OLDER, self.tmp + self.SHARED
+        elsewhere, second = self.tmp + "/etc/elsewhere", self.tmp + "/etc/second"
+        top, other_top = os.path.dirname(shared), self.tmp + "/etc/elsewhere-app"
+        for folder in ("/etc/elsewhere", "/etc/elsewhere-app/shared"):
+            os.makedirs(self.tmp + folder)
+            self.put(folder + "/.env", "ROOT=1\n", 0o600)
+        self.older()
+        rename = os.rename
+
+        def saves():
+            os.link(env, second)                                # to read the old file afterwards
+            with open(env + ".new", "w") as f:
+                f.write("SAVED=1\n")
+            rename(env + ".new", env)
+
+        def link():
+            rename(env, second)
+            os.symlink(elsewhere + "/.env", env)
+
+        def link_to_it():
+            rename(env, second)
+            os.symlink(second, env)
+
+        def folder(path=shared, to=elsewhere):          # the file in the old folder keeps its one name
+            rename(path, path + ".real")
+            os.symlink(to, path)
+
+        def other_folder(path=shared):
+            rename(path, path + ".real")
+            os.makedirs(shared)
+            with open(env, "w") as f:
+                f.write("SAVED=1\n")
+
+        def app_folder():
+            folder(top, other_top)
+
+        def other_app_folder():
+            other_folder(top)
+
+        def folder_and_name():
+            second_name()
+            folder()
+
+        def other_folder_and_name():
+            second_name()
+            other_folder()
+
+        def no_file():
+            rename(env, second)
+
+        def second_name():
+            os.link(env, second)
+        another = "another program put another file in its place"
+        two = "it has another name on this host now (a hard link)"
+        no_folder, there, there_too = "Not a directory", self.SHARED + ".real/.env", "/etc/second"
+        # "lease", "stat" and "last": between the last looks, up to the very last one. A folder that only root can
+        # rename is replaced too. In the look at the name, which is in the folder that was opened before, nothing shows
+        # that but a second name: only the look at the whole path does.
+        for moment in ("write", "fsync", "pread", "lease", "stat", "last"):
+            for change, words, left, old in (
+                    (saves, another, "SAVED=1\n", there_too), (link, another, None, there_too),
+                    (link_to_it, another, None, there_too),
+                    (no_file, "No such file or directory", None, there_too),
+                    (second_name, two, self.BEFORE, there_too),
+                    (other_folder, another, "SAVED=1\n", there), (folder, no_folder, None, there),
+                    (other_folder_and_name, another, "SAVED=1\n", there_too),
+                    (folder_and_name, no_folder, None, there_too),
+                    (other_app_folder, another, "SAVED=1\n", "/var/www/shop-api-nonroot.real/shared/.env"),
+                    (app_folder, no_folder, None, "/var/www/shop-api-nonroot.real/shared/.env")):
+                if moment == "stat" and change in (folder_and_name, other_folder_and_name):
+                    words = two
+                elif moment in ("stat", "last") and words == no_folder:
+                    words = another
+                with self.subTest(moment=moment, change=change.__name__):
+                    self.fresh()
+                    with self.at(moment, change):
+                        self.fails(words)
+                    self.assertEqual(self.get(old), self.BEFORE)
+                    if left:
+                        self.whole(left)
+                    for path in (elsewhere, other_top + "/shared"):
+                        with open(path + "/.env") as f:
+                            self.assertEqual((f.read(), os.listdir(path)), ("ROOT=1\n", [".env"]))
+        # Two names of before, and one of them is away only while env-add counts the names: the second one, or the
+        # settings file's own, which is linked again before the last look.
+        for away, back, moments in ((second, second_name, ("write", "fsync", "pread", "lease", "stat", "last")),
+                                    (env, lambda: os.link(second, env), ("write", "fsync", "pread", "lease", "stat"))):
+            for moment in moments:
+                with self.subTest(moment=moment, away=os.path.basename(away)):
+                    self.fresh()
+                    second_name()
+                    with self.at(moment, back):
+                        self.fails(two, add=lambda: self.add_and_first(lambda: os.remove(away)))
+                    self.whole()
+                    self.assertEqual(self.get("/etc/second"), self.BEFORE)
+
+    @LEASED
+    def test_root_checks_and_reads_an_older_app_s_file_only_under_the_lease(self):
+        """What another program did between root's open and the lease is seen: its line is kept, and a file that it gave
+        a second name or another mode is refused."""
+        env, second, add = self.tmp + self.OLDER, self.tmp + "/etc/second", self.add_and_first
+        self.older()
+
+        def more():
+            with open(env, "a") as f:
+                f.write("\nMORE=1\n")
+        add(more)
+        self.whole(self.BEFORE + "\nMORE=1\n" + self.AFTER[len(self.BEFORE) + 1:])
+        for change, words in ((lambda: os.link(env, second), "a hard link"),
+                              (lambda: os.chmod(env, 0o644), "others have a right on it")):
+            with self.subTest(words):
+                self.fresh()
+                self.assertRaisesRegex(ROOT.Refused, words, add, change)
+                self.whole()
+
+    @LEASED
+    def test_app_check_of_an_older_app_gives_its_file_and_its_turnstile_names_only(self):
+        self.older()
+        got = json.loads(self.call("app-check", "shop-api"))
+        self.assertEqual(got, {"app": "older: app-new did not make it", "file": self.OLDER, "owner": "shopapi",
+                               "group": "shopweb", "mode": "640", "env-add": "ok", "turnstile": [],
+                               "units": ["shop-api-job@.service", "shop-api.service"]})
+        said = []
+
+        def check(text, names):
+            with open(self.tmp + self.OLDER, "w") as f:
+                f.write(text)
+            said.append(self.call("app-check", "shop-api"))
+            self.assertEqual(json.loads(said[-1]).get("turnstile"), names)
+        self.add()
+        check(self.get(self.OLDER), [self.KEY])
+        check(self.BEFORE, [])                              # the line went later: app-check shows it
+        check(self.AFTER + "  API_TURNSTILE_SECRET_KEY = 'val-1'\n" + "\n".join((
+            "# GONE_TURNSTILE_SECRET_KEY=val-2", "WEB_TURNSTILE_SITE_KEY=val-3", "OLD_TURNSTILE_SECRET_KEY_2=val-4",
+            "Say this_TURNSTILE_SECRET_KEY=val-5", "small_TURNSTILE_SECRET_KEY=val-6", "NOTE=\"first",
+            "PART_TURNSTILE_SECRET_KEY=val-7\"", "MORE=one \\", "NEXT_TURNSTILE_SECRET_KEY=val-8",
+            "X" * 80 + "_TURNSTILE_SECRET_KEY=val-9", "NO_TURNSTILE_SECRET_KEY", "")),
+            ["API_TURNSTILE_SECRET_KEY", self.KEY])
+        check(self.AFTER + "OPEN='one\n", None)             # where env-add would refuse, no name
+        self.own(self.OLDER, 5077, 5078)                    # an owner with no name
+        os.chmod(self.tmp + self.OLDER, 0o666)
+        check(self.AFTER, None)
+        self.assertEqual([json.loads(said[-1])[k] for k in ("owner", "group", "mode")], ["5077", "5078", "666"])
+        for word in ("NODE_ENV", "production", "BILLING", "tok-of", "DB_URL", "pg://", "0x4AAA", "val-", "GONE", "SITE",
+                     "OLD_", "Say this", "small", "NOTE", "first", "PART", "MORE", "NEXT", "XXX", "NO_T", "OPEN"):
+            self.assertNotIn(word, "".join(said))
+
+    @LEASED
+    def test_an_older_app_s_secret_is_in_no_answer_exception_or_log(self):
+        """The whole program, as the door calls it: what it prints, what it logs and each exception under it."""
+        self.older()
+        said, raised, real = [], [], ROOT.call
+
+        def call(req, data):
+            try:
+                return real(req, data)
+            except Exception as e:
+                raised.extend(__import__("traceback").format_exception(type(e), e, e.__traceback__))
+                raise
+
+        def run(name=self.KEY, source="key"):
+            req = base64.b64encode(json.dumps({"v": 1, "op": "env-add", "args": ["shop-api", name, source]}).encode())
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out), \
+                    patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(self.SECRET))), \
+                    patch.object(ROOT, "call", call), patch("syslog.syslog", lambda *a: said.append(str(a))):
+                status = ROOT.main(["ops-root", req.decode()])
+            said.append(out.getvalue())
+            return status
+        self.assertEqual([run("BILLING_OPS_TOKEN"), run(source="random")], [3, 3])
+        os.chmod(self.tmp + self.OLDER, 0o644)
+        self.assertEqual(run(), 3)
+        os.chmod(self.tmp + self.OLDER, 0o640)
+        full = OSError(errno.ENOSPC, "No space left on device")
+        for name in ("write", "fsync"):
+            with patch.object(os, name, side_effect=[full, None]):
+                self.assertEqual(run(), 1)
+        with patch.multiple(os, fsync=Mock(side_effect=full), ftruncate=Mock(side_effect=full)):
+            self.assertEqual(run(), 1)
+        self.whole(self.AFTER)
+        self.put(self.OLDER, self.BEFORE, 0o640)
+        with open(self.tmp + self.OLDER):
+            self.assertEqual(run(), 3)
+        self.assertEqual([run(), run()], [0, 3])        # it is there now, and a second time it is refused
+        self.whole(self.AFTER)
+        self.assertEqual((len(said), "No space left" in "".join(raised)), (9, True))
+        for text in said + raised + [json.dumps(self.argv)]:
+            self.assertNotIn(self.SECRET.decode(), text)
+            self.assertNotIn("tok-of-before", text)
 
 
 class AppRunner(AppShape):
@@ -9761,8 +10844,17 @@ class LogShip(HostCase):
     LIB = "/usr/local/lib/ops-log-ship"
     ENV = "/etc/credstore/ops-log-ship.env"
     UNIT = "/etc/systemd/system/ops-log-ship.service"
+    FILES = (f"{LIB}/vector.yaml", f"{LIB}/known-lines.vrl", UNIT)
+    GOOD = "/var/lib/ops-root/log-ship.json"
+    BACK = "The files of the last good run are back, and the shipper runs with them"
+    UNSURE = "The way back is not verified: "
+    # settings that name the filter, and whose store takes the journal past it
+    PAST = ('transforms:\n  known_lines:\n    type: remap\n    inputs: ["journal"]\n'
+            f'    file: "{LIB}/known-lines.vrl"\nsinks:\n  store:\n    inputs: ["journal"]\n')
+    OPEN = 'sources:\n  journal:\n    type: journald\nsinks:\n  store:\n    inputs: ["journal"]\n'
 
     def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o022))      # the test's own folders are as a host has them
         super().setUp()
         self.pinned = (ROOT.LOG_SHIP_VERSION, dict(ROOT.LOG_SHIP_SHA256), ROOT.LOG_SHIP_RELEASES)
         self.ran, self.fetched, self.failing = [], [], None
@@ -9821,11 +10913,13 @@ class LogShip(HostCase):
             self.assertEqual(f.read(), self.BINARY)
         self.assertEqual(os.stat(self.tmp + binary).st_mode & 0o7777, 0o755)
         self.assertEqual(sorted(os.listdir(self.tmp + self.LIB)), ["known-lines.vrl", "vector-0.63.0", "vector.yaml"])
-        self.assertFalse([n for n in os.listdir(self.tmp + "/var/lib/ops-root") if "log-ship" in n])  # no archive left
+        self.assertEqual(os.listdir(self.tmp + "/var/lib/ops-root"), ["log-ship.json"])          # no archive left
         settings = self.get(conf)
-        for line in ('type: journald', 'type: aws_s3', 'endpoint: "https://s3.us-west-004.backblazeb2.com"',
+        for line in ('type: journald\n    since_now: true\n    extra_args: ["--boot=all", "--merge"]\n', 'type: aws_s3',
+                     'endpoint: "https://s3.us-west-004.backblazeb2.com"',
                      'region: "us-west-004"', 'bucket: "logs-bucket-1"', 'key_prefix: "web-1/%Y/%m/%d/"',
-                     'healthcheck:\n      enabled: false', 'data_dir: "/var/lib/ops-log-ship"'):
+                     'healthcheck:\n      enabled: false', '\n    retry_strategy: {type: all}\n',
+                     'data_dir: "/var/lib/ops-log-ship"'):
             self.assertIn(line, settings)
         unit = self.get(self.UNIT)
         for line in (f"EnvironmentFile={self.ENV}", "DynamicUser=yes", "SupplementaryGroups=systemd-journal",
@@ -9847,6 +10941,28 @@ class LogShip(HostCase):
         self.assertTrue(ROOT.hidden(self.ENV))
         self.assertEqual(ROOT.check_place([self.ENV, "AWS_ACCESS_KEY_ID", self.EMPTY]),
                          [self.ENV, "AWS_ACCESS_KEY_ID", self.EMPTY])
+
+    def test_each_file_is_whole_on_the_disk_before_it_takes_its_place(self):
+        """After a power cut the disk can have a rename and not the bytes of the file, which is then empty: an empty
+        filter is a program that lets each line leave, and an empty shipper never starts and is never fetched again.
+        Bug: a file takes its place before its bytes are on the disk."""
+        on_disk, placed, sync, move = {}, {}, os.fsync, os.replace
+
+        def fsync(fd):
+            sync(fd)
+            on_disk[os.fstat(fd).st_ino] = os.fstat(fd).st_size
+
+        def replace(temp, path):
+            at = os.stat(temp)
+            placed[path[len(self.tmp):]] = (on_disk.get(at.st_ino), at.st_size)
+            move(temp, path)
+        with patch.object(ROOT.os, "fsync", fsync), patch.object(ROOT.os, "replace", replace):
+            self.ship()
+        self.assertEqual(sorted(placed), sorted([f"{self.LIB}/vector-0.63.0", *self.FILES, self.ENV, self.GOOD]))
+        for path, (safe, size) in placed.items():
+            with self.subTest(path=path):
+                self.assertGreater(size, 0)
+                self.assertEqual(safe, size)
 
     def test_key_place_fills_the_empty_lines_and_a_second_run_keeps_the_key(self):
         self.ship()
@@ -9885,7 +11001,7 @@ class LogShip(HostCase):
         os.makedirs(self.tmp + "/etc/credstore")
         self.put("/etc/nginx/other.env", "AWS_ACCESS_KEY_ID=\n")
         os.symlink(self.tmp + "/etc/nginx/other.env", self.tmp + self.ENV)
-        with self.assertRaisesRegex(ROOT.Refused, f"{self.ENV} is there and is no plain file of mode 0600"):
+        with self.assertRaisesRegex(ROOT.Refused, f"{self.ENV} is a link, or is not root's own file"):
             self.ship()
         self.assertTrue(os.path.islink(self.tmp + self.ENV))
         os.remove(self.tmp + self.ENV)
@@ -9919,7 +11035,7 @@ class LogShip(HostCase):
         self.assertFalse(os.path.lexists(self.tmp + self.ENV))
 
     def test_only_the_two_filter_steps_feed_the_store(self):
-        """The journal reaches the store only through the filter of known lines (B-283). test_private_log_filter.py
+        """The journal reaches the store only through the filter of known lines (B-283). test_log_filter.py
         runs it in Vector itself. Bugs: the store takes the journal, or an entry that the filter dropped is lost."""
         self.ship()
         conf, filter_file = self.get(f"{self.LIB}/vector.yaml"), f"{self.LIB}/known-lines.vrl"
@@ -9947,30 +11063,420 @@ class LogShip(HostCase):
         with self.assertRaises(ROOT.Refused):
             self.call("log-filter", "x")
 
-    def test_a_failed_start_puts_the_last_filtered_files_back_and_never_unfiltered_ones(self):
-        """The last good configuration stays when the new one does not start. Settings of a run before the filter send
-        the whole journal, so they never come back. Bugs: the new files stay; or the old, open settings return."""
-        files = [f"{self.LIB}/vector.yaml", f"{self.LIB}/known-lines.vrl", self.UNIT]
-        self.ship()
-        with patch.object(ROOT, "log_filter", lambda: b"the filter of the run before\n"):
+    def test_a_call_of_log_filter_still_repairs_the_door_s_own_drop_in(self):
+        """The form writes nothing (above), and the program's entry point repairs the door's two drop-ins before every
+        form: on a host that lacks one, a call of log-filter writes that one file (and the locks of a write, in /run), has
+        systemd read its units once and prints the filter. The next call writes nothing."""
+        def files():
+            return {os.path.join(at, name)[len(self.tmp):] for at, _, names in os.walk(self.tmp) for name in names
+                    if not at.startswith(self.tmp + "/run/ops-root-locks")}
+        os.makedirs(self.tmp + "/usr/lib/systemd/system")
+        self.put("/usr/lib/systemd/system/ssh.service", "[Service]\nRuntimeDirectory=sshd\n")
+        before = files()
+        req = base64.b64encode(json.dumps({"v": 1, "op": "log-filter", "args": []}).encode()).decode()
+        for call in ("first", "next"):
+            with self.subTest(call=call), contextlib.redirect_stdout(io.StringIO()) as out, patch("sys.stdin", None):
+                self.assertEqual(ROOT.main(["ops-root", req]), 0)
+                self.assertEqual(out.getvalue().partition("\n")[2].encode(), ROOT.log_filter())
+                self.assertEqual(files() - before, {ROOT.SSHD_FOLDER_KEEP})
+                self.assertEqual(self.systemctl(), [["daemon-reload"]])
+
+    def test_a_failed_start_puts_the_last_filtered_files_back(self):
+        """The last good configuration stays when the new one does not start. Bug: the new files stay."""
+        good = self.a_good_run()
+        self.with_systemd(restart=1)
+        self.ran = []
+        with self.assertRaisesRegex(ROOT.Failed, f"(?s)did not start: restart failed.*{self.BACK}"):
             self.ship()
-        good = [self.get(path) for path in files]
-        self.ran, self.failing = [], "restart"
-        with self.assertRaisesRegex(ROOT.Failed, "(?s)did not start: .*The files of the run before are back"):
-            self.ship("web-1", "logs-bucket-2", "us-west-004")
-        self.assertEqual([self.get(path) for path in files], good)
+        self.assertEqual(self.on_disk(), good)
         self.assertEqual([argv[0] for argv in self.systemctl()], ["daemon-reload", "enable", "restart", "daemon-reload",
                                                                  "restart"])
-        # settings that send the journal with no filter
-        self.put(files[0], 'sources:\n  journal:\n    type: journald\nsinks:\n  store:\n    inputs: ["journal"]\n')
-        with self.assertRaises(ROOT.Failed) as failed:
+
+    def on_disk(self):
+        return [self.get(path) if os.path.lexists(self.tmp + path) else None for path in self.FILES]
+
+    def with_systemd(self, **fails):
+        """Stands in for the host's systemd, by what it does with files: the unit counts as it was at the last reload
+        that worked, the settings and the filter as they were at the last start. fails: which calls of a step fail, by
+        its word (daemon_reload, enable, restart): the first ones, as a number, or a set, such as {2} for the second.
+        Returns what the shipper runs with, first the files that are there now, and None while it does not run."""
+        bad = {word.replace("_", "-"): which if isinstance(which, set) else range(1, which + 1)
+               for word, which in fails.items()}
+        calls = {}
+        host = {"unit": self.on_disk()[2], "runs with": self.on_disk()}
+
+        def run(argv, stdin=None, timeout=900, env=None, **_):
+            self.ran.append(argv)
+            step = argv[3] if argv[0] == "systemctl" else None
+            calls[step] = calls.get(step, 0) + 1
+            failed = calls[step] in bad.get(step, ())
+            if step == "daemon-reload" and not failed:
+                host["unit"] = self.on_disk()[2]
+            if step == "restart":
+                host["runs with"] = None if failed else [*self.on_disk()[:2], host["unit"]]
+            return (1, f"{step} failed") if failed else (0, "")
+        patcher = patch.object(ROOT, "run", run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return host
+
+    def a_good_run(self):
+        """A run whose three files are filtered ones and each differ from those of the next run."""
+        self.with_systemd()
+        with patch.object(ROOT, "log_filter", lambda: b"the filter of the run before\n"):
+            self.ship("web-0", "logs-bucket-0", "us-west-004")
+        return self.on_disk()
+
+    def test_a_failed_reload_or_enable_leaves_the_last_filtered_files_on_disk_and_in_use(self):
+        """B-492: the files changed before the checked reload and enable, and a failure of either raised before the way
+        back, so the new files stayed on disk beside the shipper of the run before, and its next start took them.
+        "Every" is a step that fails each time. Bug: a step between the first file and the start raises past the way
+        back."""
+        for step in ("daemon_reload", "enable", "restart"):
+            for times in ("once", "every"):
+                if (step, times) == ("restart", "every"):       # nothing runs then: the test above
+                    continue
+                with self.subTest(step=step, times=times):
+                    good = self.a_good_run()
+                    host = self.with_systemd(**{step: 1 if times == "once" else 9})
+                    with self.assertRaises(ROOT.Failed) as failed:
+                        self.ship()
+                    self.assertEqual(self.on_disk(), good)
+                    self.assertEqual(host["runs with"], good)
+                    self.assertIn(f"{step.replace('_', '-')} failed", str(failed.exception))
+                    self.assertIn(self.UNSURE if (step, times) == ("daemon_reload", "every") else self.BACK,
+                                  str(failed.exception))
+        host = self.with_systemd()              # and the next run that works takes the new files
+        self.ship()
+        self.assertEqual(self.get(self.FILES[1]).encode(), ROOT.log_filter())
+        self.assertEqual(host["runs with"], self.on_disk())
+
+    def test_a_write_that_fails_midway_leaves_no_mixed_files(self):
+        """A full disk or a look that does not end stops one of the writes: the files before it are new, the ones after
+        it old. A run whose record is not kept is no good run either. Bug: the way back covers only systemd's
+        steps."""
+        whole = ROOT.replace
+        for path in (self.FILES[0], self.FILES[2], self.ENV, self.GOOD):        # the filter is the first one: below
+            for error in (OSError(28, "No space left on device"), ROOT.Refused("a look runs")):
+                with self.subTest(path=path, error=error):
+                    good = self.a_good_run()
+                    if path == self.ENV:
+                        os.remove(self.tmp + self.ENV)
+                    host, left = self.with_systemd(), [error]
+
+                    def replace(at, data, bits):
+                        if at == path and left:
+                            raise left.pop()
+                        whole(at, data, bits)
+                    with patch.object(ROOT, "replace", replace), self.assertRaisesRegex(
+                            ROOT.Failed, f"(?s){re.escape(str(error))}.*{self.BACK}"):
+                        self.ship()
+                    self.assertEqual(self.on_disk(), good)
+                    self.assertEqual(host["runs with"], good)
+
+    def test_a_disk_that_stays_full_from_the_first_write_leaves_the_shipper_running(self):
+        """Nothing changed then, on the disk or in systemd, so the way back has nothing to do. Bugs: it writes each file
+        again and fails on the same full disk; or it restarts a shipper that runs well."""
+        good = self.a_good_run()
+        host, self.ran = self.with_systemd(), []
+
+        def replace(at, data, bits):
+            raise OSError(28, "No space left on device")
+        with patch.object(ROOT, "replace", replace), self.assertRaisesRegex(
+                ROOT.Failed, "(?s)No space left on device.*No file changed, and the shipper is as it was$"):
             self.ship()
-        self.assertNotIn("are back", str(failed.exception))
-        self.assertEqual(self.get(files[0]).encode(), ROOT.log_ship_settings("web-1", "logs-bucket-1", "us-west-004"))
-        os.remove(self.tmp + files[1])
-        with self.assertRaises(ROOT.Failed) as failed:
+        self.assertEqual(self.on_disk(), good)
+        self.assertEqual(host["runs with"], good)
+        self.assertEqual(self.ran, [])
+
+    def test_the_same_run_again_whose_step_fails_is_started_again(self):
+        """No file differs then, and systemd was asked all the same: a failed restart leaves no shipper. Bug: the way
+        back does nothing because no file changed."""
+        for step in ("daemon_reload", "enable", "restart"):
+            with self.subTest(step=step):
+                self.with_systemd()
+                self.ship()
+                good, host = self.on_disk(), self.with_systemd(**{step: 1})
+                with self.assertRaisesRegex(ROOT.Failed, self.BACK):
+                    self.ship()
+                self.assertEqual(self.on_disk(), good)
+                self.assertEqual(host["runs with"], good)
+
+    def test_a_way_back_that_fails_too_says_so_and_starts_nothing(self):
+        """A full disk, or a look that does not end, also stops a write of the way back. Bugs: the answer says that
+        files are back which are not; a start takes files of two runs; or the way back's error hides the first one."""
+        whole = ROOT.replace
+        for error in (OSError(28, "No space left on device"), ROOT.Refused("a look runs")):
+            with self.subTest(error=error):
+                self.a_good_run()
+                self.with_systemd(enable=1)
+                self.ran, writes = [], []
+
+                def replace(at, data, bits):
+                    writes.append(at)
+                    if len(writes) > 3:
+                        raise error
+                    whole(at, data, bits)
+                with patch.object(ROOT, "replace", replace), self.assertRaises(ROOT.Failed) as failed:
+                    self.ship()
+                said = str(failed.exception)
+                self.assertRegex(said, "(?s)enable failed.*files of the last good run are not all back: .*" +
+                                       re.escape(str(error)))
+                self.assertNotIn("runs with them", said)
+                self.assertEqual([argv[0] for argv in self.systemctl()], ["daemon-reload", "enable"])
+
+    def test_a_way_back_whose_reload_fails_starts_nothing_and_says_that_it_is_not_verified(self):
+        """Two failures in one run: systemd read the new unit, a later step failed, and then systemd does not read the
+        unit that is back. It holds the new unit, and the disk the last good one. Bug: a start takes the unit of one
+        run with the settings of another, and the answer says that the shipper runs with the last good files."""
+        for step, runs in (("enable", True), ("restart", False)):
+            with self.subTest(step=step):
+                good = self.a_good_run()
+                host, self.ran = self.with_systemd(**{step: 1}, daemon_reload={2}), []
+                with self.assertRaises(ROOT.Failed) as failed:
+                    self.ship()
+                self.assertEqual(self.on_disk(), good)
+                self.assertEqual(host["unit"], ROOT.log_ship_unit(ROOT.LOG_SHIP_BINARY, ROOT.LOG_SHIP_CONF,
+                                                                  "web-1").decode())
+                self.assertNotEqual(host["unit"], good[2])
+                self.assertEqual(host["runs with"], good if runs else None)
+                self.assertRegex(str(failed.exception), f"(?s){step} failed.*\n{self.UNSURE}")
+                self.assertNotIn("runs with them", str(failed.exception))
+                self.assertEqual([argv[0] for argv in self.systemctl()][-2:], [step, "daemon-reload"])
+
+    def test_the_way_back_brings_only_files_that_log_ship_made_and_started(self):
+        """A file that a hand changed since the last good run never comes back, whatever it says: settings can name the
+        filter, in a step or in a comment, while the store takes the journal past it. Bug: the way back takes what was
+        on the disk, when a word of it looks right."""
+        settings, filter_file, unit = self.FILES
+        changed = {"settings with no filter": (settings, self.OPEN),
+                   "settings that go past the filter": (settings, self.PAST),
+                   "the filter in a comment": (settings, f'# file: "{filter_file}"\n' + self.OPEN),
+                   "another filter": (filter_file, '.message = "all of it"\n'),
+                   "a filter that is no text": (filter_file, "\udcff"),
+                   "another unit": (unit, "[Service]\nExecStart=/usr/bin/other\n"),
+                   "no filter": (filter_file, None), "no settings": (settings, None), "no unit": (unit, None)}
+        for step in ("daemon_reload", "enable", "restart"):
+            for what, (path, text) in changed.items():
+                with self.subTest(step=step, what=what):
+                    good = self.a_good_run()
+                    os.remove(self.tmp + path)
+                    if text is not None:
+                        with open(self.tmp + path, "wb") as f:
+                            f.write(text.encode("utf-8", "surrogateescape"))
+                    host = self.with_systemd_after(good, **{step: 1})
+                    with self.assertRaisesRegex(ROOT.Failed, self.BACK):
+                        self.ship()
+                    self.assertEqual(self.on_disk(), good)
+                    self.assertEqual(host["runs with"], good)
+
+    def with_systemd_after(self, good, **fails):
+        "with_systemd, for a disk that a hand changed after the good run: the shipper runs with that run's files."
+        with patch.object(self, "on_disk", lambda: good):
+            return self.with_systemd(**fails)
+
+    def test_a_host_that_keeps_no_record_gets_back_only_what_its_release_made(self):
+        """A host whose last run is of the release before the record, or lost its record. Its files come back when each
+        byte is what log-ship makes for their own host, bucket and region, and else never: the new, filtered files
+        stay then. The sums are of the files that the release of #411 wrote. Bugs: no way back at the first run of this
+        release; or a word of the settings is enough."""
+        settings, filter_file, unit = self.FILES
+        now = ("web-1", "logs-bucket-1", "us-west-004")
+        of_411 = ROOT.log_ship_settings(*now).decode().replace(
+            '    since_now: true\n    extra_args: ["--boot=all", "--merge"]\n', "").replace(
+            "    retry_strategy: {type: all}\n", "")
+        self.ship()
+        self.put(settings, of_411)
+        self.assertEqual([hashlib.sha256(text.encode()).hexdigest() for text in self.on_disk()], [
+            "22e69f3bce9864234c56f793fb9503461767e0c319791634e7809a140878099c",
+            "adfd045fcf4cba0c0c57b719e8b8286f283b8291fbc1099c80fd3484f23253a9",
+            "004c19aff2ff64fe92a865cf7727658d0df99ffaf1560bda1687431d1f72e5eb"])
+        before = self.on_disk()
+        ours = {"of #411": {}, "of this release": {settings: ROOT.log_ship_settings(*now).decode()}}
+        changed = {"no filter": {settings: self.OPEN}, "past the filter": {settings: self.PAST},
+                   "one more input": {settings: of_411.replace('inputs: ["known_lines", "withheld"]',
+                                                               'inputs: ["known_lines", "withheld", "journal"]')},
+                   "one more comment": {settings: of_411 + f'# file: "{filter_file}"\n'},
+                   "a bucket that is none": {settings: of_411.replace('bucket: "logs-bucket-1"', 'bucket: "b" # "')},
+                   "another filter": {filter_file: ROOT.log_filter().decode() + "\n"},
+                   "another unit": {unit: before[2] + "User=root\n"},
+                   "the unit of another host": {unit: before[2].replace("HOST=web-1", "HOST=web-2")},
+                   "filter gone": {filter_file: None}, "settings gone": {settings: None}, "unit gone": {unit: None}}
+        for record in (None, "", "{", "[]", "{}", '{"a": "b"}', json.dumps({path: 1 for path in self.FILES}), "\udcff"):
+            for what, files in (*ours.items(), *(changed.items() if record in (None, "{}") else ())):
+                for step in ("daemon_reload", "enable", "restart"):
+                    with self.subTest(record=record, what=what, step=step):
+                        for path, text in {**dict(zip(self.FILES, before)), self.GOOD: record, **files}.items():
+                            with contextlib.suppress(FileNotFoundError):
+                                os.remove(self.tmp + path)
+                            if text is not None:
+                                with open(self.tmp + path, "wb") as f:
+                                    f.write(text.encode("utf-8", "surrogateescape"))
+                        found, host = self.on_disk(), self.with_systemd(**{step: 1})
+                        with self.assertRaises(ROOT.Failed) as failed:
+                            self.ship("web-0", "logs-bucket-0", "eu-central-003")
+                        if what in ours:
+                            self.assertIn(self.BACK, str(failed.exception))
+                            self.assertEqual(self.on_disk(), found)
+                            self.assertEqual(host["runs with"], found)
+                        else:
+                            self.assertNotIn("last good run", str(failed.exception))
+                            self.assertEqual([text.encode() for text in self.on_disk()[:2]], [
+                                ROOT.log_ship_settings("web-0", "logs-bucket-0", "eu-central-003"), ROOT.log_filter()])
+
+    def test_the_record_of_the_last_good_run_is_root_s_own_and_only_a_good_run_changes_it(self):
+        """Bugs: the record is of a run that did not start; it is open to others; or a form that changes files as root
+        for an agent takes its path."""
+        good = self.a_good_run()
+        record = self.get(self.GOOD)
+        self.assertEqual(json.loads(record), dict(zip(self.FILES, good)))
+        self.assertEqual(os.stat(self.tmp + self.GOOD).st_mode & 0o7777, 0o600)
+        self.assertTrue(ROOT.protected(self.GOOD))
+        for step in ("daemon_reload", "enable", "restart"):
+            self.with_systemd(**{step: 1})
+            with self.subTest(step=step), self.assertRaises(ROOT.Failed):
+                self.ship()
+            self.assertEqual(self.get(self.GOOD), record)
+        self.with_systemd()
+        self.ship()
+        self.assertEqual(json.loads(self.get(self.GOOD)), dict(zip(self.FILES, self.on_disk())))
+        self.assertNotEqual(self.get(self.GOOD), record)
+
+    def test_a_run_that_breaks_off_leaves_filtered_files_and_the_next_one_still_goes_back(self):
+        """A host that stops, or a killed run, has no way back of its own: files of two runs can stay. Each of them is
+        one that log-ship made, the filter first, so what is there sends no line past the filter; and the next run that
+        fails goes back to the last good run, not to the mixed files. Bugs: the settings come before their filter; or
+        the mixed files count as good."""
+        whole = ROOT.replace
+        for broken in (self.FILES[1], self.FILES[0], self.FILES[2], self.GOOD):
+            for first in (False, True):
+                with self.subTest(broken=broken, first=first):
+                    good = [None] * 3
+                    for path in (*self.FILES, self.GOOD):
+                        with contextlib.suppress(FileNotFoundError):
+                            os.remove(self.tmp + path)
+                    if not first:
+                        good = self.a_good_run()
+                    self.with_systemd()
+
+                    def replace(at, data, bits):
+                        if at == broken:
+                            raise KeyboardInterrupt
+                        whole(at, data, bits)
+                    with patch.object(ROOT, "replace", replace), self.assertRaises(KeyboardInterrupt):
+                        self.ship()
+                    settings, filter_file, unit = self.on_disk()
+                    new = [ROOT.log_ship_settings("web-1", "logs-bucket-1", "us-west-004").decode(),
+                           ROOT.log_filter().decode()]
+                    self.assertIn(settings, (good[0], new[0]))
+                    self.assertIn(filter_file, (good[1], new[1]))
+                    self.assertFalse(settings and not filter_file)
+                    self.assertFalse(unit and not settings)
+                    if not first:
+                        self.with_systemd(enable=1)
+                        with self.assertRaisesRegex(ROOT.Failed, "last good run are back"):
+                            self.ship()
+                        self.assertEqual(self.on_disk(), good)
+
+    def everything(self):
+        "{path: what it is, whose and its bytes} of each file and folder of the host."
+        found = {}
+        for at, folders, names in os.walk(self.tmp):
+            for name in (*folders, *names):
+                path = os.path.join(at, name)
+                st = os.lstat(path)
+                data = None
+                if stat.S_ISREG(st.st_mode):
+                    with open(path, "rb") as f:
+                        data = f.read()
+                found[path[len(self.tmp):]] = (st.st_mode, st.st_uid, st.st_ino, data)
+        return {path: held for path, held in found.items() if not path.startswith("/run")}
+
+    def test_a_file_or_folder_that_another_user_can_change_is_refused_before_any_change(self):
+        """Root reads the files of the run before and puts them back, and runs what they name. A link leads it to a file
+        of another user, and a file or folder that others own or write holds their bytes: a reload that fails then
+        installs them as root's own. So nothing is read, downloaded, written or started. Bugs: root follows a link; it
+        checks the file and not the folders above it; or only the owner, or only the mode."""
+        files = (*self.FILES, f"{self.LIB}/vector-0.63.0", self.GOOD, self.ENV)
+        folders = ("/usr", "/usr/local", "/usr/local/lib", self.LIB, "/etc", "/etc/systemd", "/etc/systemd/system",
+                   "/etc/credstore", "/var", "/var/lib", "/var/lib/ops-root")
+        good = self.a_good_run()
+        host = self.with_systemd(daemon_reload=1)
+        os.makedirs(self.tmp + "/home/app")
+
+        def refused(path):
+            before, self.ran, self.fetched = self.everything(), [], []
+            with self.assertRaisesRegex(ROOT.Refused, f"^{re.escape(path)} is a link, or is not root's own .* "
+                                                      "changes nothing while it is so$"):
+                self.ship()
+            self.assertEqual((self.ran, self.fetched), ([], []))
+            self.assertEqual(self.everything(), before)
+            self.assertEqual(host["runs with"], good)
+
+        for path in files + folders:
+            here, away, folder = self.tmp + path, self.tmp + "/home/app/copy", path in folders
+            mode = os.stat(here).st_mode & 0o7777
+            with self.subTest(path=path, bad="a link"):
+                os.rename(here, away)
+                os.symlink(away, here)
+                refused(path)
+                os.remove(here)
+                os.rename(away, here)
+            for more in (0o020, 0o002):
+                with self.subTest(path=path, bad=f"mode {more:o}"):
+                    os.chmod(here, mode | more)
+                    refused(path)
+                    os.chmod(here, mode)
+            with self.subTest(path=path, bad="another owner"):
+                inode, look = os.stat(here).st_ino, os.fstat
+
+                def foreign(opened):
+                    st = look(opened)
+                    return os.stat_result((*st[:4], 4242, *st[5:])) if st.st_ino == inode else st
+                with patch.object(os, "fstat", foreign):
+                    refused(path)
+            with self.subTest(path=path, bad="another kind"):
+                os.rename(here, away)
+                if folder:
+                    self.put(path, "")
+                else:
+                    os.mkdir(here)
+                refused(path)
+                (os.remove if folder else os.rmdir)(here)
+                os.rename(away, here)
+        self.assertEqual(self.on_disk(), good)
+        with self.assertRaisesRegex(ROOT.Failed, self.BACK):        # each is as it was: the same run gets to systemd
             self.ship()
-        self.assertNotIn("are back", str(failed.exception))
+
+    def test_a_pipe_in_the_place_of_a_file_is_refused_and_not_waited_for(self):
+        "Bug: the open of a pipe that nobody writes to never ends."
+        self.a_good_run()
+
+        def late(*_):
+            raise AssertionError("root waits for the pipe")
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, late))
+        self.addCleanup(signal.alarm, 0)
+        for path in self.FILES:
+            os.rename(self.tmp + path, self.tmp + "/run/kept")
+            os.mkfifo(self.tmp + path, 0o644)
+            signal.alarm(20)
+            with self.subTest(path=path), self.assertRaisesRegex(ROOT.Refused, f"^{re.escape(path)} .*not root's own"):
+                self.ship()
+            signal.alarm(0)
+            os.replace(self.tmp + "/run/kept", self.tmp + path)
+
+    def test_a_first_run_refuses_a_folder_that_another_user_can_change_before_the_download(self):
+        """The shipper itself goes into such a folder, and root's unit runs it. Bug: the check comes after the
+        download, or passes when the file is not there yet."""
+        for folder in ("/usr/local/lib", "/etc/systemd", "/var/lib"):
+            os.makedirs(self.tmp + folder, exist_ok=True)
+            os.chmod(self.tmp + folder, 0o777)
+            before = self.everything()
+            with self.subTest(folder=folder), self.assertRaisesRegex(ROOT.Refused, f"^{folder} .*not root's own"):
+                self.ship()
+            self.assertEqual((self.ran, self.fetched, self.everything()), ([], [], before))
+            os.chmod(self.tmp + folder, 0o755)
+        self.assertIn("web-1/", self.ship())
 
     def test_a_start_that_fails_says_so_and_keeps_the_key_file(self):
         self.failing = "restart"

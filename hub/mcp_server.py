@@ -52,8 +52,8 @@ CAPABILITY_PACKS = {
                    ("create_task", "cancel_task", "restart_task", "answer", "check_result", "decide_permission",
                     "decide_report", "see_team", "see_capacity", "set_agent_model", "see_goals", "update_goal",
                     "record_spend", "grant_access", "move_agent", "change_team", "add_mcp_server", "door_rollout",
-                    "door_hold", "door_fleet", "door_gitops", "switch_key_site", "read_output", "see_vault",
-                    *READINESS_TOOLS)),
+                    "door_hold", "door_fleet", "door_gitops", "switch_key_site", "read_output", "remove_outputs",
+                    "see_vault", *READINESS_TOOLS)),
     "kpis_costs": ("costs and KPIs: what your work cost, KPIs and targets, goals and spends",
                    ("see_history", "set_kpi", "set_target", "see_goals", "update_goal", "record_spend")),
     "repo_narrow": ("the repositories of a session that a person's list narrows: files, reads, searches, changes, "
@@ -752,19 +752,18 @@ TOOLS = [
      "can no longer act on it.",
      S({"task_id": TASK_ID, "reason": STR}, ["task_id", "reason"])),
     ("manager", "restart_task", t_restart_task,
-     "Start a task that you requested once more in a new session, whenever you judge that it helps: its "
-     "browser tools lost their connection, it waits at an ask for access that its agent holds now (a running session "
-     "keeps what it started with), its running screen stopped moving, or the hub stopped restarting it after two "
-     "lost sessions that left nothing, or its start failed. The hub stops the session and waits for the helper to "
-     "confirm the stop, also of a session that never came up. Then the same task starts as a new attempt: its history stays, "
-     "and its owner first checks what its last actions did, so nothing it already did is repeated. No count refuses "
-     "it. It is refused while the task waits for a usage limit, a permission decision or access it does not hold "
-     "yet: settle that first. It repairs no browser extension.",
+     "Start a task that you requested once more in a new session, when you judge that it helps: its browser tools "
+     "lost their connection, it waits for access that its agent holds now (a running session keeps what it started "
+     "with), its screen stopped moving, the hub stopped restarting it after two lost sessions that left nothing, or "
+     "its start failed. The hub stops the session and waits until the helper confirms it, also for one that never "
+     "came up. Then the task starts as a new attempt: its history stays, and its owner first checks what its last "
+     "actions did, so nothing is repeated. No count refuses it. It is refused while the task waits for a usage "
+     "limit, a permission decision or access it does not hold yet: settle that first. It repairs no browser "
+     "extension.",
      S({"task_id": TASK_ID, "request_id": REQUEST_ID,
-        "expected_attempt": {"type": "integer", "description": "The attempt the task is at now: the one that failed, "
-                                                                "or the one that waits at the ask for access"},
-        "reason": {"type": "string", "description": "Why it starts again, in 1 to 300 characters: what the owner of "
-                                                    "the task reported, or the access that is settled now"}},
+        "expected_attempt": {"type": "integer", "description": "The attempt the task is at now"},
+        "reason": {"type": "string", "description": "Why it starts again, in 1 to 300 characters: what its owner "
+                                                    "reported, or the access that is settled now"}},
        ["task_id", "request_id", "expected_attempt", "reason"])),
     ("manager", "answer", t_answer,
      "Answer a question that is with you: its asker's task goes on with your words. The lowest level that can answer "
@@ -800,10 +799,10 @@ TOOLS = [
      "with the questions, prompts and reports that wait on you.",
      S({})),
     ("manager", "see_capacity", t_see_capacity,
-     "See who can take work now: for each agent its suitability (expertise, capabilities, logins it may use "
-     "here) and why not, its availability for each runtime account (available, limited until a reset, offline, in "
-     "setup or unknown), its open tasks and the CPU and memory that its own processes use, the accounts that several "
-     "agents share (one allowance, counted once), and each server's CPU, memory and disk with its agents. Choose by "
+     "See who can take work now: for each agent its suitability (expertise, capabilities, logins it may use here) "
+     "and why not, its availability for each runtime account (available, limited until a reset, offline, in setup or "
+     "unknown), its open tasks and the CPU and memory of its processes, the accounts that several agents share (one "
+     "allowance), and each server's CPU, memory and disk with its agents. Choose by "
      "suitability first, then availability; give heavy work to a server with room. Filters: expertise, needs, login.",
      S({"expertise": {"type": "string", "description": "An expertise tag, for example seo"},
         "needs": {"type": "string", "enum": ["none", "browser", "screen"]},
@@ -904,20 +903,20 @@ TOOLS = [
      "changes one step. A step too big for one agent is split: give its parts with create_task step=<n>, and the "
      "step cannot go done while one of them is open. Give step_id to change one that is there: step_task when a task carries it, step_state as "
      "the work moves (todo, doing, blocked, done, failed), and step again to reword it — say in those words what a "
-     "blocked step waits for, and what a failed step tried, so the next read does not try it again. The step you "
-     "mark doing becomes the goal's next step, so write it in one place only.",
-     S({"goal": {"type": "string", "description": "Goal id, for example G-3. Leave it out for a new goal"},
+     "blocked step waits for, and what a failed step tried. The step you mark doing "
+     "becomes the goal's next step, so write it in one place only.",
+     S({"goal": {"type": "string", "description": "As G-3. Leave it out for a new goal"},
         "title": {"type": "string", "description": "A new goal's name in one line, in the owner's own sense"},
         "text": {"type": "string", "description": "A new goal: what the owner wants reached, in their own words"},
         "request_id": dict(REQUEST_ID, description="Only for a new goal. " + REQUEST_ID["description"]),
         "next_step": STR,
-        "next_task": {"type": "string", "description": "The task of the next step, for example T-7"},
-        "step": {"type": "string", "description": "One step of the plan in your own words: a new one, or new words "
-                                                  "for the step that step_id names"},
-        "step_id": {"type": "integer", "description": "The number of a step of the plan, to change that one"},
-        "step_task": {"type": "string", "description": "The task that carries this step, for example T-7"},
+        "next_task": {"type": "string", "description": "The next step's task, as T-7"},
+        "step": {"type": "string", "description": "A new step of the plan, or new words for the step that step_id "
+                                                  "names"},
+        "step_id": {"type": "integer", "description": "The number of the step to change"},
+        "step_task": {"type": "string", "description": "The task that carries it, as T-7"},
         "step_state": {"type": "string", "enum": list(GOAL_STEP_STATES),
-                       "description": "Where this step stands. A new step is todo unless you say otherwise"},
+                       "description": "A new step is todo unless you say otherwise"},
         "wake_at": {"type": "string", "description": "ISO date or date and time, for example 2026-10-14T09:00"},
         "note": STR, "result": STR})),
     ("manager", "record_spend", t_record_spend,
@@ -929,8 +928,8 @@ TOOLS = [
        ["goal", "amount", "currency", "what"])),
     ("manager", "raise_needs_you", t_raise_needs_you,
      "Ask the owner for what only they can do or decide, as your last step, because it rings their phone "
-     "(rules/manager.md, \"Needs you\", says when and how). When you ask the owner to choose, give the "
-     "choices in options: they press one, and its words come back as the answer. Never ask for a key, a password or "
+     "(rules/manager.md, \"Needs you\", says when and how). For a choice, give the answers in options: the owner "
+     "presses one, and its words come back. Never ask for a key, a password or "
      "a token here: request_secret is how the value reaches the vault without passing you. Its title, why and "
      "options are plain words with no codes (T-61, R-3) and no tool or variable name. Read before you raise: an "
      "item about a server, a version or "
@@ -951,8 +950,8 @@ TOOLS = [
         "details": {"type": "string", "description": f"Behind Details: only facts needed to choose, as short bullets "
                     f"or a small Markdown table, max {ADVICE_DETAILS_CHARS} chars, plain words. Don't repeat facts or "
                     f"copy the asker's words (hub folds them in)."},
-        "multi": {"type": "boolean", "description": "True when the owner may tick several of the options: they send "
-                  "the ones they ticked, and the words of those options, joined, are the answer."},
+        "multi": {"type": "boolean", "description": "True when the owner may tick several options: the words of "
+                  "the ticked ones, joined, are the answer."},
         "recommended": {"type": "string", "description": "The answer that you recommend, which the card marks. With "
                         "options: one of them, word for word (also Give, Run it once or Switch it on). With none: the "
                         f"answer in at most {ADVICE_OPTION_CHARS} characters, which the owner sends with one press. "
@@ -997,10 +996,10 @@ TOOLS = [
                         f"reading of them does not count."},
         "options": {"type": "array", "items": {"type": "string"},
                     "description": f"The answers to offer, 2 to {NEED_OPTIONS_MAX}, each at most "
-                                   f"{ADVICE_OPTION_CHARS} characters, because the app draws one row for each: what "
+                                   f"{ADVICE_OPTION_CHARS} characters (one row in the app): what "
                                    f"happens and what it costs. "
-                                   f"Leave it out for a question that is not a choice; the owner can always write "
-                                   f"their own answer instead."},
+                                   f"Leave it out when the question is no choice; the owner can always write "
+                                   f"their own answer."},
         # owner API 1.285; an app of the owner's that does not draw them has the files in the chat (card_files_to_chat)
         "pictures": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": NEED_PICTURES_MAX,
                      "description": f"One picture for each option, in the order of options, when the owner chooses "
@@ -1038,14 +1037,14 @@ TOOLS = [
                         "and the item closes by itself when the question is answered another way or, with no default, "
                         "its task ends"},
         "question_ids": {"type": "array", "items": {"type": "string"}, "description": f"As question_id, for up to "
-                         f"{NEED_QUESTIONS_MOST} questions that one answer of the owner settles, on a plain item: one "
-                         f"item, and the answer goes to each asker"},
+                         f"{NEED_QUESTIONS_MOST} questions that one answer of the owner settles, on a plain item: the "
+                         f"answer goes to each asker"},
         "also": {"type": "string", "description": "When an open item of yours is of the same job (a question of "
                  "that work, or its ask) and this is another need: what is different, in a few words. Without it, "
                  "or replaces of that item, the hub refuses this one"},
         "ask": {"type": "string", "description": "When work that the owner asked for waits for this item: a task "
                 "of that work, for example T-12, or the owner's message M-<n> itself when a task names it already. "
-                "The owner's apps then show that the thing they asked for waits for them. An item with a "
+                "The owner's apps then show that it waits for them. An item with a "
                 "question needs none"},
         "door_call": {"type": "string", "description": "The call hash that the door gave with its refusal of a "
                       "call that is the owner's (a delete of what no agent made through the door, an AWS delete, or "
@@ -1070,19 +1069,18 @@ TOOLS = [
                         f"the same job takes replaces. A script of more than 6000 characters comes from the file in "
                         f"the task's outputs. The card shows only this script under Script: leave details out, and "
                         f"put no backtick in why and what_to_do. The hub checks that it is the script of door_call, "
-                        f"and the owner's Mac hashes what its card shows before it signs Run it once: a card with no "
-                        f"door_script, or with another script, gets no signed Run it once."},
+                        f"and the owner's Mac hashes what its card shows: with no door_script, or "
+                        f"another script, it signs no Run it once."},
         "github_app": {"type": "string", "description": "The GitHub account, an organization or a user, that needs "
-                       "a GitHub App of its own, because no App of the door reaches it (the hub tells you when): the "
-                       "first option, which the owner presses in Founderizer on their Mac, then makes it with GitHub's "
-                       "own two pages, its key goes to the door, and the owner installs it on that account's "
-                       "repositories. Give options whose first one is the yes, and say in what_to_do that the owner "
-                       "presses it on their Mac."},
+                       "a GitHub App of its own, because no App of the door reaches it (the hub tells you when). Give "
+                       "options whose first one is the yes, and say in what_to_do that the owner presses it in "
+                       "Founderizer on their Mac: it makes the App with GitHub's own two pages, its key goes to the "
+                       "door, and the owner installs it on that account's repositories."},
         "add_device": {"type": "boolean", "description": "True when the owner's phone must enroll again from the Add "
                        "device picture: for its signed yes of door calls, or for its copy of the recovery code (the "
-                       "devices list says which phone lacks one). The first option, which the owner presses in "
-                       "Founderizer on their Mac, opens that picture, and their phone scans it. Give options whose "
-                       "first one is the yes."},
+                       "devices list says which phone lacks one). Give options whose first one is the yes: the "
+                       "owner presses it in Founderizer on their Mac, it opens that picture, and their phone scans "
+                       "it."},
         "github_key": {"type": "string", "description": "Only when the hub asks for it: the GitHub account whose App "
                        "key the door got from the hub, for the item that makes its new key or the one that deletes "
                        "the old key. No options: the hub closes it by itself, and the hub's message gives its words."},
@@ -1090,8 +1088,8 @@ TOOLS = [
                             "waits for the owner's word on the key swap, because an agent there reads a key that has a "
                             "site. The title is \"Switch on the key swap on <server>?\", word for word, and why and "
                             "what_to_do are yours; leave options and details out: the hub writes the two answers, "
-                            "Switch it on and Leave it off, and the details. The owner's press of an answer is their "
-                            "wish for that server, and the hub closes the item by itself."}},
+                            "Switch it on and Leave it off, and the details. The owner's press is their wish for that "
+                            "server, and the hub closes the item."}},
        ["title", "why", "what_to_do"])),
     ("manager", "withdraw_need", t_withdraw_need,
      "Close an open Needs-you item that you raised and that nothing needs any more: a plan change replaced it, the "
@@ -1114,11 +1112,11 @@ TOOLS = [
        ["need", "text"])),
     ("manager", "door_rollout", t_door_rollout,
      "Let the app put the door's parts on the business servers after the first one, or stop it. The app puts them on "
-     "one server first, checks that server's second sshd, and the hub tells you when that passed. Then "
-     "give the server's Operator normal work there through the door with rule calls (updates, a service "
-     "restart and a reboot on a CI runner, and on an app host also a deploy, a backup run, an nginx edit and a "
-     "restore). When that work passed, call this with go true: the app puts the parts on the other servers, one each "
-     "round, and checks each one the same way. go false stops it after the server that it is on.",
+     "one server first, checks its second sshd, and the hub tells you when that passed. Then give that server's "
+     "Operator normal work through the door with rule calls (updates, a service restart and a reboot on a CI runner; "
+     "on an app host also a deploy, a backup run, an nginx edit and a restore). When that passed, call this with go "
+     "true: the other servers get the parts, one each round, each checked the same way. go false stops it after the "
+     "server that it is on.",
      S({"request_id": REQUEST_ID,
         "go": {"type": "boolean", "description": "true: the other servers get the door's parts too; false: no "
                                                  "further server gets them"},
@@ -1136,13 +1134,12 @@ TOOLS = [
        ["request_id", "host", "hold", "why"])),
     ("manager", "door_fleet", t_door_fleet,
      "Name the agent that looks after the fleet's own servers through the door: each server that runs agents, and the "
-     "hub's server. That agent reads why such a server failed (`ops <server> health`, and the fixed reads) and runs "
-     "the fixed root forms there (a restart of a service, a reboot, the upgrades, the clean-up). It gets no command, "
-     "file or script of its own there, because such a server holds every agent's keys. With nobody named, the owner's "
-     "app gives these servers to the one DevOps agent of the fleet, or to you where the fleet has none; with several "
-     "and nobody named, nobody holds them. The agent must run "
-     "alone on its server, by which the door knows it, and not on the hub's server. A problem on one of these servers "
-     "is that agent's work, as a task: never a Needs-you item that asks the owner for a root command.",
+     "hub's. That agent reads why such a server failed (`ops <server> health`, and the fixed reads) and runs "
+     "the fixed root forms there (a service restart, a reboot, the upgrades, the clean-up). It gets no command, "
+     "file or script of its own there, as such a server holds every agent's keys. With nobody named, the owner's "
+     "app gives them to the fleet's one DevOps agent, or to you if it has none; with several and nobody named, nobody "
+     "holds them. The agent must run alone on its server, and not on the hub's. A problem there is that agent's work, "
+     "as a task: never a Needs-you item that asks the owner for a root command.",
      S({"request_id": REQUEST_ID,
         "agent": {"type": "string", "description": "The agent, by its role or its name; none names nobody"},
         "why": {"type": "string", "description": "What made you decide, in a line: the owner's words, or the duty"}},
@@ -1152,6 +1149,15 @@ TOOLS = [
      "fingerprints), door and recovery key fingerprints, pins (machine, time), the owner's devices (os, name). No "
      "secret's value, title or reference.",
      S({})),
+    ("manager", "remove_outputs", t_remove_outputs,
+     "Remove named files of a finished task's outputs from the hub. It cannot be undone, and later sends of that "
+     "folder are refused. Look first, without why: nothing changes, and you see each file's size, SHA-256, who else "
+     "holds the same bytes, and a code. Then call again with why and the code. The answer says what it does not reach.",
+     S({"task": {"type": "string", "description": "As T-7"},
+        "paths": {"type": "array", "items": {"type": "string"}, "description": "1 to 100 exact names in its folder"},
+        "look": {"type": "string", "description": "The look's code"},
+        "why": {"type": "string", "description": "1 to 300 characters, kept for good: no name of a file or customer"}},
+       ["task", "paths"])),
     ("manager", "switch_key_site", t_switch_key_site,
      "Switch off, or on again, a key's site from the table of well-known services. Off: from their next start, its "
      "readers' sessions hold the key itself, for a program that cannot use the placeholder (another host or header, "
@@ -1182,17 +1188,17 @@ TOOLS = [
     ("manager", "door_gitops", t_door_gitops,
      "Give Operators a business's GitOps repository through the door, or end it. The door then reads it at HEAD "
      "through its filter (never a Secret, _config/ or a path of the exposure register), lists and searches the files "
-     "that such a read gives, commits a checked image tag or "
-     "digest, a replica count or a restart annotation as rule calls, rolls back to the last good digest, syncs an app "
-     "through the repository's caller workflow, and cordons and uncordons a node through its door-cordon-node.yml and "
-     "uncordon-node.yml. Give a GitOps repository this way, never with grant_access: no token of the agent reads it. "
-     "Call it again with the whole list of agents to change it; agents [] ends it.",
+     "that such a read gives, commits a checked image tag or digest, a replica count or a restart annotation as rule "
+     "calls, rolls back to the last good digest, syncs an app through the repository's caller workflow, and cordons "
+     "and uncordons a node through its door-cordon-node.yml and uncordon-node.yml. Never give a GitOps repository "
+     "with grant_access: no token of the agent reads it. To change it, call it again with the whole list of agents; "
+     "[] ends it.",
      S({"request_id": REQUEST_ID,
         "repo": {"type": "string", "description": "The GitOps repository, owner/name"},
         "sync": {"type": "string", "description": "The file name of its caller workflow in .github/workflows, which "
                                                   "takes one input, app"},
         "agents": {"type": "array", "items": {"type": "string"},
-                   "description": "Every Operator that gets the repository through the door; [] ends it"},
+                   "description": "Every Operator that gets the repository; [] ends it"},
         "why": {"type": "string", "description": "The plan step, or the reason, in a line"}},
        ["request_id", "repo", "sync", "agents", "why"])),
     ("manager", "request_secret", t_request_secret,
@@ -1680,15 +1686,15 @@ TOOLS = [
                 "plain words, with no code (T-12, C-3)"},
         "task_id": TASK_ID}, ["request_id", "agent", "resource", "level"])),
     ("manager", "move_agent", t_move_agent,
-     "Move one agent that the hub holds because it may share its user account with another, which the hub told you "
-     "of, to a server that the owner picked: one commit of team.json, the install job there and the end of its old "
-     "session. Its tasks, memory, duties and grants stay with it; its vault starts again there, and the owner signs it "
-     "in there in the app. Ask the owner first with raise_needs_you, reason person (they sign it in there "
-     "after the move), which server takes it, with one option for each server by its exact name, and give "
-     "that item as need: the hub moves it only to a server that the owner's pressed "
-     "or ticked option names, and one item serves each move of the agents that it names. One move at a time on a "
-     "server: the hub tells you when each install ends, and the same call gives an install that failed again. You move "
-     "yourself only while you run as the hub's own user account. Every other move stays the owner's.",
+     "Move one agent that the hub holds because it may share its user account with another (the hub told you) to a "
+     "server that the owner picked: one commit of team.json, the install there and the end of its old session. Its "
+     "tasks, memory, duties and grants stay with it; its vault starts again there, and the owner signs it in there in "
+     "the app. Ask the owner first which server takes it, with raise_needs_you, reason person (they sign it in after "
+     "the move) and one option for each server by its exact name, and give that item as need: the hub moves it only "
+     "to a server that the owner's pressed or ticked option names, and one item serves each move of the agents that "
+     "it names. One move at a time on a server: the hub tells you when each install ends, and the same call repeats "
+     "one that failed. You move yourself only while you run as the hub's own user account. Every other move stays the "
+     "owner's.",
      S({"request_id": REQUEST_ID,
         "agent": {"type": "string", "description": "The agent that moves"},
         "server": {"type": "string", "description": "The server it moves to, by its exact name"},
@@ -3124,6 +3130,8 @@ def tools_for(agent, context=None, cut=True):
             (name != "request_secret" or not contact_session(agent, context)) and
             # owner feature secret_notes: nor writes a note that each holder of the secret reads at its start
             (name != "note_secret" or not contact_session(agent, context)) and
+            # B-538: nor removes a finished task's files, which nothing brings back
+            (name != "remove_outputs" or not contact_session(agent, context)) and
             # T-13723: nor asks the door as the agent (billing_status), and only a task's session does
             (name != "billing_status" or (kind == "task" and not contact_session(agent, context))) and
             # owner feature need_takeover: nor a step on the agent's screen
@@ -3469,8 +3477,9 @@ CALLS_KEPT_WHOLE = OUTWARD_TOOLS + ("keep_instruction", "set_target", "end_stand
 # attachment after attachment_keep, a task's delivered file, a page's data, and a knowledge file, whose owner's files
 # leave R15's store at his change or delete. Until 6 December 2026 a read of a knowledge file kept GOOGLE_CALL_KEEP
 # characters of its text here, for RAW_KEEP after its task, also after the owner had deleted the file
-# (settle_knowledge_reads cut those of before).
-CALLS_FIRST_LINE = ("read_attachment", "read_output", "read_page", "page_data", "read_knowledge", "search_knowledge")
+# (settle_knowledge_reads cut those of before). remove_outputs names each file from its second line on.
+CALLS_FIRST_LINE = ("read_attachment", "read_output", "read_page", "page_data", "read_knowledge", "search_knowledge",
+                    "remove_outputs")
 # The tools whose done call's record keeps the first line of the answer only, and of it at most CALLS_LINE_KEEP
 # characters (call_tool, B-868): each one reads what the hub keeps in its own place, where a session can read it again,
 # and nothing reads this copy. With GOOGLE_CALL_KEEP characters of each answer, the copies took about 45 MB a day in
@@ -3801,13 +3810,14 @@ def call_tool(agent, name, args, context=None):
                             "message_agent", "search_knowledge", "read_knowledge", "write_knowledge", "write_skill",
                             "deliver_result", "write_page", "search_history", "read_history", "read_output",
                             "read_messages", "list_my_tasks", "see_earlier_work", "report_progress",
-                            "readiness", "billing_status") or \
+                            "readiness", "billing_status", "remove_outputs") or \
                         name in GOOGLE_TOOLS or name in FRONT_DESK_GMAIL_TOOLS or name in REPO_CALLS or \
                         (name == "set_reminder" and args.get("ci") not in (None, "")) or \
                         (name == "save_trigger" and isinstance(args.get("check"), dict) and
                          "read" in args["check"]):      # these ask GitHub; a read check asks its source (read_save)
                     # (set_reminder ci reads the commit's runs once, and takes LOCK for its own write: ci_reminder;
-                    # readiness asks GitHub for a read, and takes LOCK for each write of its own)
+                    # readiness asks GitHub for a read, and takes LOCK for each write of its own; remove_outputs
+                    # takes OUTPUTS_COMMIT first, which every send of a folder takes before LOCK)
                     text = fn(agent, args)
                 else:
                     tool_reads_ahead(name, args)        # its git reads, before LOCK

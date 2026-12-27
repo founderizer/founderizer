@@ -739,7 +739,7 @@ class Columns(unittest.TestCase):
         "kpi_spell:": "a KPI's standing item (lanes/agent-kpis.md)",
         "kpi_name_who:": "a KPI's standing item (lanes/agent-kpis.md)",
         "outputs_sent:": "a task: the digest and id of its folder in the hub's store (UI-API.md 1.365, R15)",
-        "outputs_cleared:": "a task of before R15 whose folder on the configuration ref a send to the store cleared",
+        "outputs_cleared:": "a task whose folder in the hub's store holds no file: a send or a removal cleared it",
         "outputs_early:": "a task: the attempt and count of its sends before delivery (UI-API.md 1.365)",
         "kpi_link_step:": "a KPI's standing item (lanes/agent-kpis.md)",
         "kpi_resetup_step:": "a KPI's standing item (lanes/agent-kpis.md)",

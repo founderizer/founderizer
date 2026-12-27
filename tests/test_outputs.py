@@ -6,6 +6,7 @@ sends its folder the same way before it delivers (report_progress outputs, helpe
 import argparse
 import base64
 import contextlib
+import errno
 import hashlib
 import http.server
 import io
@@ -36,6 +37,7 @@ import lifecycle
 import vault
 from leftovers import scratch_home
 from test_chat_apps import office_file, pdf_page, png_with
+from test_secrets import B64, key_cards, pem, rand, stored_places
 from test_ui_api import OwnerAPI, SourceHandler
 
 TEAM = {"hub": {"machine": "hub", "port": 8765},
@@ -51,7 +53,8 @@ def setUpModule():
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (HelperFiles, Checkout, Delivery, Early, ReadOutput, BytesSearch, TaskNumbers, Revision):
+    for cls in (HelperFiles, Checkout, Delivery, Early, ReadOutput, RemoveOutputs, BytesSearch, TaskNumbers,
+                Revision):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -1723,6 +1726,925 @@ class ReadOutput(Outputs):
 
     def stored_paths(self):
         return list(hub.outputs_rows(self.task))
+
+
+class RemoveOutputs(ReadOutput):
+    """remove_outputs (B-538): the manager takes named files of a finished task out of the hub's store for good. Files of
+    finished tasks can hold data that must not stay readable by most agents, and nothing took them out. Only the named
+    files go, no way back stays on the hub, and no reader and no late send brings one back."""
+
+    SECRET = "Qu, Ana; 14 Elm Street\n"          # made up, as a customer's row would be
+    # what a look says before the removal, too late in the answer after it (Vera's read of #703)
+    BEFORE = ("A restore of an older copy of the fleet brings a removed file back, and a leaked key must still be "
+              "replaced.")
+    WHY = "It holds a customer's address."
+
+    def setUp(self):
+        super().setUp()
+        self.commit(self.task, {"report.md": self.REPORT, "data/ana-qu.csv": self.SECRET, "shot.png": self.SHOT})
+        self.csv = self.out + "data/ana-qu.csv"
+        self.sha = hashlib.sha256(self.SECRET.encode()).hexdigest()
+        self.end(self.task)
+        getattr(hub, "OUTPUTS_LOOKS", {}).clear()       # another test's looks
+
+    def end(self, task, state="completed"):
+        hub.q("UPDATE tasks SET state=?, delivered=? WHERE id=?", (state, hub.now(), task))
+
+    @staticmethod
+    def code(answer):
+        """The code that the last line of a look's answer gives, or "" with none."""
+        return "".join(re.findall(r", with look ([0-9a-f]{12}) and with why\.\Z", answer))
+
+    def look(self, *paths, agent="manager", **args):
+        """The code of a look at these files, which leaves no record of a call; "" when it finds none of them."""
+        return self.code(hub.t_remove_outputs(agent, {"task": self.ref, "paths": list(paths), **args}))
+
+    def remove(self, *paths, agent="manager", context=None, **args):
+        """remove_outputs as the agent's session calls it: (its answer, True when it is an error). A call with a why has
+        a look of its own right before it and gives its code; one with `look` gives that, and with look=None no code."""
+        args = {"task": self.ref, "paths": list(paths), **args}
+        if args.get("why") and "look" not in args:
+            with contextlib.suppress(hub.ToolError):
+                args["look"] = self.look(*paths, agent=agent, task=args["task"])
+        if args.get("look", "") is None:
+            del args["look"]
+        return hub.call_tool(agent, "remove_outputs", args, context)
+
+    def records(self):
+        return [dict(r) for r in hub.q("SELECT * FROM task_output_removals ORDER BY id")]
+
+    def on_disk(self, sha=None):
+        return os.path.exists(hub.blob_path(sha or self.sha))
+
+    def everything(self):
+        """What a refused call and a look leave as it was: rows, bytes, records, marks and the log."""
+        return ([tuple(r) for r in hub.q("SELECT * FROM task_output_files ORDER BY task, path")],
+                sorted(p.name for p in Path(hub.blob_dir()).rglob("*") if p.is_file()), self.records(),
+                [tuple(r) for r in hub.q("SELECT k, v FROM kv WHERE k LIKE 'outputs_%' ORDER BY k")],
+                hub.q1("SELECT COUNT(*) n FROM log WHERE what LIKE 'removed %for good'")["n"])
+
+    def test_a_look_without_why_changes_nothing_and_shows_what_a_removal_takes(self):
+        """The look is the only safety of a removal that nothing undoes. The bugs: a call without why that removes; one
+        that does not say who else holds the same bytes, or that names the owner's knowledge file that does."""
+        other = self.new_task()
+        self.commit(other, {"copy.csv": self.SECRET})
+        hub.commit_kit_file("knowledge/owner/people.md", self.SECRET.encode(), "Owner added a file")
+        before = self.everything()
+        text, error = self.remove("data/ana-qu.csv", self.out + "report.md", "gone.md")
+        self.assertFalse(error, text)
+        report, code = hashlib.sha256(self.REPORT.encode()).hexdigest(), self.code(text)
+        self.assertRegex(code, r"\A[0-9a-f]{12}\Z")
+        self.assertEqual(text.split("\n"), [
+            f"Nothing is removed yet. A removal takes 2 files of {self.ref} and cannot be undone. 1 name is not there.",
+            f"- data/ana-qu.csv: {len(self.SECRET)} bytes, SHA-256 {self.sha}; the same bytes stay with an owner's "
+            f"knowledge file, T-{other}",
+            f"- report.md: 3,309 bytes, SHA-256 {report}",
+            "- gone.md: not there", self.BEFORE,
+            f"To remove, call remove_outputs again with the same task and paths, with look {code} and with why."])
+        self.assertNotIn("people.md", text)
+        self.assertEqual(self.everything(), before)
+        for why in ("", "   "):                         # no reason is a look too
+            self.assertTrue(self.remove("report.md", why=why)[0].startswith("Nothing is removed yet."))
+        self.assertEqual(self.everything(), before)
+
+    def test_only_the_named_file_goes_with_its_bytes_and_one_record_that_names_no_file(self):
+        """The bugs: a neighbour that goes too or changes; the bytes that stay on the hub's disk; a file's name, which
+        can hold a customer's, in the record, the log or the record of the call; a digest of the last send that names
+        files which are not there any more; a second record for the same call."""
+        hub.kv_set(hub.OUTPUTS_SENT + str(self.task), "a digest")
+        neighbours = {p: d for p, d in self.stored().items() if p != self.csv}
+        head, t0 = self.head(), hub.now()
+        text, error = self.remove(self.csv, why=self.WHY)       # the whole path, as read_output takes it
+        self.assertFalse(error, text)
+        self.assertEqual(text.split("\n"), [
+            f"Removed 1 file of {self.ref} for good.",
+            f"- data/ana-qu.csv: removed, {len(self.SECRET)} bytes, SHA-256 {self.sha}", hub.OUTPUTS_NOT_REACHED])
+        self.assertLessEqual(hub.OUTPUTS_NOT_REACHED.count(". ") + 1, 2)            # two short sentences
+        self.assertIn("the file's name in older records", hub.OUTPUTS_NOT_REACHED)
+        self.assertIn("a restore of one brings the file back and loses this record", hub.OUTPUTS_NOT_REACHED)
+        self.assertEqual(self.stored(), neighbours)
+        self.assertEqual(len(neighbours), 2)
+        self.assertFalse(self.on_disk())
+        record, = self.records()
+        self.assertGreaterEqual(record.pop("at"), t0)
+        self.assertEqual(record, {"id": 1, "task": self.task, "sha256": self.sha, "size": len(self.SECRET),
+                                  "by": "manager", "why": self.WHY})
+        self.assertIsNone(hub.kv_get(hub.OUTPUTS_SENT + str(self.task)))
+        self.assertIsNone(hub.kv_get(hub.OUTPUTS_CLEARED + str(self.task)))         # two files stay
+        logged = hub.q1("SELECT agent, what FROM log WHERE what LIKE 'removed %for good'")
+        self.assertEqual(tuple(logged), ("manager", f"removed 1 file of {self.ref}'s output for good"))
+        again, error = self.remove(self.csv, why=self.WHY)
+        self.assertFalse(error, again)
+        self.assertEqual(again, f"Nothing to remove: {self.ref}'s folder on the hub holds none of the 1 named file.\n"
+                                f"- data/ana-qu.csv: not there")
+        self.assertEqual((len(self.records()), self.head()), (1, head))
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM log WHERE what LIKE 'removed %for good'")["n"], 1)
+        kept = [tuple(r) for r in hub.q("SELECT * FROM calls WHERE name='remove_outputs'")]
+        self.assertEqual(len(kept), 2)
+        self.assertNotIn("ana-qu", repr(kept + [tuple(r) for r in hub.q("SELECT * FROM log")]))
+        self.assertIn("[1 names]", repr(kept))
+
+    def test_the_same_bytes_in_a_second_task_stay_readable_there_and_only_there(self):
+        """The bugs: a removal that takes the bytes of another task's file; one that leaves the removed file readable
+        because another task holds its bytes: in read_output, in fetch-output, or through a download line that
+        read_output gave before the removal."""
+        other = self.new_task()
+        self.commit(other, {"copy.bin": b"\x00\x01\x02", "copy.csv": self.SECRET})
+        hub.q("DELETE FROM task_output_files WHERE path=?", (self.out + "report.md",))
+        t = hub.q1("SELECT * FROM tasks WHERE id=?", (self.task,))
+        hub.commit_outputs("vps", t, {self.csv: self.SECRET.encode(), self.out + "notes.bin": b"\x00\x01\x02"})
+        lines = [self.words(self.read("manager", task=self.ref, path="notes.bin")) for _ in range(2)]
+        theirs = self.words(self.read("manager", task=f"T-{other}", path="copy.bin"))
+        self.assertEqual(self.fetch(lines[0]), (200, b"\x00\x01\x02"))
+        text, error = self.remove("notes.bin", "data/ana-qu.csv", why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertEqual(text.count(f"; the same bytes stay with T-{other}"), 2, text)
+        self.assertEqual(self.fetch(lines[1])[0], 404)
+        self.assertTrue(self.read("manager", task=self.ref, path="data/ana-qu.csv")["isError"])
+        self.assertEqual(self.stored(), {})
+        self.assertTrue(self.on_disk())
+        self.assertIn(self.SECRET, self.words(self.read("manager", task=f"T-{other}", path="copy.csv")))
+        self.assertEqual(self.fetch(theirs), (200, b"\x00\x01\x02"))
+
+    def test_a_download_line_of_a_file_that_left_the_configuration_ref_is_refused(self):
+        """The bug (Sam's read of #657): the line of a file of a task of before R15 went by its git id alone, which the
+        history of the configuration ref keeps, so it gave the file also after the ref let that path go, or held
+        another file there."""
+        old = self.new_task()
+        gone, other = (f"outputs/T-{old}/{name}.bin" for name in ("gone", "other"))
+        self.kit_commit(files=((gone, "\x00\x01"), (other, "\x00\x02")))
+        line = lambda path: self.words(self.read("manager", task=f"T-{old}", path=path))
+        now, late, changed = line(gone), line(gone), line(other)
+        self.assertEqual(self.fetch(now), (200, b"\x00\x01"))
+        git("rm", "-q", gone, cwd=self.kit)
+        self.kit_commit(files=((other, "\x00\x03"),))
+        self.assertEqual([self.fetch(words)[0] for words in (late, changed)], [404, 404])
+        self.assertEqual(self.fetch(line(other)), (200, b"\x00\x03"))
+
+    def test_a_folder_whose_last_file_went_stays_empty_and_never_falls_back_to_the_ref(self):
+        """The bug: with no row and no mark (OUTPUTS_CLEARED) the task reads as one of before R15, so its readers give
+        the folder of the configuration ref, with the removed file in it."""
+        self.kit_commit(files=((self.csv, "the older file"), (self.out + "old.md", "old")))
+        for path in ("shot.png", "report.md", "data/ana-qu.csv"):
+            self.assertFalse(self.remove(path, why=self.WHY)[1])
+        self.assertEqual(hub.outputs_rows(self.task), {})
+        self.assertTrue(hub.outputs_stored(self.task))
+        day = hub.owner_day(hub.now())
+        self.assertEqual(self.words(self.read("vps", self.new_task(), task=self.ref)),
+                         f"The hub holds no file of {self.out}. 3 files of this folder were removed by the manager on "
+                         f"{day}.")
+        result = self.read("manager", task=self.ref, path="old.md")
+        self.assertTrue(result["isError"], result)
+        self.assertNotIn("old\n", self.words(result))
+
+    def test_the_answer_says_which_names_the_configuration_branch_holds_too(self):
+        """A task of before R15 that sent its folder again later has its files in the store and its older ones on the
+        configuration ref, in every checkout. The bug: an answer that calls such a file gone. A git that gives no
+        answer stops no removal, and the answer says that it does not know."""
+        old = self.out + "old.md"
+        self.kit_commit(files=((self.csv, "the older file"), (old, "old")))
+        kit = git("rev-parse", "HEAD", cwd=self.kit)
+        branch = "the fleet's configuration branch holds a file of this name, which this tool does not remove"
+        text, error = self.remove("report.md", "data/ana-qu.csv", "old.md", "gone.md")
+        self.assertFalse(error, text)
+        report, both, only, none = [line for line in text.split("\n") if line.startswith("- ")]
+        self.assertNotIn("branch", report)
+        self.assertEqual(both, f"- data/ana-qu.csv: {len(self.SECRET)} bytes, SHA-256 {self.sha}; {branch}")
+        self.assertEqual((only, none), (f"- old.md: not there, but {branch}", "- gone.md: not there"))
+        text, error = self.remove("data/ana-qu.csv", "old.md", why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertEqual(text.count(branch), 2)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), kit)
+        with patch.object(hub, "output_entries", return_value=None):
+            text, error = self.remove("report.md", why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertIn("The hub cannot read now whether the fleet's configuration branch holds one of these names.", text)
+        self.assertNotIn(self.out + "report.md", self.stored())
+
+    def test_what_the_readers_say_of_a_removed_file(self):
+        """The bugs: "try again" for a file that never comes back; "has sent none", or a sentence that says of a name
+        that nobody ever sent that the manager removed it; a list of the result's files that fails (503) or that still
+        names the removed one; the removed file through the helper's routes."""
+        self.keyed()
+        hub.CFG["artifact_repo"] = str(self.kit)
+        self.addCleanup(hub.CFG.pop, "artifact_repo", None)
+        hub.q("UPDATE tasks SET accepted=1, what='Two files.', where_=? WHERE id=?",
+              (f"{self.csv} and {self.out}report.md", self.task))
+        row = lambda: hub.q1("SELECT * FROM tasks WHERE id=?", (self.task,))        # noqa: E731
+        self.assertEqual([a["path"] for a in hub.task_artifacts(row())], [self.csv, self.out + "report.md"])
+        task = dict(row())
+        self.assertFalse(self.remove("data/ana-qu.csv", why=self.WHY)[1])
+        gone = f"1 file of this folder was removed by the manager on {hub.owner_day(hub.now())}."
+        self.assertEqual(self.words(self.read("manager", task=self.ref)),
+                         f"The hub holds 2 files of {self.out}:\n- report.md (3 KB)\n- shot.png (1 KB)\n{gone}")
+        for path in ("data/ana-qu.csv", "never.md"):            # the record holds no name, so both read the same
+            result = self.read("manager", task=self.ref, path=path)
+            self.assertTrue(result["isError"], result)
+            self.assertEqual(self.words(result), f"{self.out}{path} is not a file that the hub holds. {gone} "
+                                                 f"read_output with no path lists the files that stay.")
+        self.assertIn("All green.", self.words(self.read("manager", task=self.ref, path="report.md")))
+        target = Path(tempfile.mkdtemp(dir=self.root)) / "files"
+        code, said, err = self.fetch_output(str(target))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(sorted(p.name for p in target.rglob("*") if p.is_file()), ["report.md", "shot.png"])
+        self.assertNotIn("ana-qu", said)
+        self.assertFalse(hub.blob_readable("vps", self.sha))
+        self.assertEqual([a["path"] for a in hub.task_artifacts(row())], [self.out + "report.md"])
+        self.assertEqual(dict(row()), task)             # its result and its words stay as they are
+
+    def test_a_second_removal_later_takes_other_files_of_the_same_folder(self):
+        """The bugs: a folder with a removal on record that takes no second one; a later call that writes over the first
+        record; a reader's line that counts one call only, or gives the day of the first as the day of all."""
+        self.assertFalse(self.remove("data/ana-qu.csv", why=self.WHY)[1])
+        hub.q("UPDATE task_output_removals SET at=at-?", (37 * 86400,))
+        first, = self.records()
+        text, error = self.remove("shot.png", "data/ana-qu.csv", why="A picture of a customer.")
+        self.assertFalse(error, text)
+        self.assertEqual(text.split("\n")[0], f"Removed 1 file of {self.ref} for good. 1 name is not there.")
+        kept, second = self.records()
+        self.assertEqual(kept, first)
+        self.assertEqual((second["sha256"], second["why"]),
+                         (hashlib.sha256(self.SHOT).hexdigest(), "A picture of a customer."))
+        self.assertEqual(self.words(self.read("manager", task=self.ref)),
+                         f"The hub holds 1 file of {self.out}:\n- report.md (3 KB)\n2 files of this folder were removed "
+                         f"by the manager, the last on {hub.owner_day(second['at'])}.")
+
+    def test_a_file_that_goes_while_read_output_reads_it_is_no_reason_to_try_again(self):
+        """The bug: the removal between the reader's list and its bytes read as a fault of the store ("Try again in a
+        minute"), for a file that never comes back."""
+        real, asked = hub.output_bytes, []
+
+        def removed_first(name):
+            if not asked:
+                asked.append(name)
+                self.assertFalse(self.remove("data/ana-qu.csv", why=self.WHY)[1])
+            return real(name)
+        with patch.object(hub, "output_bytes", removed_first):
+            result = self.read("manager", task=self.ref, path="data/ana-qu.csv")
+        self.assertTrue(result["isError"], result)
+        self.assertIn("1 file of this folder was removed by the manager on ", self.words(result))
+        self.assertNotIn("ry again", self.words(result))
+
+    def test_what_is_refused_leaves_everything_as_it_was(self):
+        """The bugs: a removal from an open task, whose own session sends the folder again; from a task of before R15,
+        whose file every checkout holds; of some names of a call that also holds a bad one; a refusal that repeats the
+        bad name, which the hub's log keeps; a reason that names the file, which the record keeps for good."""
+        opened, old = self.new_task(), self.new_task()
+        self.commit(opened, {"report.md": "Half."})
+        self.kit_commit(files=((f"outputs/T-{old}/kept.md", "kept"),))
+        self.end(old)
+        person = hub.ins("INSERT INTO people(name,role,added) VALUES('Bruno','customer',?)", (hub.now(),))
+        narrowed = self.new_task()
+        self.commit(narrowed, {"report.md": "Bruno's account."})
+        hub.q("UPDATE tasks SET scope_person=?, state='completed' WHERE id=?", (person, narrowed))
+        before, kit = self.everything(), git("rev-parse", "HEAD", cwd=self.kit)
+        for args, said in (
+                ({"task": f"T-{opened}"}, f"T-{opened} has not ended (working), so nothing was removed: its own session "
+                                          f"replaces the folder. Ask it to take the file out and to send the folder "
+                                          f"again"),
+                ({"task": f"T-{old}", "paths": ["kept.md"]}, "its files are still on the fleet's configuration branch"),
+                ({"task": "T-999"}, "There is no task T-999 here."),
+                ({"task": f"T-{narrowed}"}, f"There is no task T-{narrowed} here."),
+                ({"task": f"{self.ref} and T-{opened}"}, "task is the id of one task"),
+                ({"task": str(self.task)}, "task is the id of one task"),
+                ({"task": None}, "task is the id of one task"),
+                ({"paths": []}, "paths is a list of 1 to 100 names"),
+                ({"paths": "report.md"}, "paths is a list of 1 to 100 names"),
+                ({"paths": ["report.md"] * 101}, "paths is a list of 1 to 100 names"),
+                ({"why": "x" * 301}, "why is a text of 1 to 300 characters"),
+                ({"why": 7}, "why is a text of 1 to 300 characters"),
+                ({"why": "Report.md holds a key"}, "why names one of the files")):
+            for why in ({}, {"why": self.WHY}):
+                with self.subTest(args=args, why=why):
+                    text, error = hub.call_tool("manager", "remove_outputs", {
+                        "task": self.ref, "paths": ["report.md"], **why, **args}, None)
+                    self.assertTrue(error, text)
+                    self.assertIn(said, text)
+                    self.assertEqual(self.everything(), before)
+        for bad in ("../../team.json", "/report.md", "data/", "data//ana-qu.csv", ".hidden", "AGENTS.md", "", 7, None,
+                    f"outputs/T-{opened}/report.md/../x", "data/ana-qu.csv\nx"):
+            with self.subTest(bad=bad):
+                text, error = self.remove("report.md", bad, why=self.WHY)
+                self.assertTrue(error, text)
+                self.assertIn("Name 2 of paths is not a file inside", text)
+                if bad and isinstance(bad, str) and bad != "AGENTS.md":     # its rule names that one
+                    self.assertNotIn(bad, text)
+                self.assertEqual(self.everything(), before)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.kit), kit)
+
+    def nested(self, *names):
+        """A finished task whose folder holds a.csv, and in a folder outputs/T-<id>/ of its own another a.csv, or those
+        of the two that `names` gives ("outer", "inner"): (its ref, the outer's path, the inner's path)."""
+        task = self.new_task()
+        outer = f"outputs/T-{task}/a.csv"
+        self.commit(task, {name: data for name, data, key in (("a.csv", "the outer file\n", "outer"),
+                                                              (outer, "the inner file, longer\n", "inner"))
+                           if key in (names or ("outer", "inner"))})
+        self.end(task)
+        return f"T-{task}", outer, f"outputs/T-{task}/{outer}"
+
+    def test_a_name_that_can_mean_two_files_is_refused_by_its_place_and_each_has_a_name_of_its_own(self):
+        """A folder holds a.csv and outputs/T-7/a.csv. The bug (Hugo's read of #657): read_output lists the second as
+        outputs/T-7/a.csv; copied into paths, that named the first, and with why the wrong file was gone for good."""
+        ref, outer, inner = self.nested()
+        listed = self.words(self.read("manager", task=ref))
+        self.assertIn(f"\n- {outer} (", listed)                 # the name that a caller copies
+        before = self.everything()
+        for why in ({}, {"why": self.WHY}):
+            with self.subTest(why=why):
+                text, error = self.remove("gone.md", outer, task=ref, **why)
+                self.assertTrue(error, text)
+                self.assertIn(f"Name 2 of paths can mean two files of {ref}, so nothing was removed: one of them is in "
+                              f"a folder outputs/{ref}/ inside the task's folder. For that one, give its whole path, "
+                              f"with outputs/{ref}/ two times in front. For the other one, give its short name, "
+                              f"without outputs/{ref}/.", text)
+                self.assertNotIn("a.csv", text)                 # a refusal goes into the hub's log
+                self.assertEqual(self.everything(), before)
+        with self.assertRaises(hub.ToolError):                  # also when the inner file came after the look
+            hub.outputs_remove("manager", int(ref[2:]), [outer], self.WHY, {outer: 1})
+        self.assertEqual(self.everything(), before)
+        sums = {path: sha for path, (sha, _) in hub.outputs_rows(int(ref[2:])).items()}
+        for name, path in (("a.csv", outer), (inner, inner)):   # the two names of the refusal, each with one meaning
+            text, error = self.remove(name, task=ref)
+            self.assertFalse(error, text)
+            self.assertIn(f"SHA-256 {sums[path]}", text)
+        text, error = self.remove(inner, task=ref, why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertEqual(self.stored(int(ref[2:])), {outer: b"the outer file\n"})
+        text, error = self.remove(outer, task=ref, why=self.WHY)        # one file only: its whole path works again
+        self.assertFalse(error, text)
+        self.assertEqual(self.stored(int(ref[2:])), {})
+
+    def test_a_second_call_after_a_removal_never_takes_the_inner_file_in_place_of_the_outer(self):
+        """The bug: a.csv is gone, and a second call with its whole path takes outputs/T-7/a.csv, which read_output
+        lists by that same name. It takes nothing, and says by which name the inner file goes."""
+        ref, outer, inner = self.nested()
+        self.assertFalse(self.remove("a.csv", task=ref, why=self.WHY)[1])
+        self.assertEqual(self.stored(int(ref[2:])), {inner: b"the inner file, longer\n"})
+        before = self.everything()
+        said = (f"- a.csv: not there; the file that read_output lists as {outer} is another one, whose whole path is "
+                f"{inner}")
+        for args in ({}, {"why": self.WHY}):
+            for names, line in (([outer], said), (["a.csv"], "- a.csv: not there")):
+                with self.subTest(names=names, args=args):
+                    text, error = self.remove(*names, task=ref, **args)
+                    self.assertFalse(error, text)
+                    self.assertEqual(text.split("\n"), [
+                        f"Nothing to remove: {ref}'s folder on the hub holds none of the 1 named file.", line])
+                    self.assertEqual(self.everything(), before)
+
+    def test_an_inner_file_alone_goes_by_its_whole_path(self):
+        """Only outputs/T-7/a.csv is there. The bug: "not there" alone, for a name that read_output lists."""
+        ref, outer, inner = self.nested("inner")
+        text, error = self.remove(outer, task=ref, why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertIn(f"whose whole path is {inner}", text)
+        self.assertEqual(self.stored(int(ref[2:])), {inner: b"the inner file, longer\n"})
+        text, error = self.remove(inner, task=ref, why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertEqual(text.split("\n")[0], f"Removed 1 file of {ref} for good.")
+        self.assertEqual(self.stored(int(ref[2:])), {})
+
+    def send(self, files, task=None):
+        """A send of the finished task's folder that lands now, as a delivery's files that come late (late_outputs) do:
+        `files` of it, and the rest as it is."""
+        task = task or self.task
+        t = hub.q1("SELECT * FROM tasks WHERE id=?", (task,))
+        hub.commit_outputs("vps", t, {**self.stored(task), **{f"outputs/T-{task}/{p}": d for p, d in files.items()}})
+
+    def test_bytes_that_came_after_the_look_never_go_unseen(self):
+        """The bug (Vera's read of #657): a delivery's files come late, between the look and the call with why, and
+        newer bytes under the same name go for good, which nobody saw. All or none, by the name's place and never by
+        its name, and a new look shows the new bytes, which then go."""
+        code = self.look("report.md", "data/ana-qu.csv")
+        newer = b"one more customer\n"
+        self.send({"data/ana-qu.csv": newer})
+        before = self.everything()
+        text, error = self.remove("report.md", "data/ana-qu.csv", look=code, why=self.WHY)
+        self.assertTrue(error, text)
+        self.assertIn(f"Name 2 of paths changed since that look at {self.ref}, or the look did not show it, so nothing "
+                      f"was removed. Look again: call remove_outputs with the same task and paths, and without why.",
+                      text)
+        self.assertNotIn("ana-qu", text)
+        self.assertEqual(self.everything(), before)
+        text, error = self.remove("report.md", "data/ana-qu.csv")
+        self.assertFalse(error, text)
+        self.assertIn(f"SHA-256 {hashlib.sha256(newer).hexdigest()}", text)
+        text, error = self.remove("report.md", "data/ana-qu.csv", look=self.code(text), why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertEqual(set(self.stored()), {self.out + "shot.png"})
+
+    def test_bytes_that_come_once_the_removal_has_begun_never_go_unseen(self):
+        """The bug: the look compared with the folder before the removal's own read of it, so a send that lands between
+        the two is not seen. The removal compares inside its transaction, with the rows that it deletes."""
+        code = self.look("data/ana-qu.csv")
+        real, kept = hub.outputs_branch_names, []
+
+        def landed(ref):                    # the call's last step before the removal
+            if not kept:
+                self.send({"data/ana-qu.csv": b"one more customer\n"})
+                kept.append(self.everything())
+            return real(ref)
+        with patch.object(hub, "outputs_branch_names", landed):
+            text, error = self.remove("data/ana-qu.csv", look=code, why=self.WHY)
+        self.assertTrue(error, text)
+        self.assertIn("Name 1 of paths changed since that look", text)
+        self.assertEqual([self.everything()], kept)
+
+    def test_bytes_of_a_look_that_has_not_answered_yet_never_go_unseen(self):
+        """The bug (Hugo's second read of #657): the hub compared a removal with the task's newest look, which it keeps
+        before that look's answer goes out. Look 1 shows A, a late delivery puts B there, look 2 keeps B and has not
+        answered: the call with why that follows look 1's answer took B, which nobody saw. It gives look 1's code, so
+        nothing goes, and then look 2's own answer has the code with which B goes."""
+        first, newer, during = self.look("data/ana-qu.csv"), b"one more customer\n", []
+        self.send({"data/ana-qu.csv": newer})
+        real = hub.blob_there
+
+        def stopped(sha):                   # look 2 is kept, and its answer is not written yet
+            if not during:
+                during.append(self.everything())
+                during.append(self.remove("data/ana-qu.csv", look=first, why=self.WHY))
+                during.append(self.everything())
+            return real(sha)
+        with patch.object(hub, "blob_there", stopped):
+            answer = hub.t_remove_outputs("manager", {"task": self.ref, "paths": ["data/ana-qu.csv"]})
+        before, (text, error), after = during
+        self.assertTrue(error, text)
+        self.assertIn(f"Name 1 of paths changed since that look at {self.ref}", text)
+        self.assertEqual(after, before)
+        self.assertEqual(self.stored()[self.csv], newer)
+        self.assertIn(f"SHA-256 {hashlib.sha256(newer).hexdigest()}", answer)
+        text, error = self.remove("data/ana-qu.csv", look=self.code(answer), why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertNotIn(self.csv, self.stored())
+
+    def test_a_removal_takes_only_what_its_look_showed(self):
+        """The bugs: a call with why and no look before it, or with a code that no look gave; one that names a file more
+        than its look, or a file that came after a look which did not find it."""
+        before = self.everything()
+        for code in (None, "", "000000000000", 7):
+            with self.subTest(code=code):
+                text, error = self.remove("report.md", look=code, why=self.WHY)
+                self.assertTrue(error, text)
+                self.assertIn("Look first, so nothing was removed: call remove_outputs with the same task and paths, "
+                              "and without why. Then give the code of its answer as look.", text)
+                self.assertEqual(self.everything(), before)
+        text, error = self.remove("gone.md", look=None, why=self.WHY)           # nothing to take: no look is asked for
+        self.assertFalse(error, text)
+        self.assertTrue(text.startswith("Nothing to remove: "), text)
+        code = self.look("shot.png", "new.md")                                  # it does not find new.md
+        self.send({"new.md": b"new"})
+        before = self.everything()
+        for paths, place in ((("shot.png", "report.md"), 2), (("report.md",), 1),
+                             (("shot.png", "gone.md", "new.md"), 3)):
+            with self.subTest(paths=paths):
+                text, error = self.remove(*paths, look=code, why=self.WHY)
+                self.assertTrue(error, text)
+                self.assertIn(f"Name {place} of paths changed since that look at {self.ref}, or the look did not show "
+                              f"it, so nothing was removed.", text)
+                self.assertEqual(self.everything(), before)
+        text, error = self.remove("shot.png", look=code, why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertEqual(set(self.stored()), {self.csv, self.out + "report.md", self.out + "new.md"})
+
+    def test_two_looks_at_one_task_stand_side_by_side_each_for_its_own_files(self):
+        """The bugs: a second look that takes the first one's place, so that its caller must look again; or a look that
+        counts for the files of another one."""
+        report, shot = self.look("report.md"), self.look("shot.png")
+        self.assertNotEqual(report, shot)
+        before = self.everything()
+        for code, path in ((report, "shot.png"), (shot, "report.md")):
+            text, error = self.remove(path, look=code, why=self.WHY)
+            self.assertTrue(error, text)
+            self.assertIn("Name 1 of paths changed since that look", text)
+            self.assertEqual(self.everything(), before)
+        for code, path in ((report, "report.md"), (shot, "shot.png")):
+            text, error = self.remove(path, look=code, why=self.WHY)
+            self.assertFalse(error, text)
+            self.assertNotIn(self.out + path, self.stored())
+        self.assertEqual(set(self.stored()), {self.csv})
+
+    def test_a_look_is_good_for_one_removal(self):
+        """The bugs: the same call sent again after it worked writes a second record, or its code takes one more file
+        later, when its caller no longer thinks of that look."""
+        code = self.look("data/ana-qu.csv", "report.md")
+        self.assertFalse(self.remove("data/ana-qu.csv", look=code, why=self.WHY)[1])
+        before = self.everything()
+        text, error = self.remove("data/ana-qu.csv", look=code, why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertTrue(text.startswith("Nothing to remove: "), text)
+        self.assertEqual(self.everything(), before)
+        text, error = self.remove("report.md", look=code, why=self.WHY)
+        self.assertTrue(error, text)
+        self.assertIn("Look first, so nothing was removed", text)
+        self.assertEqual(self.everything(), before)
+
+    def test_a_removal_whose_commit_fails_keeps_its_look(self):
+        """The bug (Hugo's and Vera's third reads of #657): the look was used up inside the transaction, whose commit
+        comes after it. A commit that failed took no file, and the same call sent again was refused."""
+        code, before = self.look("data/ana-qu.csv"), self.everything()
+        real, failed = hub.commit, []
+
+        def full():                         # the commit of the removal itself, whose rows went in its transaction
+            if not failed and not hub.DB.execute("SELECT 1 FROM task_output_files WHERE path=?",
+                                                 (self.csv,)).fetchone():
+                failed.append(True)
+                raise hub.sqlite3.OperationalError("database or disk is full")
+            return real()
+        with patch.object(hub, "commit", full):
+            with self.assertRaisesRegex(hub.sqlite3.OperationalError, "database or disk is full"):
+                self.remove("data/ana-qu.csv", look=code, why=self.WHY)
+        self.assertEqual((failed, self.everything()), ([True], before))
+        text, error = self.remove("data/ana-qu.csv", look=code, why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertEqual((self.csv in self.stored(), code in hub.OUTPUTS_LOOKS), (False, False))
+
+    def test_a_code_that_is_drawn_twice_stays_with_its_first_look(self):
+        """The bug (Hugo's third read of #657): a second look that draws the code of a look that still counts takes its
+        place, so the call that gives the first look's code takes the bytes that only the second one showed."""
+        draws, newer = ["a" * 12, "a" * 12, "b" * 12], b"one more customer\n"
+        with patch.object(hub.secrets, "token_hex", lambda _: draws.pop(0)):
+            first = self.look("data/ana-qu.csv")
+        self.send({"data/ana-qu.csv": newer})
+        with patch.object(hub.secrets, "token_hex", lambda _: draws.pop(0)):
+            second = self.look("data/ana-qu.csv")
+        before = self.everything()
+        text, error = self.remove("data/ana-qu.csv", look=first, why=self.WHY)
+        self.assertTrue(error, text)
+        self.assertIn(f"Name 1 of paths changed since that look at {self.ref}", text)
+        self.assertEqual(self.everything(), before)
+        self.assertEqual((first, second, draws), ("a" * 12, "b" * 12, []))
+        text, error = self.remove("data/ana-qu.csv", look=second, why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertNotIn(self.csv, self.stored())
+
+    def test_a_name_in_the_place_of_a_looks_code_stands_in_no_record(self):
+        """The bugs: the record of a done call kept `look` whole, whatever the caller wrote there, so the name of a file
+        or of a customer stayed (Vera's third read of #657); then it kept what has the form of a code, as a customer's
+        number can have (Hugo's read of #703). A look, and a removal that finds nothing, are done calls that do not read
+        it; a refused call keeps sizes only."""
+        def kept():
+            return json.loads(hub.q1("SELECT args FROM calls WHERE name='remove_outputs' ORDER BY id DESC")["args"])
+        for name in ("data/luis-cruz.csv", "c0de20041707"):     # no file of the hub has the one, no look the other
+            for paths, args, refused in (("report.md", {}, False), ("gone.md", {"why": self.WHY}, False),
+                                         ("report.md", {"why": self.WHY}, True)):
+                with self.subTest(name=name, paths=paths, args=args):
+                    text, error = self.remove(paths, look=name, **args)
+                    self.assertEqual(error, refused, text)
+                    self.assertEqual(kept()["look"], f"[{len(name)} characters]")
+            with self.subTest(name=name):
+                self.assertEqual(stored_places(name), [])
+        code = self.look("report.md")
+        self.assertFalse(self.remove("report.md", look=code, why=self.WHY)[1])
+        self.assertEqual(kept()["look"], "[12 characters]")     # and so of a real one, which nothing reads later
+
+    def test_a_look_at_another_task_counts_for_that_task_only(self):
+        """The bug: a code that opens a file of the same name and the same bytes in a task that its caller did not look
+        at."""
+        other = self.new_task()
+        self.commit(other, {"data/ana-qu.csv": self.SECRET})
+        self.end(other)
+        code = self.look("data/ana-qu.csv", task=f"T-{other}")
+        before = self.everything()
+        text, error = self.remove("data/ana-qu.csv", look=code, why=self.WHY)
+        self.assertTrue(error, text)
+        self.assertIn(f"The hub has no look at {self.ref} with the code of this call", text)
+        self.assertEqual(self.everything(), before)
+        text, error = self.remove("data/ana-qu.csv", task=f"T-{other}", look=code, why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertEqual((self.stored(other), self.csv in self.stored()), ({}, True))
+
+    def test_a_look_of_before_a_restart_of_the_hub_takes_nothing(self):
+        """The bug: a code that still counts when the hub does not know any more what its look showed. The looks are in
+        memory alone, so no record holds a code before a removal gives it back."""
+        text, error = self.remove("report.md")
+        self.assertFalse(error, text)
+        code, before = self.code(text), self.everything()
+        self.assertEqual((len(code), stored_places(code)), (12, []))
+        hub.OUTPUTS_LOOKS.clear()           # what a restart leaves of them
+        text, error = self.remove("report.md", look=code, why=self.WHY)
+        self.assertTrue(error, text)
+        self.assertIn("it keeps only its newest looks, each for one removal, and none when it starts again.", text)
+        self.assertEqual(self.everything(), before)
+
+    def test_the_hub_keeps_the_newest_few_looks_only(self):
+        """The bugs: a memory of the looks that grows with each look, or that drops the newest one; a look that finds
+        nothing, and so gives no code, in the place of one that a caller may still go by."""
+        tasks = [self.new_task() for _ in range(3)]
+        for task in tasks:
+            self.commit(task, {"a.csv": f"the file of {task}\n"})
+            self.end(task)
+        with patch.object(hub, "OUTPUTS_LOOKS_MOST", 2):
+            codes = [self.look("a.csv", task=f"T-{task}") for task in tasks]
+            self.assertEqual(self.look("gone.md", task=f"T-{tasks[0]}"), "")
+            self.assertEqual(list(hub.OUTPUTS_LOOKS), codes[1:])
+            text, error = self.remove("a.csv", task=f"T-{tasks[0]}", look=codes[0], why=self.WHY)
+            self.assertTrue(error, text)
+            self.assertIn("Look first, so nothing was removed", text)
+            for task, code in list(zip(tasks, codes))[1:]:
+                self.assertFalse(self.remove("a.csv", task=f"T-{task}", look=code, why=self.WHY)[1])
+        self.assertEqual([len(self.stored(task)) for task in tasks], [1, 0, 0])
+
+    def test_an_owners_file_that_the_hub_saves_now_keeps_its_bytes(self):
+        """The bug (Vera's read of #657): commit_kit_file stores an owner's knowledge file, runs its git and only then
+        writes the row. A removal of a task's file with the same bytes in between found no row and no pin, and dropped
+        them: the saved file named bytes that were gone, for good."""
+        real, removed = hub.kit_revision, []
+
+        def between(*args, **kwargs):
+            if kwargs.get("fresh") and not removed:         # after the blob, before the row
+                removed.append(True)
+                hub.outputs_remove("manager", self.task, [self.csv], self.WHY)
+            return real(*args, **kwargs)
+        with patch.object(hub, "kit_revision", between):
+            hub.commit_kit_file("knowledge/owner/people.md", self.SECRET.encode(), "Owner added a file")
+        self.assertEqual(removed, [True])
+        self.assertNotIn(self.csv, self.stored())
+        self.assertEqual(hub.owner_knowledge_bytes("knowledge/owner/people.md"), self.SECRET.encode())
+        self.assertNotIn(self.sha, hub.BLOB_PINS)           # the pin ends with the save
+
+    def test_a_reason_that_holds_a_registered_login_is_refused(self):
+        """The bug: the reason is kept for good in the record, so a login in it would be too."""
+        salt, value = "salt", "Synthetic-Secret-Value-123"
+        hub.ins("INSERT INTO secrets(label,salt,hash,len) VALUES(?,?,?,?)",
+                ("Synthetic label", salt, hashlib.sha256((salt + value).encode()).hexdigest(), len(value)))
+        before = self.everything()
+        text, error = self.remove("data/ana-qu.csv", why=f"It holds the login {value}")
+        self.assertTrue(error, text)
+        self.assertIn("Blocked: this text contains a login.", text)
+        self.assertNotIn(value, text)
+        self.assertEqual(self.everything(), before)
+
+    def test_a_key_in_a_reason_stands_in_no_record_and_the_owner_gets_a_card(self):
+        """The bug (Sam's read of #657): the reason is kept for good, and it was checked only for the logins that the
+        vault knows. A key that nobody registered stands in no record, also when only the line that the hub keeps shows
+        it, or only the lines as they were sent, and also when the tool refuses the call: the AI provider has seen it
+        then too. No message of this test holds a key."""
+        github, far, tail = "ghp_" + rand(36), rand(40, B64), pem("RSA ", lines=2).split("\n")[1:]
+        for form, key, why, path in (("both", github, f"It holds\n  {github}.", "report.md"),
+                                     ("the line", far, f"aws_secret_access_key:\n{' ' * 60}{far}", "data/ana-qu.csv"),
+                                     ("the lines", tail[0], "\n".join(tail), "shot.png")):
+            for paths, refused in (((path, "../other.md"), True), ((path,), False)):
+                with self.subTest(shown_in=form, refused=refused):
+                    before = self.everything()
+                    text, error = self.remove(*paths, why=why)
+                    self.assertIs(error, refused)
+                    self.assertEqual(stored_places(key), [])
+                    self.assertTrue("[REDACTED:" in text and "bws://<uuid>" in text and key[:12] not in text,
+                                    "the agent is not told")
+                    card, = key_cards()
+                    self.assertIn(" in its reason for a removal. It is removed there", card["why"])
+                    hub.q("UPDATE needs SET answer='I replaced it' WHERE id=?", (card["id"],))
+                    self.assertEqual(self.everything() == before, refused)
+            self.assertIn("[REDACTED:", self.records()[-1]["why"])
+        self.assertEqual([r["why"] for r in self.records()][:2],
+                         ["It holds [REDACTED:github_token].",
+                          "aws_secret_access_key: [REDACTED:aws_secret_access_key]"])
+
+    def test_a_reason_that_the_hub_cannot_check_is_withheld_and_the_file_goes(self):
+        """The bugs: words that nobody checked are kept for good; or a fault of the check keeps a file on the hub that a
+        person asked to remove. The answer says it, as for the end of a standing item (pattern_reason)."""
+        key = "ghp_" + rand(36)
+
+        def broken(*_):
+            raise RuntimeError(key)
+        with patch.object(hub, "redact_unregistered_secrets", broken):
+            text, error = self.remove("data/ana-qu.csv", why=f"It holds {key}")
+        self.assertFalse(error, "the removal does not stand")
+        self.assertTrue(text.startswith(f"Removed 1 file of {self.ref} for good. The hub could not check your reason "
+                                        f"for keys, so it keeps [withheld] in its place.\n"),
+                        "the answer does not say it")
+        self.assertNotIn(self.csv, self.stored())
+        self.assertEqual([r["why"] for r in self.records()], ["[withheld]"])
+        self.assertEqual(stored_places(key), [])
+
+    def test_a_file_that_read_output_keeps_from_the_manager_goes_too_and_shows_no_content(self):
+        """Meant (Sam's read of #657): a file with a customer's data or a leaked key must be removable whoever made it.
+        The bugs: a rule of read_output's here too, so that such a file of an agent with its Shell box off stays for
+        good; or an answer that shows the manager a word of a file that read_output keeps from it."""
+        words = "Cruz, Luis; 3 Oak Road\n"
+        sha, desks = hashlib.sha256(words.encode()).hexdigest(), self.new_task(owner="desk")
+        self.commit(desks, {"ticket.csv": words, "stays.md": "Another ticket."})
+        self.end(desks)
+        self.refused("manager", None, f"T-{desks}", "ticket.csv")
+        before = self.everything()
+        look, error = self.remove("ticket.csv", task=f"T-{desks}")
+        self.assertFalse(error, look)
+        self.assertEqual(look.split("\n"), [
+            f"Nothing is removed yet. A removal takes 1 file of T-{desks} and cannot be undone.",
+            f"- ticket.csv: {len(words)} bytes, SHA-256 {sha}", self.BEFORE,
+            f"To remove, call remove_outputs again with the same task and paths, with look {self.code(look)} and with "
+            f"why."])
+        self.assertEqual(self.everything(), before)
+        text, error = self.remove("ticket.csv", task=f"T-{desks}", look=self.code(look), why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertEqual(text.split("\n"), [
+            f"Removed 1 file of T-{desks} for good.", f"- ticket.csv: removed, {len(words)} bytes, SHA-256 {sha}",
+            hub.OUTPUTS_NOT_REACHED])
+        self.assertEqual(list(self.stored(desks)), [f"outputs/T-{desks}/stays.md"])
+        self.assertFalse(self.on_disk(sha))
+
+    def test_a_removed_person_leaves_no_second_copy_of_the_reason(self):
+        """The bug (Sam's read of #657): the removal of a person clears the reason in task_output_removals, and the
+        record of the manager's own call, which is of no task of that person's, kept a copy of it for good."""
+        person = hub.ins("INSERT INTO people(name,role,added) VALUES('Ana Qu','customer',?)", (hub.now(),))
+        talk = hub.ins("INSERT INTO conversations(person,agent,account,chat,state,created,last) "
+                       "VALUES(?,'vps','discord-1','chat-1','open',?,?)", (person, hub.now(), hub.now()))
+        theirs, why = self.new_task(conversation=talk), "mangoanakiwanomarula"       # words that no text of the hub has
+        self.commit(theirs, {"a.csv": self.SECRET})
+        self.end(theirs)
+        text, error = self.remove("a.csv", task=f"T-{theirs}", why=why)
+        self.assertFalse(error, text)
+        kept = json.loads(hub.q1("SELECT args FROM calls WHERE name='remove_outputs'")["args"])
+        self.assertEqual(kept, {"task": f"T-{theirs}", "paths": "[1 names]", "look": "[12 characters]",
+                                "why": f"[{len(why)} characters]"})
+        self.assertEqual([r["why"] for r in self.records()], [why])
+        self.assertEqual(stored_places(why), ["task_output_removals.why"])
+        hub.person_remove(person, hub.now())
+        self.assertEqual([r["why"] for r in self.records()], [hub.REMOVED_WORDS])
+        self.assertEqual(stored_places(why), [])
+
+    def test_only_the_manager_and_no_session_that_a_person_drives_has_the_tool(self):
+        """The bug: a worker, a lead, or the manager's session that a contact's words drive takes files out for good.
+        The rule is the one of request_secret and note_secret (contact_session in tools_for)."""
+        before = self.everything()
+        own = {agent: ("test-generation", hub.tref(self.new_task(owner=agent)), "1") for agent in ("vps", "pma", "desk")}
+        for agent, context in own.items():
+            with self.subTest(agent=agent):
+                self.assertNotIn("remove_outputs", {t["name"] for t in hub.tools_for(agent, context)})
+                self.assertTrue(self.remove("report.md", agent=agent, context=context, why=self.WHY)[1])
+        person = hub.ins("INSERT INTO people(name,role,added) VALUES('Ana Qu','peer',?)", (hub.now(),))
+        talk = hub.ins("INSERT INTO conversations(person,agent,account,chat,state,created,last) "
+                       "VALUES(?,'manager','manager','700100','open',?,?)", (person, hub.now(), hub.now()))
+        theirs = self.new_task(owner="manager", conversation=talk)
+        part = self.new_task(owner="manager", parent=theirs)
+        for tid in (theirs, part):
+            context = ("test-generation", f"T-{tid}", "1")
+            self.assertTrue(hub.contact_session("manager", context))
+            self.assertNotIn("remove_outputs", {t["name"] for t in hub.tools_for("manager", context)})
+            self.assertTrue(self.remove("report.md", context=context, why=self.WHY)[1])
+        self.assertEqual(self.everything(), before)
+        self.assertIn("remove_outputs", {t["name"] for t in hub.tools_for("manager", None)})
+        hub.TEAM["agents"]["manager"]["can"] = []           # the manager's own task session, with no person above it
+        mine = ("test-generation", f"T-{self.new_task(owner='manager')}", "1")
+        self.assertIn("remove_outputs", {t["name"] for t in hub.tools_for("manager", mine)})
+        self.assertNotIn("remove_outputs", set(hub.SHELL_OFF_TOOLS))
+
+    def test_a_late_send_brings_nothing_back_and_reads_as_a_fact(self):
+        """The bug: the files of a delivery come after its wait (late_outputs), from the agent's folder of before the
+        removal, so the removed file comes back, or a changed one, whose SHA-256 no record holds. The requester reads
+        one plain sentence, never that the files should come again."""
+        hub.q("UPDATE tasks SET state='working', delivered=NULL WHERE id=?", (self.task,))
+        write(self.checkout, {self.csv: self.SECRET + "one more row\n", self.out + "report.md": self.REPORT})
+        with patch.object(hub, "OUTPUTS_WAIT", 0.5):
+            text, error = self.deliver()
+        self.assertFalse(error, text)
+        self.assertIn("Its files are on their way from vps's helper", text)
+        self.assertFalse(self.remove("data/ana-qu.csv", why=self.WHY)[1])
+        stays = self.stored()
+        token = json.loads(hub.q1("SELECT extra FROM events WHERE kind='outputs'")["extra"])["outputs"]
+        files, _ = fleet.collect_outputs(str(self.checkout), self.ref)
+        self.assertEqual(len(files), 2)
+        self.assertEqual(self.request("/helper/outputs/vps", {"outputs": token, "task": self.ref, "files": files},
+                                      source=VPS), (200, {"taken": True}))
+        self.assertEqual(self.stored(), stays)
+        self.assertEqual(set(stays), {self.out + "report.md", self.out + "shot.png"})
+        said = hub.q1("SELECT text FROM events WHERE agent='manager' AND kind='say' ORDER BY id DESC LIMIT 1")["text"]
+        self.assertEqual(said, f"[hub] The files of {self.ref} (Write the report) came after its delivery. The hub did "
+                               f"not keep the files of {self.out} that came late: the manager removed files of this "
+                               f"finished task, so its folder takes no more files. Nothing is needed from you.")
+        self.assertIsNone(hub.kv_get(hub.OUTPUTS_SENT + str(self.task)))
+        t = hub.q1("SELECT * FROM tasks WHERE id=?", (self.task,))
+        with self.assertRaises(hub.OutputsClosed):              # each send, also of other files, and an empty folder
+            hub.commit_outputs("vps", t, {self.out + "new.md": b"new"})
+        with self.assertRaises(hub.OutputsClosed):
+            hub.commit_outputs("vps", t, {})
+        self.assertEqual(self.stored(), stays)
+
+    def test_a_removal_waits_for_a_send_of_the_folder_that_runs(self):
+        """The bug: a late send read that nothing was removed, the removal ran, and the send then wrote its rows with
+        the removed file in them. Both hold OUTPUTS_COMMIT, so the removal comes after the send and takes its file."""
+        real, answers, threads = hub.outputs_closed, [], []
+
+        def closed(tid):
+            was = real(tid)
+            if not threads:             # the removal starts between the send's look and its rows
+                threads.append(threading.Thread(target=lambda: answers.append(
+                    self.remove("data/ana-qu.csv", why=self.WHY)), daemon=True))
+                threads[0].start()
+                threads[0].join(1)
+            return was
+        t = hub.q1("SELECT * FROM tasks WHERE id=?", (self.task,))
+        with patch.object(hub, "outputs_closed", closed):
+            hub.outputs_sentence("vps", t, {"files": {self.csv: self.SECRET.encode()}, "skipped": []}, delivered=True)
+        threads[0].join(10)
+        self.assertFalse(answers[0][1], answers)
+        self.assertNotIn(self.csv, self.stored())
+        self.assertEqual(len(self.records()), 1)
+
+    def test_two_calls_at_once_remove_the_file_one_time(self):
+        """The bug: both calls read the row before either deletes it, so the log and the records hold it twice."""
+        real, both, answers = hub.outputs_rows, threading.Barrier(2), []
+
+        def rows(tid):
+            found = real(tid)
+            with contextlib.suppress(threading.BrokenBarrierError):
+                both.wait(1)
+            return found
+        code = self.look("data/ana-qu.csv")                     # one look for both calls
+        with patch.object(hub, "outputs_rows", rows):
+            threads = [threading.Thread(target=lambda: answers.append(
+                self.remove("data/ana-qu.csv", look=code, why=self.WHY)), daemon=True) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(15)
+        self.assertEqual(sorted((text.split(" ")[0], error) for text, error in answers),
+                         [("Nothing", False), ("Removed", False)])
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM log WHERE what LIKE 'removed %for good'")["n"], 1)
+
+    def test_a_fault_inside_the_removal_leaves_rows_records_marks_and_bytes(self):
+        """The bugs: a stop between the rows and the record leaves a file that went with no record, or a folder that
+        falls back to the configuration ref; a removal that took nothing uses up its look."""
+        hub.kv_set(hub.OUTPUTS_SENT + str(self.task), "a digest")
+        names = ("data/ana-qu.csv", "report.md", "shot.png")
+        named, code = {self.out + name: place for place, name in enumerate(names, 1)}, self.look(*names)
+        before = self.everything()
+
+        def fault(*_):
+            raise RuntimeError("the disk is full")
+        for part in ("log_row", "kv_set_rows"):
+            with self.subTest(part=part), patch.object(hub, part, fault):
+                with self.assertRaises(RuntimeError):
+                    hub.outputs_remove("manager", self.task, named, self.WHY, None, code)
+            self.assertEqual(self.everything(), before)
+        self.assertEqual(len(self.stored()), 3)
+        text, error = self.remove(*names, look=code, why=self.WHY)      # with the fault away, the same call works
+        self.assertFalse(error, text)
+        self.assertEqual(self.stored(), {})
+
+    def test_bytes_that_a_copy_reads_now_leave_the_disk_later_and_the_answer_says_so(self):
+        """blob_drop leaves the bytes that a copy of the fleet reads now, or that a helper sent a short time ago, to the
+        sweep. The bugs: an answer that calls them gone, or a removed file that stays readable until then."""
+        for held in ("copy", "helper"):
+            path = {"copy": "data/ana-qu.csv", "helper": "report.md"}[held]
+            sha = hub.outputs_rows(self.task)[self.out + path][0]
+            with self.subTest(held=held):
+                if held == "copy":
+                    with hub.blob_pinned([sha]):
+                        text, error = self.remove(path, why=self.WHY)
+                else:
+                    self.addCleanup(hub.BLOB_HELD.pop, "vps", None)
+                    hub.blob_held_add("vps", sha, {}, hub.now())
+                    text, error = self.remove(path, why=self.WHY)
+                self.assertFalse(error, text)
+                self.assertIn("; its bytes are still on the hub's disk, and the hub tries again by itself to remove "
+                              "them", text)
+                self.assertEqual(text.split("\n")[0], f"Removed 1 file of {self.ref} for good. The bytes of 1 are "
+                                                      f"still on the hub's disk.")
+                self.assertTrue(self.on_disk(sha))
+                self.assertFalse(hub.blob_readable("vps", sha))
+                self.assertTrue(self.read("manager", task=self.ref, path=path)["isError"])
+        late = hub.now() + 2 * hub.BLOB_SWEEP_AFTER
+        hub.kv_set("blob_sweep_at", 0)
+        hub.blob_sweep(late)
+        self.assertFalse(self.on_disk(sha))
+
+    def test_a_delete_that_the_disk_refuses_is_told_and_the_sweep_ends_it(self):
+        """blob_drop never raises and says nothing of a delete that failed. The bug (Hugo's read of #657): the answer
+        gave a copy of the fleet or a helper's send as the cause, which was not known, and a time by which the bytes
+        would be gone. Known are that the row is gone, that the bytes are there and that the sweep tries again."""
+        real, report = os.remove, hub.outputs_rows(self.task)[self.out + "report.md"][0]
+
+        def refused(path, *args, **kwargs):
+            if str(path) == str(hub.blob_path(self.sha)):
+                raise OSError(errno.EIO, "Input/output error")
+            return real(path, *args, **kwargs)
+        with patch.object(os, "remove", refused):
+            text, error = self.remove("data/ana-qu.csv", "report.md", why=self.WHY)
+        self.assertFalse(error, text)
+        self.assertEqual(text.split("\n")[:3], [
+            f"Removed 2 files of {self.ref} for good. The bytes of 1 are still on the hub's disk.",
+            f"- data/ana-qu.csv: removed, {len(self.SECRET)} bytes, SHA-256 {self.sha}; its bytes are still on the "
+            f"hub's disk, and the hub tries again by itself to remove them",
+            f"- report.md: removed, 3,309 bytes, SHA-256 {report}"])
+        self.assertEqual((self.on_disk(), self.on_disk(report)), (True, False))
+        self.assertEqual(set(self.stored()), {self.out + "shot.png"})
+        self.assertEqual(len(self.records()), 2)
+        hub.kv_set("blob_sweep_at", 0)
+        hub.blob_sweep(hub.now() + 2 * hub.BLOB_SWEEP_AFTER)
+        self.assertFalse(self.on_disk())
+        self.assertEqual(set(self.stored()), {self.out + "shot.png"})       # and nothing else
+
+    def test_the_apps_get_the_change_of_the_tasks_files(self):
+        """The apps' own pages of a task's files follow its row (hub/connect.py), so a removal reaches them with no new
+        word on any screen."""
+        hub.state_cursor_schema()
+        seq = hub.q1("SELECT COALESCE(MAX(seq),0) n FROM state_changes")["n"]
+        self.assertFalse(self.remove("data/ana-qu.csv", why=self.WHY)[1])
+        self.assertIn(("tasks", str(self.task)), {(r["entity_kind"], r["entity_key"]) for r in hub.q(
+            "SELECT entity_kind, entity_key FROM state_changes WHERE seq>?", (seq,))})
 
 
 class BytesSearch(unittest.TestCase):

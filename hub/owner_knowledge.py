@@ -547,6 +547,11 @@ class BlobFault(Refusal):
     now, 500 for a blob that its key does not open."""
 
 
+class OutputsClosed(Refusal):
+    """commit_outputs's refusal of a send of a finished task's folder that the manager removed files of (B-538): it
+    never passes, so outputs_sentence says it as a fact and no reader reads "try again"."""
+
+
 class KitRace(KitFault):
     """The configuration ref was at another commit than the one that a write was made on, when the write moved it
     (kit_ref_move): another write came first. commit_kit_file makes the write again on top of it, three times at most,

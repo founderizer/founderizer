@@ -713,7 +713,16 @@ class UiRoutes:
             return self.send(404, "This link is not valid: it was used, it ended, or its task ended.\n",
                              "text/plain; charset=utf-8")
         if link.get("output"):          # read_output's line: a task's file in the hub's store, or on the ref
-            data = output_bytes(link["output"])
+            # a file that left the task's folder since then goes to nobody, also while another task holds the same
+            # bytes (outputs_remove, a later send), or the history of the configuration ref does
+            tid = parse_task(link["path"])
+            if link["output"].startswith("blob:"):
+                held = read_row("SELECT 1 FROM task_output_files WHERE task=? AND path=?", (tid, link["path"]))
+            else:                       # the ref still holds this path with this id, and is still the task's folder
+                ref = tref(tid)
+                held = any((e[2], e[4]) == (link["output"], link["path"]) for e in
+                           task_output_entries(tid, ref, link["path"][len(f"outputs/{ref}/"):]) or ())
+            data = output_bytes(link["output"]) if held else None
             if data is None:
                 return self.send(404, "This file is no longer on the hub.\n", "text/plain; charset=utf-8")
             log(link["agent"], f"{link['path']} to {link_reader(link)}: {len(data)} bytes")

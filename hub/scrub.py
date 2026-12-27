@@ -2444,7 +2444,7 @@ def find_high_entropy_candidates(text, max_chars=MAX_SCAN_CHARS):
 
 # ---------------------------------------------------------------- the write paths of an agent's memory
 #
-# Each tool that keeps an agent's own words for later sessions, with the fields that it keeps. The tool puts the clean
+# Each tool that keeps an agent's own words for later sessions or for good, with these fields. The tool puts the clean
 # words in before its first write (pattern_clean), after agent_write has the digest of the words as they were sent, so
 # that a repeat is still a repeat. call_tool then cleans the record of the call (pattern_args, pattern_said), also of
 # one that the tool refused, and asks the owner to replace the key (pattern_told). guard and written_key come first and
@@ -2456,9 +2456,13 @@ PATTERN_FIELDS = {"remember": ("text", "prevents", "about"), "forget": ("reason"
                   "close_case": ("learned", "tried", "about"),
                   # B-790: a standing item steers each session that it reaches, so its words stay as a lesson's do
                   "keep_instruction": ("words",), "set_target": ("words", "measure", "how"), "end_standing": ("why",),
-                  "set_kpi": ("name", "words", "how", "agent_part", "unit", "metric")}
-PATTERN_LINES = ("keep_instruction", "set_target", "end_standing", "set_kpi")     # they keep each field as one line
-PATTERN_PLACES = {"write_notes": "notes", "write_knowledge": "knowledge file", "write_skill": "skill"}    # or memory
+                  "set_kpi": ("name", "words", "how", "agent_part", "unit", "metric"),
+                  # B-538: no session reads it later, but the hub keeps it for good (task_output_removals)
+                  "remove_outputs": ("why",)}
+PATTERN_LINES = ("keep_instruction", "set_target", "end_standing", "set_kpi",       # they keep each field as one line
+                 "remove_outputs")
+PATTERN_PLACES = {"write_notes": "notes", "write_knowledge": "knowledge file", "write_skill": "skill",    # or memory
+                  "remove_outputs": "reason for a removal"}
 PATTERN_WITHHELD = "[withheld]"         # in the place of words that the scan could not check
 PATTERN_OPTIONS = ("I replaced it", "It is not a real key")
 PATTERN_WORDS = {                       # each kind as the owner's card says it
