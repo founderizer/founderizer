@@ -298,9 +298,9 @@ notification of a Needs-you item, the chat that opens first), so with those apps
     the memory and of swap as much as half of the memory
     (`/etc/systemd/system/user.slice.d/00-fleet-memory.conf`). The agents' sessions, the hub
     and the fleet's other services and each login are in that group; when it is full, the
-    kernel ends the largest process of an agent's session first (from the helper's start,
-    each helper gives the sessions that it starts a higher score than the fleet's own
-    services), and SSH and Tailscale, which are not in it, keep the rest, so the server
+    kernel as a rule ends a process of an agent's command first, and then one of a session
+    (from the helper's start, each helper gives them higher scores than the fleet's own
+    services have), and SSH and Tailscale, which are not in it, keep the rest, so the server
     still takes a login. A server that has swap, or a limit of its own, keeps it. The server
     also restarts by itself when it stops: 10 seconds after a kernel panic
     (`/etc/sysctl.d/60-fleet-restart.conf`, `kernel.panic = 10`, where Ubuntu waits forever),

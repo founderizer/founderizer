@@ -39,6 +39,7 @@ import threading
 import time
 
 import fleet
+import hook_clean
 import lifecycle
 import runner_io
 from lifecycle import EFFORT_NAME, MODEL_NAME
@@ -210,6 +211,13 @@ class Runner:
         self.stopping = False
         self.replies = queue.Queue()
         self.pending_input = []
+        # What the system ended of this window for lack of memory, as told. One that starts in a window with such an end
+        # (its session's runner ended before the words were in its thread) tells it, unless a mark says that a session
+        # read it. A runner without the helper's session is a test, or by hand, in another session's window: not its own
+        window, self.told = hook_clean.killed()
+        if self.told and UUID.fullmatch(session or "") and not hook_clean.marked(window, self.told):
+            self.told = 0
+        self.steers = {}                    # {thread: the turn/steer of tell_killed that has no end yet}
         self.next_id = 10
         self.turn_started = None
         self.artifacts = Path(fleet.KIT) / "outputs" / task / "computer-use"
@@ -382,6 +390,43 @@ class Runner:
         self.interrupted = True
         self.request("turn/interrupt", {"threadId": self.thread, "turnId": self.turn})
         self.log.write("cancel", text="turn/interrupt requested")
+
+    def tell_killed(self, params):
+        """A tool call ended (`params` of its item/completed). When the system ended something of this session for lack
+        of memory, the thread of that call reads why (hook_clean.KILLED, as a Claude session reads it from that hook):
+        turn/steer puts it beside the result, in the turn that runs. It starts no turn: Codex refuses it once the turn
+        ended, and drops it when a cancel ends the turn before its next request. Then a later call says it.
+
+        One request at a time for each thread: what the system ends while one has no end yet is told by a later call,
+        with all that came until then (steer_ended)."""
+        (window, kills), thread, turn = hook_clean.killed(), params.get("threadId"), params.get("turnId")
+        if not thread or not turn or self.cancelling:
+            return
+        if thread in self.steers and self.steers[thread]["turn"] != turn:
+            self.steer_ended(thread, self.steers[thread]["taken"])      # its turn is over, and nothing else said how
+        if thread in self.steers or kills <= max([self.told, *(steer["kills"] for steer in self.steers.values())]):
+            return
+        try:
+            self.request("turn/steer", {"threadId": thread, "expectedTurnId": turn,
+                                        "input": [{"type": "text", "text": hook_clean.KILLED}]})
+        except OSError:
+            return                          # Codex itself ended: the loop reads what it still said, and then its end
+        self.steers[thread] = {"id": self.next_id, "turn": turn, "window": window, "kills": kills, "taken": False}
+        self.log.write("memory", killed=kills, text="the system ended something of this session: asked by turn/steer")
+
+    def steer_ended(self, thread, told):
+        """The turn/steer of tell_killed in `thread` has its end. told: its words are in the thread, so no call says
+        them again, and no later runner of this window. Else a later call says them."""
+        steer = self.steers.pop(thread)
+        if told:
+            self.told = max(self.told, steer["kills"])
+            hook_clean.mark(steer["window"], steer["kills"])
+        else:
+            self.log.write("memory", text="it did not reach its thread: a later call says it")
+
+    def steer_of(self, name, value):
+        """The thread whose turn/steer without an end has this id or this turn, or None."""
+        return next((thread for thread, steer in self.steers.items() if value and steer[name] == value), None)
 
     def sigint(self, *_):
         """Ctrl-C in the window: a cancel that the loop makes (cancel_now), never a write in the signal handler, which
@@ -596,6 +641,10 @@ class Runner:
                 raise self.failed("Codex turn/start failed: " + reason(message["error"]))
             self.turn = message["result"]["turn"]["id"]
             self.interrupt_turn()           # a cancel that came before the turn's id
+        elif thread := self.steer_of("id", message.get("id")):
+            self.steers[thread]["taken"] = not message.get("error")
+            if message.get("error"):
+                self.steer_ended(thread, False)
         elif method == "turn/started":
             self.turn = params.get("turn", {}).get("id", self.turn)
             self.interrupt_turn()
@@ -617,11 +666,20 @@ class Runner:
                 print(runner_io.pane("Tool " + str(item.get("tool")) + ": " + str(item.get("status"))), flush=True)
                 for path in paths:
                     print("Screenshot: " + path, flush=True)
+            elif item.get("type") == "userMessage" and params.get("threadId") in self.steers \
+                    and json.dumps(hook_clean.KILLED) in json.dumps(item):
+                self.steer_ended(params["threadId"], True)      # it stands in the thread now, however the turn ends
+            if item.get("type") in ("mcpToolCall", "commandExecution", "fileChange"):
+                self.tell_killed(params)
         elif method == "turn/completed":
             self.turn = None
             self.turn_started = None
             turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
             self.log.write("result", status=turn.get("status"), text=reason(turn.get("error")) or None)
+            thread = self.steer_of("turn", turn.get("id"))
+            if thread and (turn.get("status") != "completed" or self.steers[thread]["taken"]):
+                # without the answer to its request yet, a turn that completed waits for it: it can be a refusal
+                self.steer_ended(thread, turn.get("status") == "completed")
             self.state.count("turns")
             if self.cancelling:
                 self.cancelling = self.interrupted = False

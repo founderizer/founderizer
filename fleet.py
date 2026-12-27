@@ -515,10 +515,28 @@ def windows(session, *, checked=False):
 # Ubuntu 24.04 and systemd 255, 17 November 2026), so the one memory limit of all users' processes
 # (hubsetup.harden_memory) ends the largest process of the group, whichever it is: on a hub's own server that can be
 # the hub, which then starts again in a group that is still full. Each window is a child of its tmux server and takes
-# the server's score, so the helper raises the server's. The checks of a release (1000) still go first, and the
-# fleet's own services, the helper among them, keep theirs. A raise needs no right.
+# the server's score, so the helper raises the server's. The checks of a release (1000) still go first, together with
+# a session's commands (COMMAND_OOM_SCORE), and the fleet's own services, the helper among them, keep theirs. A raise
+# needs no right.
 SESSION_OOM_SCORE = 500
 OOM_SCORE_FILE = "/proc/{pid}/oom_score_adj"
+
+
+def score_of(pid):
+    """The memory score of process `pid`. OSError when it ended, hides itself from /proc or is another user's, or where
+    the system has no such file (a Mac)."""
+    with open(OOM_SCORE_FILE.format(pid=pid)) as f:
+        return int(f.read())
+
+
+def raise_score(pid, score, known=None):
+    """Give process `pid` the memory score `score`. A higher one stays, and a raise needs no right. OSError as score_of.
+    known: what process_of said of the process that is meant. The system gives the number of one that ended to a later
+    one, which gets nothing here: it is another one by then, or the open file is still that of the one that ended."""
+    with open(OOM_SCORE_FILE.format(pid=pid), "r+") as f:
+        if int(f.read()) < score and (known is None or process_of(pid) == known):
+            f.seek(0)
+            f.write(f"{score}\n")
 
 
 def score_server(session):
@@ -530,24 +548,104 @@ def score_server(session):
     if r.returncode != 0 or not pid.isdigit():
         return
     server_answered(pid)
-    path = OOM_SCORE_FILE.format(pid=pid)
-    try:
-        with open(path) as f:
-            if int(f.read()) >= SESSION_OOM_SCORE:
-                return
-        with open(path, "w") as f:
-            f.write(str(SESSION_OOM_SCORE))
-    except (OSError, ValueError):
-        pass
+    with contextlib.suppress(OSError, ValueError):
+        raise_score(pid, SESSION_OOM_SCORE)
+
+
+# **When memory runs out, a session's commands go first, as a rule.** All that a session starts has its score, and of
+# equal scores the system ends the largest process. So a command of many small processes (a test runner, a build)
+# outlived the agent programs beside it, and each of those took its session with it: a lack of memory ended 33 sessions
+# from 12 to 22 December 2026, and by the kernel's own lists 22 of them would have gone on with COMMAND_OOM_SCORE. Those
+# 500 more count as much as half of the memory and swap of the limit: only a program that holds more than that above the
+# largest process of a command still goes first. (100 more would have kept the same 22; the rest is a reserve for small
+# limits.) When a program or a tool server itself takes the memory, the commands go before it too, also small ones that
+# free little. No limit changes.
+#
+# Who started a process says whether it is a command's, and not its name: the agent's program starts each command in a
+# terminal session of its own (setsid), and its tool servers and its own helpers in the program's (read on 26 December
+# 2026 with Claude Code 2.1.287 and 2.1.352 and with Codex 0.160.0 and 0.179.0). The fleet's hooks have a session of
+# their own too and keep their score: the end of the clean hook stops the turn, and a permission hook waits for a
+# decision. The fleet's tool servers (tool_proxy.py) would keep theirs too, if a later version starts them so. The
+# programs of the other runners were not read, so nothing changes there.
+COMMAND_OOM_SCORE = 1000
+COMMAND_RUNNERS = ("claude_runner.py", "screen_runner.py")
+# so many looks at a new process: some run their own program, or lower their score, only a moment after their start
+COMMAND_LOOKS = 25
+# and after that one look in so many at all of a window (10 seconds): one can run another program, or lower its score,
+# at any time, and one that nobody could judge at its start can show itself later
+COMMAND_AGAIN = 50
+
+
+def fleets_own(words):
+    """True when a command line (`words`) is a hook or a tool server of the fleet's, or a helper of the program's own
+    (RUNTIME_HELPERS). The program that it runs says so, and the script in the script's place: a command that has such
+    a name anywhere else in its words is a command.
+
+    Claude Code gives a hook to a shell as one text after "-c", and the shell can give its place to the hook's Python.
+    So one text counts by its first program: a command that itself runs such a script first looks as the fleet's."""
+    if os.path.basename(words[0]).startswith(RUNTIME_HELPERS):
+        return True
+    if len(words) == 3 and words[1] == "-c" and os.path.basename(words[0]) in ("sh", "dash", "bash"):
+        text = words[2]
+        if text.startswith("printf ") and text in compaction_commands():
+            return True
+        # read word by word, and only as far as it is asked: a command's text can be long
+        words = shlex.shlex(text.removeprefix("out=$("), posix=True)        # clean_hook keeps the answer in `out`
+        words.whitespace_split, words.commenters = True, ""
+    words = iter(words)
+    with contextlib.suppress(ValueError):       # a quote without an end
+        if not os.path.basename(next(words, "")).startswith("python"):
+            return False
+        for word in words:
+            if word in ("-X", "-W"):
+                next(words, "")
+            elif word == "-c" and "hook_clean.main()" not in next(words, "") or word == "-m":
+                return False
+            elif not word.startswith("-"):
+                folder, name = os.path.split(word)
+                return folder == KIT and (name in ("hook_clean.py", "hook_hosts.py", "tool_proxy.py")
+                                          or name == "fleet.py" and next(words, "") == "hook")
+    return False
+
+
+def is_command(pid, server, window):
+    """True when process `pid` belongs to a command that the agent's program of its window started, or was left by one.
+    False when it is the window's own: its runner, the program, their tool servers with all that those start, and the
+    fleet's hooks. None when that cannot be said, or not yet. server: the tmux server, which started the runner.
+    window: process_of each process of the window.
+
+    What a tool server started through a process that ended (a daemon) looks as what a command left, and is taken for
+    it."""
+    way, seen = [], {}                  # the first process of each terminal session, from this one's up to the runner's
+    while pid != server:
+        if pid in seen:
+            return None                 # no way up: a number went to another process between two reads
+        seen[pid] = known = window[pid] if pid in window else process_of(pid)   # not in it: it went to another group
+        if not known:
+            return None if pid in window else True      # it hides itself from /proc; or what started this one ended
+        parent, first, _ = known
+        if first == pid:
+            way.append(pid)
+        pid = parent if first == pid else first
+    if len(way) < 3:
+        return False                    # the runner's session, or the program's
+    first, program, _ = way[-3:]
+    if seen[first][0] != program:
+        return False                    # a tool server started it
+    words = words_of(first)
+    if words in ([], words_of(program)):
+        return None                     # it does not run its own program yet, and that can be a hook
+    return not fleets_own(words)
 
 
 # **A command that the system ends for lack of memory ends alone, and its session goes on.** tmux (since 3.4) gives each
 # window a scope of its own in the user's systemd: tmux-spawn-<uuid>.scope. By systemd's default (OOMPolicy=stop) the
 # end of one process for lack of memory ends its whole scope: a test that took too much memory ended the agent's program
 # beside it, and the task started again (20 windows of 14 tasks from 12 to 22 December 2026). With WINDOW_RULE the
-# session goes on and reads how its command ended. The limits are the kernel's and stay as they are, and so does its
-# choice: the largest process of all that share the full limit, in whichever window it runs. What is left of a window
-# whose own program ended is then the helper's to end (Helper.sweep_killed).
+# session goes on and reads how its command ended. The limits are the kernel's and stay as they are. Of all processes
+# that share the full limit, in whichever window they run, it ends the largest one, and a command's before a session's
+# (COMMAND_OOM_SCORE). What is left of a window whose own program ended is then the helper's to end
+# (Helper.sweep_killed).
 #
 # The rule is one drop-in for each unit whose name begins with "tmux-spawn-", in the runtime folder of this user's
 # systemd: nothing of it is in a home, and the next start of the server clears it. Before that it goes together with the
@@ -565,6 +663,7 @@ WINDOW_RULE_AGAIN = 10  # seconds between two tries of a rule that systemd did n
 WINDOW_SCOPES = ("*.slice/*.slice/tmux-spawn-*.scope", "*.slice/tmux-spawn-*.scope", "tmux-spawn-*.scope")
 WINDOWS_EVERY = 1       # seconds between two looks for new windows (learn_windows)
 KILLED_EVERY = 0.2      # seconds between two looks for what is left (Helper.keep_looking)
+LOOK_FAILS = 50         # so many looks that fail in a row are more than a window that ends: the helper says it
 LEFT_GRACE = 5          # seconds between the SIGTERM and the SIGKILL to what is left, as in end_processes
 PINS_AT_ONCE = 200      # processes that signal_scope holds open at a time: a program may often open 1,024 files only
 
@@ -638,25 +737,42 @@ def set_window_rule(has_code, again):
         return has, False
 
 
-def stat_field(pid, field):
-    """One number of the kernel's line on process `pid` (`field` as in proc_pid_stat(5), from 4 on). None when the
-    process ended, or is not this user's to see (hidepid); each other failure to read it raises OSError."""
+def stat_fields(pid, *fields):
+    """Numbers of the kernel's line on process `pid`, of one read (`fields` as in proc_pid_stat(5), from 4 on). None
+    when the process ended, or is not this user's to see (hidepid); each other failure to read it raises OSError."""
     try:
         with open(os.path.join(PROC, str(pid), "stat"), "rb") as f:
-            return int(f.read().rpartition(b")")[2].split()[field - 3])     # the name before ")" can hold spaces
+            line = f.read().rpartition(b")")[2].split()         # the name before ")" can hold spaces
     except (FileNotFoundError, ProcessLookupError):
         return None
+    return tuple(int(line[field - 3]) for field in fields)
 
 
 def parent_of(pid):
-    """The pid of the parent of process `pid`, or None (stat_field)."""
-    return stat_field(pid, 4)
+    """The pid of the parent of process `pid`, or None (stat_fields)."""
+    return (stat_fields(pid, 4) or (None,))[0]
 
 
 def start_of(pid):
-    """When process `pid` started, in the kernel's ticks, or None (stat_field): a later one with its number has
+    """When process `pid` started, in the kernel's ticks, or None (stat_fields): a later one with its number has
     another."""
-    return stat_field(pid, 22)
+    return (stat_fields(pid, 22) or (None,))[0]
+
+
+def process_of(pid):
+    """(the pid of its parent, the pid of the first process of its terminal session, when it started) of process `pid`,
+    or None (stat_fields)."""
+    return stat_fields(pid, 4, 6, 22)
+
+
+def words_of(pid):
+    """The words of the command line of process `pid`. [] when the process ended or gives none."""
+    try:
+        with open(os.path.join(PROC, str(pid), "cmdline"), "rb") as f:
+            line = f.read().rstrip(b"\0").decode("utf-8", "replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return []
+    return line.split("\0") if line else []
 
 
 def own_server():
@@ -683,8 +799,11 @@ def scope_pids(folder):
     """The processes in the scope `folder`, by the kernel's own list: one that hides itself from /proc is in it, and so
     is one in a group in the scope. Each is in it once, also one that moved to another group while the lists were read.
     Raises OSError or ValueError when it cannot be read."""
-    pids = {}
-    for name in glob.glob(os.path.join(folder, "**", "cgroup.procs"), recursive=True):
+    pids, lists = {}, [os.path.join(folder, "cgroup.procs")]
+    # 2 links, its own and its parent's, say that no group is in it: the search for those is most of the time of a look
+    if not os.path.isdir(folder) or os.stat(folder).st_nlink != 2:
+        lists = glob.glob(os.path.join(folder, "**", "cgroup.procs"), recursive=True)
+    for name in lists:
         with open(name, encoding="ascii") as f:
             pids.update((int(pid), None) for pid in f.read().split() if pid != "0")     # 0: one that has no pid here
     return list(pids)
@@ -1434,6 +1553,12 @@ def compaction_hooks(line=None):
             "SessionStart": [{"matcher": "compact", "hooks": [say(line or COMPACTED_LINE)]}]}
 
 
+def compaction_commands():
+    """The command of each hook of compaction_hooks, for a task's session and for the manager's."""
+    return {hook["command"] for line in (None, MANAGER_COMPACTED_LINE)
+            for entries in compaction_hooks(line).values() for entry in entries for hook in entry["hooks"]}
+
+
 def stage_hook(agent, task):
     """The PreToolUse entry of a task session that stages its outputs folder on the hub just before its deliver_result
     (`fleet.py hook stage`, Helper.preupload_outputs). It prints nothing and always exits 0, so it never stops or
@@ -1444,9 +1569,10 @@ def stage_hook(agent, task):
 
 
 def clean_hook():
-    """The synchronous PostToolUse entry that removes hidden characters from what a tool read (hook_clean.py). A
-    synchronous hook, because an async one cannot change the output; a program of its own with python3 -S, because it
-    runs at each such call and fleet.py compiles 8,000 lines at each start."""
+    """The synchronous PostToolUse entry that removes hidden characters from what a tool read, and that says why a
+    command is gone when the system ended it for lack of memory (hook_clean.py). A synchronous hook, because an async
+    one cannot change the output; a program of its own with python3 -S, because it runs at each such call and fleet.py
+    compiles 8,000 lines at each start."""
     # Arm an OS timer before loading the checkout's code. A stuck filter dies
     # before Claude's hook deadline. Publish its output only on success.
     launch = ("import os,signal,sys;signal.signal(signal.SIGALRM,signal.SIG_DFL);signal.alarm(5);"
@@ -12267,9 +12393,10 @@ class Helper:
             and hasattr(signal, "pidfd_send_signal") and self.own_user()
 
     def guard_windows(self):
-        """WINDOW_RULE, and the two threads that keep it (sweep_rule) and that end what is then left of a window
-        (sweep_killed): two, because systemd's answer can take long while the memory is short. The rule is here too
-        only what the checkout's code says (rule_in_checkout): that code can be older by now than this helper's own."""
+        """WINDOW_RULE, and the three threads that keep it (sweep_rule), that end what is then left of a window
+        (sweep_killed) and that let a command go before a session (sweep_commands): three, because systemd's answer
+        and the read of a program's words can take long while the memory is short. The rule is here too only what the
+        checkout's code says (rule_in_checkout): that code can be older by now than this helper's own."""
         if not self.own_windows():
             return
         self.rule_unread = not set_window_rule(self.rule_in_checkout, True)[1]
@@ -12277,16 +12404,25 @@ class Helper:
         if self.rule_unread:
             self.say("systemd did not read the rule for a lack of memory: until a later try works, a command that the "
                      "system ends for it can still end its whole session")
-        for name, look in (("killed-windows", self.sweep_killed), ("window-rule", self.sweep_rule)):
+        for name, look in (("killed-windows", self.sweep_killed), ("window-rule", self.sweep_rule),
+                           ("command-scores", self.sweep_commands)):
             threading.Thread(target=self.keep_looking, args=(look,), name=name, daemon=True).start()
 
     def keep_looking(self, look):
         """A thread that runs `look` every KILLED_EVERY seconds for the life of the helper. Not in the helper's loop,
-        whose step can take minutes: what is left of a window keeps the memory that was short."""
+        whose step can take minutes: what is left of a window keeps the memory that was short, and a new command takes
+        it in seconds. The look after one that failed tries again; LOOK_FAILS in a row are said once."""
+        failed, said = 0, False
         while True:
             time.sleep(KILLED_EVERY)
-            with contextlib.suppress(Exception):        # the next look tries again
+            try:
                 look()
+                failed = 0
+            except Exception as e:
+                failed += 1
+                if failed >= LOOK_FAILS and not said:
+                    said = True
+                    self.say(f"{getattr(look, '__name__', look)}: each look fails now: {e!r}. It is tried again")
 
     def sweep_killed(self):
         """**Nothing is left of a window whose own program ended, once the system ended something in it for lack of
@@ -12335,6 +12471,49 @@ class Helper:
                     told[folder] = now
                     self.say(f"{os.path.basename(folder)}: the system ended a process in it for lack of memory, and "
                              f"its session is over: what is left in it is ended (processes: {count})")
+
+    def sweep_commands(self):
+        """**When memory runs out, a command goes first, as a rule** (COMMAND_OOM_SCORE). Each process of a command
+        gets that score at the first look that knows it as one (is_command), as a rule at most KILLED_EVERY seconds
+        after its start, and what it starts from then on has it at once. No other process changes. When no window has a
+        new process, this reads the list of each window and no more, and one look in COMMAND_AGAIN reads each process of
+        a window again, not of all windows in the same look. Only in the windows that are surely this helper's
+        (learn_windows, which knows a new one within a second), and for no process that leaves its window (systemd-run,
+        a container). A window that cannot be read stops no other one, and then the look fails (keep_looking)."""
+        server, failed = own_server(), None
+        self.looked = self.__dict__.get("looked", 0) + 1
+        before, self.command_looks = self.__dict__.get("command_looks", {}), {}
+        for at, folder in enumerate(list(self.__dict__.get("own_scopes", ())) if server else ()):
+            try:
+                self.raise_commands(folder, server, before, (self.looked + at) % COMMAND_AGAIN == 0)
+            except FileNotFoundError:           # it ended meanwhile
+                pass
+            except (OSError, ValueError, IndexError) as e:
+                failed = e
+        if failed:
+            raise failed
+
+    def raise_commands(self, folder, server, before, again):
+        """sweep_commands for the window whose scope is `folder`. before: how many looks each process had. again: this
+        look reads each process of it. Nothing in a window that no child of `server` runs (all of it would look as a
+        command's), or whose program is another runner's.
+
+        The number of a process that ends goes to a later one, which can be the program of another window. So the list
+        is read once more after the processes, and raise_score gets what was read of the one that is meant."""
+        pids, looks, new = scope_pids(folder), self.command_looks, []
+        for pid in pids:
+            looks[pid] = before.get(pid, 0) + 1
+            if again or looks[pid] <= COMMAND_LOOKS:
+                with contextlib.suppress(OSError, ValueError):          # it ended, or hides itself from /proc
+                    if score_of(pid) < COMMAND_OOM_SCORE:
+                        new.append(pid)
+        window = {pid: process_of(pid) for pid in pids} if new and server not in pids else {}
+        runner = [word for pid, known in window.items() if known and known[0] == server for word in words_of(pid)]
+        if any(os.path.basename(word) in COMMAND_RUNNERS for word in runner):
+            for pid in set(new).intersection(scope_pids(folder)):
+                with contextlib.suppress(OSError, ValueError):
+                    if is_command(pid, server, window):
+                        raise_score(pid, COMMAND_OOM_SCORE, window[pid])
 
     def rule_in_checkout(self):
         """True when the checkout's code has WINDOW_RULE now. Raises OSError when it cannot be read."""

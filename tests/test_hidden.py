@@ -636,7 +636,7 @@ class Hook(unittest.TestCase):
     def test_the_hook_program_imports_no_fleet_or_hub(self):
         source = "".join(Path(HERE, name).read_text() for name in ("hook_clean.py", "hidden.py"))
         imported = set(re.findall(r"^import (\w+)|^from (\w+)", source, re.M))
-        self.assertEqual({a or b for a, b in imported}, {"hidden", "json", "sys", "re", "unicodedata"})
+        self.assertEqual({a or b for a, b in imported}, {"hidden", "json", "os", "sys", "re", "unicodedata"})
 
 
 def hook_clean_line(removed, tags):
