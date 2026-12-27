@@ -79,9 +79,8 @@ OLD = {
     "press_fields_missing": "this press did not say what it was shown; open the current question",
     "no_such_need": "Founderizer couldn't find this card in Needs you.",
     "card_changed": "This card has changed. Open it again to see the latest details.",
-    "card_words_from_tool": "AI and other programs can only submit the answer the owner selected on this card. Send "
-                            "any other comments to the agent in a message. The card will stay open for the owner to "
-                            "answer.",
+    "card_words_from_tool": "AI and other programs can only choose from this card's options. Send any other comments "
+                            "to the agent in a message. The card stays open.",
     "steps_newest_app": "This card has more questions. Use the latest version of Founderizer to answer them.",
     # a bind of an outside identity from a hand that is not the owner's own (UI-API.md 1.395)
     "handle_from_tool": "Only the owner can add a person's chat username in Founderizer on their computer. Open "

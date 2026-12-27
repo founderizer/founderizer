@@ -633,7 +633,7 @@ OS_USER_AGAIN_START = 3600 // OS_USER_EVERY
 OS_USER_AGAIN_MOST = 7 * 86400 // OS_USER_EVERY
 OS_USER_HUB_WORDS = "the hub's own user account"    # what a card of the manager's own move names, in any case
 KEYS_ROOTS_TOLD = "keys_roots_told"     # kv: what keys_and_roots_told told the manager of, {"keyless", "fix"}
-HELD_CUT = "held_cut:"              # kv: <task> -> the attempt whose session the hold ended beside the manager
+HELD_CUT = "held_cut:"              # kv: <task> -> the attempt whose loss is not the task's own (session_lost)
 INSTALL_TOLD = "install_told:"      # kv: the end of a moved agent's install job, told to the manager once
 INSTALL_TOLD_FROM = "install_told_from"     # kv: the newest job before the first pass, whose ends nobody waits for
 

@@ -7487,6 +7487,280 @@ class AppUnitAndSettings(AppShape):
                 self.assertIn(words, str(refused.exception))
         self.assertFalse(os.path.lexists(self.tmp + "/etc/systemd/system/shop.service"))
 
+    def problem(self, old, new):
+        self.assertIn(old, UNIT)
+        return ROOT.unit_problem("shop", UNIT.replace(old, new, 1), 8080) or "taken"
+
+    def test_unit_new_refuses_a_blank_that_systemd_does_not_take(self):
+        for blank in ("\u00a0", "\u2003", "\u0085"):
+            for setting in ("User=shop-app", "NoNewPrivileges=true"):
+                with self.subTest(blank=ascii(blank), setting=setting):
+                    number = UNIT[:UNIT.index(setting)].count("\n") + 1
+                    self.assertIn(f"line {number} has the blank U+{ord(blank):04X}",
+                                  self.problem(setting, blank + setting))
+        with self.assertRaisesRegex(ROOT.Refused, "has the blank U\\+00A0"):
+            self.unit(UNIT.replace("User=", "\u00a0User=", 1))
+        self.assertFalse(os.path.lexists(self.tmp + "/etc/systemd/system/shop.service"))
+
+    def test_the_unit_s_blanks_are_systemd_s_for_every_character(self):
+        """Every character that Python's strip or split takes as a blank, but for the space, the tab and the line end, is
+        refused at each place of a line where the check would take it away."""
+        blanks = [c for c in map(chr, range(sys.maxunicode + 1)) if len(f"a{c}b".split()) > 1 or not c.strip()]
+        self.assertLessEqual({" ", "\t", "\n", "\r", "\u00a0", "\u2003", "\u0085"}, set(blanks))
+        taken = {f"U+{ord(c):04X}" for c in blanks if c not in " \t\n"
+                 for old in ("[Service]", "User=shop-app", "NoNewPrivileges=true", "Wants=network-online.target",
+                             "# the sandbox")
+                 for new in (c + old, old + c, old.replace("=", c + "="), old.replace("=", "=" + c))
+                 if new != old and self.problem(old, new) == "taken"}
+        self.assertEqual(sorted(taken), [])
+
+    def test_a_control_character_is_refused_before_a_setting(self):
+        for c in [chr(n) for n in range(32) if chr(n) not in "\t\n"] + ["\x7f"]:
+            for setting in ("User=shop-app", "NoNewPrivileges=true"):
+                with self.subTest(c=ascii(c), setting=setting):
+                    self.assertIn("no control character", self.problem(setting, c + setting))
+
+    def test_spaces_tabs_and_letters_of_every_language_stay_in_a_unit(self):
+        for old, new in (("User=shop-app", " \tUser \t= \tshop-app\t "), ("[Service]", "\t[Service] "),
+                         ("NoNewPrivileges=true", "\tNoNewPrivileges = true "), ("# the sandbox", " \t; caf\u00e9"),
+                         ("Description=shop", "Description=caf\u00e9 \u2013 \u6f22\u5b57 \u20ac")):
+            with self.subTest(new=ascii(new)):
+                self.assertEqual(self.problem(old, new), "taken")
+
+    def folders(self, key, *values):
+        """What the check says about these values of one of the four folder settings, each on a line of its own, in a
+        unit that binds nothing."""
+        cache = UNIT[UNIT.index("CacheDirectory="):UNIT.index("# the sandbox")]
+        return self.problem(cache, "".join(f"{key}={v}\n" for v in values))
+
+    def test_a_folder_of_the_unit_has_a_plain_name(self):
+        for key in ("StateDirectory", "CacheDirectory", "LogsDirectory", "RuntimeDirectory"):
+            for value in ("shop/x:shop-x", "shop/x:shop/y", "shop/x:../y", "shop/x:y/z:ro", "shop/%u", "shop/%%",
+                          "shop/x\\x2ey", "shop/a\"b\"", "shop/'x'", "shop/caf\u00e9", "shop/x,y",
+                          "shop/ok shop/x:y"):
+                with self.subTest(key=key, value=ascii(value)):
+                    self.assertIn(f"{key} is shop or a folder in it, with a plain name", self.folders(key, value))
+        with self.assertRaisesRegex(ROOT.Refused, "RuntimeDirectory is shop or a folder in it, with a plain name"):
+            self.unit(UNIT.replace("UMask=0027", "UMask=0027\nRuntimeDirectory=shop/x:y", 1))
+        self.assertFalse(os.path.lexists(self.tmp + "/etc/systemd/system/shop.service"))
+
+    def test_no_folder_of_a_setting_lies_in_another_one(self):
+        for key in ("StateDirectory", "CacheDirectory", "LogsDirectory", "RuntimeDirectory"):
+            for values in (["shop shop/x"], ["shop/x shop"], ["shop", "shop/x"], ["shop/x", "shop"],
+                           ["shop", "", "shop/x"], ["shop/x/y/z shop/w shop/x"]):
+                with self.subTest(key=key, values=values):
+                    self.assertRegex(self.folders(key, *values), f"^{key} names shop/x.* that holds it")
+        with self.assertRaisesRegex(ROOT.Refused, "CacheDirectory names shop/next and the folder shop that holds it"):
+            self.unit(UNIT.replace("UMask=0027", "UMask=0027\nCacheDirectory=shop", 1))
+        self.assertFalse(os.path.lexists(self.tmp + "/etc/systemd/system/shop.service"))
+
+    def test_a_folder_outside_the_app_s_own_is_refused(self):
+        for value in ("blog", "shop-x", "/shop", "../shop", "shop/..", "shop/../x", "shop/./x", "shop/.", "shop//x",
+                      "shop/", "shop:x", "shop/x blog", "\"shop\""):
+            with self.subTest(value=value):
+                self.assertIn("StateDirectory is shop or a folder in it", self.folders("StateDirectory", value))
+
+    def test_plain_folders_side_by_side_stay_in_a_unit(self):
+        for key in ("StateDirectory", "CacheDirectory", "LogsDirectory", "RuntimeDirectory"):
+            for values in (["shop"], ["shop/next"], ["shop/x shop/x2 shop/x.d"], ["shop/a", "shop/b"], [""],
+                           ["shop/A_b-c.9/.cache"]):
+                with self.subTest(key=key, values=values):
+                    self.assertEqual(self.folders(key, *values), "taken")
+        self.assertEqual(self.problem("UMask=0027", "UMask=0027\nStateDirectory=shop\nRuntimeDirectory=shop"), "taken")
+
+    def way(self, key, value):
+        "unit-new of the app's unit with one more setting; the unit is taken away again when it was installed."
+        said = self.unit(UNIT.replace("UMask=0027", f"UMask=0027\n{key}={value}", 1))
+        os.remove(self.tmp + "/etc/systemd/system/shop.service")
+        return said
+
+    def theirs(self, path):
+        "While this holds, the folder at the path is another account's, as one of the app's own is for root."
+        lstat = os.lstat
+
+        def said(name, **more):
+            held = lstat(name, **more)
+            return os.stat_result((*held[:4], held.st_uid + 1, *held[5:])) if name == self.tmp + path else held
+        return patch.object(ROOT.os, "lstat", said)
+
+    def test_unit_new_refuses_a_link_in_the_middle_of_the_way(self):
+        os.makedirs(self.tmp + "/var/lib/shop")
+        os.makedirs(self.tmp + "/srv/other/y")
+        os.symlink(self.tmp + "/srv/other", self.tmp + "/var/lib/shop/x")
+        for value in ("shop/x/y", "shop/x/new", "shop/x/new/z", "shop/ok shop/x/y"):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    ROOT.Refused,
+                    "/var/lib/shop/x is a link or not root's alone, so StateDirectory names no path in it"):
+                self.way("StateDirectory", value)
+        self.assertFalse(os.path.lexists(self.tmp + "/etc/systemd/system/shop.service"))
+
+    def test_unit_new_refuses_a_middle_folder_that_is_the_app_s(self):
+        for key, top in ROOT.UNIT_DIRS.items():
+            if key == "CacheDirectory":
+                continue                    # the unit of these tests has one of its own, shop/next
+            os.makedirs(self.tmp + f"{top}/shop")
+            for value in ("shop/x", "shop/x/y"):
+                said = f"{top}/shop is a link or not root's alone, so {key} names no path in it"
+                with self.subTest(key=key, value=value), self.theirs(f"{top}/shop"), \
+                        self.assertRaisesRegex(ROOT.Refused, said):
+                    self.way(key, value)
+        os.chmod(self.tmp + "/var/lib/shop", 0o775)         # root's, and another account of its group writes in it
+        with self.assertRaisesRegex(ROOT.Refused, "/var/lib/shop is a link or not root's alone"):
+            self.way("StateDirectory", "shop/x")
+
+    def test_unit_new_refuses_a_link_in_place_of_the_folder_itself(self):
+        os.makedirs(self.tmp + "/var/lib", exist_ok=True)
+        os.makedirs(self.tmp + "/srv/other")
+        os.symlink(self.tmp + "/srv/other", self.tmp + "/var/lib/shop")
+        with self.assertRaisesRegex(ROOT.Refused, "/var/lib/shop of StateDirectory exists and is not shop-app's own"):
+            self.way("StateDirectory", "shop")
+        os.remove(self.tmp + "/var/lib/shop")
+        os.makedirs(self.tmp + "/var/lib/shop")
+        with self.theirs("/var/lib/shop"), self.assertRaisesRegex(
+                ROOT.Refused, "/var/lib/shop of StateDirectory exists and is not shop-app's own"):
+            self.way("StateDirectory", "shop")
+        self.assertIn("is installed", self.way("StateDirectory", "shop"))       # a real folder, and the app's
+        os.symlink("nowhere", self.tmp + "/var/lib/shop/x")
+        with self.assertRaisesRegex(ROOT.Refused, "/var/lib/shop/x of StateDirectory exists and is not shop-app's own"):
+            self.way("StateDirectory", "shop/x")
+
+    def test_a_middle_folder_that_is_missing_is_no_problem(self):
+        for value in ("shop/x", "shop/x/y/z"):
+            with self.subTest(value=value):
+                self.assertIn("is installed", self.way("StateDirectory", value))
+        os.makedirs(self.tmp + "/var/lib/shop")
+        self.assertIn("is installed", self.way("StateDirectory", "shop/x/y/z"))
+
+    def test_a_folder_in_a_root_owned_folder_of_the_app_is_taken(self):
+        os.makedirs(self.tmp + "/var/lib/shop/x")
+        for value in ("shop/x", "shop/y", "shop/x shop/y", "shop/x/z"):
+            with self.subTest(value=value):
+                self.assertIn("is installed", self.way("StateDirectory", value))
+
+    def test_no_second_unit_names_a_folder_of_the_same_app(self):
+        "One app has one unit from unit-new, also before its first start, and no unit names another app's folder."
+        self.unit(UNIT.replace("UMask=0027", "UMask=0027\nStateDirectory=shop", 1))
+        self.assertFalse(os.path.lexists(self.tmp + "/var/lib/shop"))       # installed, and never started
+        with self.assertRaisesRegex(ROOT.Refused, "exists already: unit-new installs a new unit only"):
+            self.way("StateDirectory", "shop/x")
+        for name in ("blog", "shop-x", "sho"):
+            with self.subTest(name=name):
+                text = UNIT.replace("shop", name).replace("UMask=0027", "UMask=0027\nStateDirectory=shop/x", 1)
+                self.assertIn(f"StateDirectory is {name} or a folder in it", ROOT.unit_problem(name, text, 8080))
+        with self.assertRaisesRegex(ROOT.Refused, "an app's name starts with a letter"):
+            ROOT.check_args("unit-new", ["shop/x"])
+
+    def bind(self, *values, more=""):
+        "What the check says about these values of BindPaths, in a unit whose cache folder is shop/next."
+        return self.problem("BindPaths=/var/cache/shop/next:/var/www/shop/current/.next/cache\n",
+                            more + "".join(f"BindPaths={v}\n" for v in values))
+
+    def test_a_bind_has_plain_names(self):
+        for value in ("/var/lib/shop/%u", "/var/lib/shop/%%", "\"/var/lib/shop/x\"", "/var/lib/shop/'x'",
+                      "/var/lib/shop/x\\x2ey", "/var/lib/shop/x:/var/www/shop/current/%i",
+                      "/var/lib/shop/x:/var/www/shop/current/\"x\"", "/var/lib/shop/x,y", "/var/lib/shop/caf\u00e9",
+                      "/var/lib/shop/x:/run/shop/x:\"rbind\"", "--/var/lib/shop/x", "/var/lib/shop/x:",
+                      "/var/lib/shop/ok /var/lib/shop/%u"):
+            with self.subTest(value=ascii(value)):
+                self.assertIn("BindPaths binds folders of the app only, with a plain name", self.bind(value))
+
+    def test_a_bind_names_no_path_in_a_folder_that_the_unit_gives_to_the_app(self):
+        for value, holder in (("/var/cache/shop/next/x", "/var/cache/shop/next"),
+                              ("-/var/cache/shop/next/x/y:/run/shop/x", "/var/cache/shop/next"),
+                              ("/var/www/shop/shared:/var/cache/shop/next/x", "/var/cache/shop/next"),
+                              ("/var/lib/shop/x", "/var/lib/shop"),
+                              ("/var/lib/shop /var/lib/shop/x:/run/shop/x", "/var/lib/shop")):
+            for key in ("BindPaths", "BindReadOnlyPaths"):
+                with self.subTest(value=value, key=key):
+                    said = self.bind(more=f"StateDirectory=shop\n{key}={value}\n")
+                    self.assertRegex(said, f"^{key} names /.*, a path in {holder}, which is the app's own")
+        self.assertIn("BindPaths names /var/cache/shop/next, a path in /var/cache/shop, which is the app's own",
+                      self.problem("CacheDirectory=shop/next", "CacheDirectory=shop"))
+
+    def test_a_bind_s_way_is_root_s(self):
+        os.makedirs(self.tmp + "/var/lib/shop")
+        os.makedirs(self.tmp + "/srv/other/y")
+        os.symlink(self.tmp + "/srv/other", self.tmp + "/var/lib/shop/x")
+        for value in ("/var/lib/shop/x/y", "/var/lib/shop/x/y:/run/shop/y", "/var/www/shop/shared:/var/lib/shop/x/new"):
+            for key in ("BindPaths", "BindReadOnlyPaths"):
+                with self.subTest(value=value, key=key), self.assertRaisesRegex(
+                        ROOT.Refused, f"/var/lib/shop/x is a link or not root's alone, so {key} names no path in it"):
+                    self.way(key, value)
+        for value in ("/var/www/shop/shared:/var/lib/shop/x", "/var/lib/shop/x:/run/shop/x"):
+            for key in ("BindPaths", "BindReadOnlyPaths"):          # the link as the target, and as the source
+                with self.subTest(value=value, key=key), self.assertRaisesRegex(
+                        ROOT.Refused, f"/var/lib/shop/x of {key} is a link: name the folder itself"):
+                    self.way(key, value)
+        with self.theirs("/var/lib/shop"), self.assertRaisesRegex(
+                ROOT.Refused, "/var/lib/shop is a link or not root's alone, so BindPaths names no path in it"):
+            self.way("BindPaths", "/var/lib/shop/z:/run/shop/z")
+        way = "-/var/lib/shop/z:/run/shop/z"             # a source that may be missing goes the same way
+        self.assertIn("is installed", self.way("BindPaths", way))
+        with self.theirs("/var/lib/shop"), self.assertRaisesRegex(
+                ROOT.Refused, "/var/lib/shop is a link or not root's alone, so BindPaths names no path in it"):
+            self.way("BindPaths", way)
+
+    def test_no_bind_lies_in_the_target_of_another(self):
+        release, next_cache = "/var/www/shop/current/public", "/var/cache/shop/next"
+        cases = [("/var/lib/shop/a:/run/shop/x", "/var/lib/shop/b:/run/shop/x/y"),
+                 (f"/var/lib/shop/uploads:{release}/files", f"/var/lib/shop/avatars:{release}/files/avatars"),
+                 (f"-{next_cache}:{release}/files:rbind", f"-/var/lib/shop/a:{release}/files/a/b/c:norbind"),
+                 ("/var/www/shop/shared", "/var/lib/shop/a:/var/www/shop/shared/a"),        # a bind onto itself
+                 (f"{next_cache}:/var/www/shop", f"/var/lib/shop/a:{release}")]
+        for outer, inner in cases:
+            target, path = [v.removeprefix("-").split(":")[:2][-1] for v in (outer, inner)]
+            said = (f"{path}, a path in {target}, which a bind fills: put the two side by side, like {target}/a and "
+                    f"{target}/b")
+            for one, two in [(a, b) for a in ROOT.UNIT_BINDS for b in ROOT.UNIT_BINDS]:
+                for text in (f"{one}={outer}\n{two}={inner}\n", f"{two}={inner}\n{one}={outer}\n"):
+                    with self.subTest(text=text):
+                        self.assertEqual(self.bind(more=text), f"{two} names {said}")
+            with self.subTest(outer=outer, lines="one"):
+                self.assertEqual(self.bind(f"{outer} {inner}"), f"BindPaths names {said}")
+
+    def test_no_folder_of_the_unit_lies_in_the_target_of_a_bind(self):
+        for key, top in ROOT.UNIT_DIRS.items():
+            if key == "CacheDirectory":
+                continue                    # the unit of these tests has one of its own, shop/next
+            for bind in ROOT.UNIT_BINDS:
+                with self.subTest(key=key, bind=bind):
+                    self.assertEqual(
+                        self.bind(more=f"{key}=shop/x\n{bind}=/var/cache/shop/next:{top}/shop\n"),
+                        f"{key} names {top}/shop/x, a path in {top}/shop, which a bind fills: put the two side by side, "
+                        f"like {top}/shop/a and {top}/shop/b")
+
+    def test_targets_side_by_side_stay_in_a_unit(self):
+        files = "/var/www/shop/current/public/files"
+        for value in (f"/var/lib/shop/uploads:{files}/a /var/lib/shop/avatars:{files}/b",
+                      f"/var/lib/shop/uploads:{files} /var/lib/shop/avatars:{files}-avatars",
+                      "/var/lib/shop/a:/run/shop/x /var/lib/shop/a/b:/run/shop/y",       # one source in another
+                      "/var/cache/shop/next:/var/lib/shop/a /var/www/shop/shared/releases:/run/shop/previous"):
+            with self.subTest(value=value):
+                self.assertEqual(self.bind(value), "taken")
+                self.assertEqual(self.bind(value, more="LogsDirectory=shop/x\nRuntimeDirectory=shop/z\n"), "taken")
+
+    def test_a_bind_names_a_release_by_current(self):
+        for path in ("releases", "releases/one/public", "previous", "previous/public"):
+            for value in (f"/var/www/shop/{path}:/run/shop/x", f"/var/lib/shop/x:/var/www/shop/{path}"):
+                for key in ROOT.UNIT_BINDS:
+                    with self.subTest(value=value, key=key):
+                        self.assertEqual(self.bind(more=f"{key}={value}\n"),
+                                         f"{key} names /var/www/shop/{path}: name the release that runs, by "
+                                         "/var/www/shop/current")
+
+    def test_binds_of_whole_folders_and_of_the_release_stay_in_a_unit(self):
+        for values in (["/var/cache/shop/next:/var/www/shop/current/.next/cache"], ["/var/cache/shop/next"],
+                       ["-/var/cache/shop/next:/var/www/shop/current/.next/cache:rbind"], [""],
+                       ["/var/lib/shop/x:/run/shop/x:norbind /var/www/shop/shared"],
+                       ["/var/cache/shop/next2:/run/shop/A_b-c.9"]):
+            with self.subTest(values=values):
+                self.assertEqual(self.bind(*values), "taken")
+        # a unit that comes again after a release: `current` is a link of root's own
+        os.makedirs(self.tmp + "/var/www/shop/releases/one/.next/cache")
+        os.symlink("releases/one", self.tmp + "/var/www/shop/current")
+        os.makedirs(self.tmp + "/var/cache/shop/next")
+        self.assertIn("is installed", self.unit())
+
     def test_unit_new_refuses_without_the_app_its_bytes_or_a_free_name(self):
         with self.assertRaisesRegex(ROOT.Refused, "blog is no app of this host"):
             self.call("unit-new", "blog", data=UNIT.encode(), sha256=hashlib.sha256(UNIT.encode()).hexdigest())

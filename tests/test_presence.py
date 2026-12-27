@@ -1339,9 +1339,9 @@ class Losses(test_runtime.Runtime):
         self.assertEqual(self.attempt(soon), 2)
 
     def test_a_parked_task_with_a_message_waits_for_what_makes_any_lost_session_wait(self):
-        """With a message to read and no session, a parked task is judged as one that is not parked: its own open
-        question holds it as it holds any task whose session is gone, and so does a usage limit. It starts when
-        nothing holds it any more."""
+        """With a message to read and no session, a parked task is judged as one that is not parked: a usage limit
+        holds it as it holds any task whose session is gone. It starts when nothing holds it any more. Its own open
+        question is no such hold: until 23 December 2026 it was one, and the message waited for the answer too."""
         tid = self.task()
         self.started(tid)
         self.alive("studio", f"T-{tid}")
@@ -1353,9 +1353,6 @@ class Losses(test_runtime.Runtime):
 
         def row():
             return hub.q1("SELECT attempt, restarts, live_path FROM tasks WHERE id=?", (tid,))
-        hub.liveness(hub.now())
-        self.assertEqual((row()["attempt"], row()["live_path"]), (1, f"waiting for the answer to Q-{qid}"))
-        hub.q("UPDATE questions SET answer='eu', answered=? WHERE id=?", (hub.now(), qid))
         limit = hub.ins("INSERT INTO agent_limits(agent,since,until,reset_known) VALUES('studio',?,?,1)",
                         (hub.now(), hub.now() + 600))
         hub.liveness(hub.now())
@@ -1364,6 +1361,7 @@ class Losses(test_runtime.Runtime):
         hub.q("UPDATE agent_limits SET ended=? WHERE id=?", (hub.now(), limit))
         hub.liveness(hub.now())
         self.assertEqual((row()["attempt"], row()["restarts"]), (2, 0))
+        self.assertIsNone(hub.q1("SELECT answer FROM questions WHERE id=?", (qid,))["answer"])
 
     def test_a_lost_session_that_left_something_restarts_and_counts_nothing(self):
         tid = self.task()

@@ -4836,6 +4836,7 @@ CIRCLE_CHAIN_SAYS = (" A chain is often one reading of the cause, tried once mor
                      "causes that exclude each other, each tested against the data (rules/manager.md).")
 CIRCLE_RESTARTS = 2             # counted losses in a row of one task: its automatic restarts stopped (plan C6)
 CIRCLE_REFUSALS = 5             # identical refusals inside one task
+CIRCLE_NARROW = 256             # open tasks, and refused calls of theirs, that refused_again still reads task by task
 CIRCLE_SHOWN = 10
 
 
@@ -4851,6 +4852,38 @@ def circle_chain(t):
         seen.add(p["id"])
         nxt = p["follows"]
     return chain
+
+
+def refused_again():
+    """The rows of section 4 of circles(): each group of CIRCLE_REFUSALS or more refused calls of one task, one agent
+    and one tool whose words begin the same. A group of a task that ended can be among them: the caller asks for the
+    open task again.
+
+    Only an open task's refusals are said, and most refused calls are of tasks that ended. So with at most
+    CIRCLE_NARROW open tasks that have at most CIRCLE_NARROW refused calls together, it reads the calls of those tasks
+    alone (the index call_task_ok), and with no open task none. In every other case the full statement decides, as it
+    did for all of them before. It decides too where the short read could say it otherwise: a group whose words differ
+    after their first HISTORY_DETAIL characters, of which SQLite shows any one, and two groups of one task, whose order
+    ORDER BY task leaves open. Then nothing of the short read is used.
+
+    Its statements are of one moment: the timers' pass holds LOCK for the whole check (tick_slice), and a read of the
+    state has its own moment (q)."""
+    full = ("SELECT task, agent, name, detail, COUNT(*) n FROM calls WHERE ok=0 AND task IS NOT NULL AND "
+            f"scope_person IS NULL AND {CALLS_NOT_ANSWER} GROUP BY task, agent, name, SUBSTR(detail,1,?) HAVING "
+            "n>=? ORDER BY task", (HISTORY_DETAIL, CIRCLE_REFUSALS))
+    ids = [r["id"] for r in q(f"SELECT id FROM tasks WHERE {OPEN_TASK} LIMIT {CIRCLE_NARROW + 1}")]
+    if not ids:
+        return []
+    of_open = f"task IN ({','.join('?' * len(ids))})"
+    if len(ids) > CIRCLE_NARROW or \
+            q1(f"SELECT 1 FROM calls WHERE {of_open} AND ok=0 LIMIT 1 OFFSET {CIRCLE_NARROW}", ids):
+        return q(*full)
+    rows = q("SELECT task, agent, name, detail, COUNT(*) n, MIN(detail) IS MAX(detail) AS uniform FROM calls WHERE "
+             f"ok=0 AND task IS NOT NULL AND scope_person IS NULL AND {of_open} AND {CALLS_NOT_ANSWER} GROUP BY task, "
+             "agent, name, SUBSTR(detail,1,?) HAVING n>=? ORDER BY task", (*ids, HISTORY_DETAIL, CIRCLE_REFUSALS))
+    if not all(r["uniform"] for r in rows) or len({r["task"] for r in rows}) < len(rows):
+        return q(*full)
+    return rows
 
 
 def circles(t0):
@@ -4893,9 +4926,7 @@ def circles(t0):
                       f"still {t['state']}: {clip(t['title'], 100)}"))
     # 4. one session asking for the same refused thing
     # (and no call with a mark: a locked window's, also of a task that a widening gave back)
-    for r in q("SELECT task, agent, name, detail, COUNT(*) n FROM calls WHERE ok=0 AND task IS NOT NULL AND "
-               f"scope_person IS NULL AND {CALLS_NOT_ANSWER} GROUP BY task, agent, name, SUBSTR(detail,1,?) HAVING "
-               "n>=? ORDER BY task", (HISTORY_DETAIL, CIRCLE_REFUSALS)):       # nor an answer task's (B5's way up)
+    for r in refused_again():       # nor an answer task's (B5's way up)
         t = q1(f"SELECT * FROM tasks WHERE id=? AND {OPEN_TASK}", (r["task"],))
         if not t or narrowed_from(t, None):
             continue                # the locked window's refusals: their words and its task stay with that pair

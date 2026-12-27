@@ -6356,6 +6356,7 @@ UNIT_MAX = 16 * 1024
 SYSTEM_DIRS = ("/etc", "/var/lib", "/var/cache", "/var/log", "/run", "/opt", "/srv", "/usr/lib", "/usr/share")
 UNIT_DIRS = {"StateDirectory": "/var/lib", "CacheDirectory": "/var/cache", "LogsDirectory": "/var/log",
              "RuntimeDirectory": "/run"}
+UNIT_BINDS = ("BindPaths", "BindReadOnlyPaths")
 UNIT_KEYS = {
     "Unit": {"Description", "Documentation", "After", "Before", "Wants", "Requires", "BindsTo", "PartOf",
              "ConditionPathExists", "ConditionPathIsDirectory", "AssertPathExists", "StartLimitIntervalSec",
@@ -6420,11 +6421,16 @@ def inside(path, roots):
 
 def unit_problem(app, text, port):
     """The first thing that code refuses in an app's unit, or None. systemd reads the same lines: a line that goes on
-    to the next one, a section or a key that is not on the list, and a control character are refused."""
+    to the next one, a section or a key that is not on the list, a control character, and a blank that systemd does
+    not take as one are refused."""
     user, current = f"{app}-app", f"{WWW}/{app}/current"
     env = f"{WWW}/{app}/shared/.env"
     if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", text):
         return "the unit is plain text, with no control character"
+    blank = re.search(r"[^\S \t\n]", text)       # strip() and split() below take more blanks than systemd does
+    if blank:
+        return (f"line {text.count(chr(10), 0, blank.start()) + 1} has the blank U+{ord(blank.group()):04X}: systemd "
+                "takes only spaces and tabs as blanks in a line")
     seen, section = {}, None
     for number, line in enumerate(text.split("\n"), 1):
         s = line.strip()
@@ -6487,14 +6493,31 @@ def unit_problem(app, text, port):
     if not get("WantedBy") or set(" ".join(get("WantedBy")).split()) != {"multi-user.target"}:
         return "the unit is wanted by multi-user.target, and by nothing else"
     for key in UNIT_DIRS:
+        words = " ".join(get(key)).split()
+        for word in words:
+            if not inside(word, [app]) or not re.fullmatch(r"[A-Za-z0-9._/-]+", word):
+                return f"{key} is {app} or a folder in it, with a plain name: letters, digits and . _ -"
+            holder = next((w for w in words if word.startswith(w + "/")), None)
+            if holder:
+                return f"{key} names {word} and the folder {holder} that holds it: name one of the two"
+    for key in UNIT_BINDS:
         for word in " ".join(get(key)).split():
-            if not inside(word, [app]):
-                return f"{key} is {app} or a folder in it"
-    for key in ("BindPaths", "BindReadOnlyPaths"):
-        for word in " ".join(get(key)).split():
-            parts = word.lstrip("-").split(":")
-            if len(parts) > 3 or not all(inside(p, app_roots(app)) for p in parts[:2]):
-                return f"{key} binds folders of the app only: {', '.join(app_roots(app))}"
+            parts = word.removeprefix("-").split(":")
+            if len(parts) > 3 or not re.fullmatch(r"[A-Za-z0-9._:/-]+", word) or \
+                    not all(inside(p, app_roots(app)) for p in parts[:2]):
+                return f"{key} binds folders of the app only, with a plain name: {', '.join(app_roots(app))}"
+            for path in parts[:2]:
+                if inside(path, [f"{WWW}/{app}/releases", f"{WWW}/{app}/previous"]):
+                    return f"{key} names {path}: name the release that runs, by {current}"
+                holder = next((f for _, f in unit_folders(text) if path.startswith(f + "/")), None)
+                if holder:
+                    return f"{key} names {path}, a path in {holder}, which is the app's own: name that folder itself"
+    targets = unit_binds(text, targets=True)        # systemd binds the outer one first, and looks for the inner one in it
+    for key, path in unit_folders(text) + targets:
+        target = next((t for _, t in targets if path.startswith(t + "/")), None)
+        if target:
+            return (f"{key} names {path}, a path in {target}, which a bind fills: put the two side by side, like "
+                    f"{target}/a and {target}/b")
     checks = [("Type", UNIT_TYPES), ("StandardOutput", UNIT_OUTPUT), ("StandardError", UNIT_OUTPUT)]
     for key, allowed in checks:
         if set(get(key)) - set(allowed):
@@ -6505,14 +6528,43 @@ def unit_problem(app, text, port):
     return None
 
 
-def unit_folders(app, text):
+def unit_words(text, keys):
+    "The words of these settings in a unit's text: (key, word) of each."
+    lines = [line.partition("=") for line in text.split("\n")]
+    return [(key.strip(), word) for key, _, value in lines if key.strip() in keys for word in value.split()]
+
+
+def unit_folders(text):
     "The folders that systemd makes for the unit and gives to its user: (key, path) of each."
-    out = []
-    for line in text.split("\n"):
-        key, eq, value = line.strip().partition("=")
-        if eq and key.strip() in UNIT_DIRS:
-            out += [(key.strip(), f"{UNIT_DIRS[key.strip()]}/{w}") for w in value.split()]
-    return out
+    return [(key, f"{UNIT_DIRS[key]}/{word}") for key, word in unit_words(text, UNIT_DIRS)]
+
+
+def unit_binds(text, targets=False):
+    "The paths that the unit's bind lines name, on both sides or as targets only: (key, path) of each."
+    return [(key, path) for key, word in unit_words(text, UNIT_BINDS)
+            for path in word.removeprefix("-").split(":")[:2][-1 if targets else 0:]]
+
+
+def unit_way(app, uid, text):
+    """Refused, unless each path that the unit names for systemd to make or to bind is a real one: every folder above
+    it that is there, from the app's own one down, is a folder and root's alone. The last one is the app's own folder for
+    a folder setting, and a real folder or file, never a link, for a bind."""
+    for key, path in unit_folders(text) + unit_binds(text):
+        if inside(path, [f"{WWW}/{app}/current"]):
+            continue        # root's own link to the release that runs, and a release holds no link before the first bind
+        top = next(r for r in app_roots(app) if inside(path, [r]))
+        names = path[len(top) + 1:].split("/") if path != top else []
+        for i in range(len(names)):
+            above = "/".join([top, *names[:i]])
+            if os.path.lexists(P(above)):
+                roots_alone(above, stat.S_ISDIR, f"{key} names no path in it")
+        with contextlib.suppress(FileNotFoundError):
+            held = os.lstat(P(path))
+            if key in UNIT_DIRS and not (stat.S_ISDIR(held.st_mode) and held.st_uid == uid):
+                raise Refused(f"{path} of {key} exists and is not {app}-app's own folder: systemd would give it to "
+                              "the app")
+            if stat.S_ISLNK(held.st_mode):
+                raise Refused(f"{path} of {key} is a link: name the folder itself")
 
 
 @form("unit-new", kind="own", help="an app's systemd unit, /etc/systemd/system/<app>.service, installed and "
@@ -6543,10 +6595,7 @@ def do_unit_new(req, data):
              if os.path.lexists(P(p))]
     if taken or unit_known(unit):
         raise Refused(f"{', '.join(taken) or unit} exists already: unit-new installs a new unit only")
-    for key, path in unit_folders(app, text):
-        with contextlib.suppress(FileNotFoundError):
-            if os.lstat(P(path)).st_uid != uid:
-                raise Refused(f"{path} of {key} exists and is not {app}-app's: systemd would give it to the app")
+    unit_way(app, uid, text)
     replace(n["unit"], data, 0o644)
     try:
         checked(systemctl("daemon-reload"), None)

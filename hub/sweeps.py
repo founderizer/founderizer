@@ -1394,8 +1394,21 @@ def liveness(t0):
             if os_user_beside_manager(owner) and kv_get(HELD_CUT + str(tid)) != str(t["attempt"]):
                 kv_set(HELD_CUT + str(tid), str(t["attempt"]))
             continue
-        if not is_conversation_task(t) and sign_in_restart_due(t) and not parked(tid) and \
-                fresh_refusal(t, t["attempt"]) is None:
+        signed_in = not is_conversation_task(t) and sign_in_restart_due(t) and not parked(tid) and \
+            fresh_refusal(t, t["attempt"]) is None
+        # A session that started only for a message, while its task still waits for an answer, has nothing to go on
+        # with after the sign-in (23 December 2026). So it counts below as one whose window is gone, also while that
+        # window stands: its message, if no session read it, starts another one for the message alone, and else the
+        # task waits on for the answer. But a reminder that came to it is work to go on with, read or not: the hub is
+        # done with it (reminder_sweep), so no later start brings it. Not one that came in its place for more than a
+        # cold start (work_attempt): its start told it to go on with the task, so it can be in the middle of the work.
+        idle = signed_in and work_attempt(tid, t["attempt"]) < t["attempt"] and q1(
+            "SELECT reason FROM attempts WHERE task=? AND reason<>? ORDER BY attempt DESC LIMIT 1",
+            (tid, FRESH_REASON))["reason"] == PARK_MESSAGE and bool(secret_wait(tid) or q1(
+            "SELECT 1 FROM questions WHERE task=? AND answer IS NULL AND assumed IS NULL", (tid,))) and not q1(
+            "SELECT 1 FROM events WHERE agent=? AND task=? AND kind='say' AND text LIKE '[hub] Reminder R-%' AND "
+            "(read_at IS NULL OR read_at>=?)", (owner, tid, attempt_window(tid, t["attempt"])[0]))
+        if signed_in and not idle:
             # Its session was refused for want of the sign-in, and its agent is signed in since: a new session, which
             # the messages that waited for it reach (the delivery kept them from the old one). Not counted: no crash
             # loop. fresh_refusal keeps a running turn, a prompt, a job and a background command.
@@ -1424,7 +1437,7 @@ def liveness(t0):
         quiet = quiet_for(row["last_seen"], t0) if row else None
         online = quiet is not None and quiet < CFG.get("offline_after", 90)
         has_list = listed(row)       # the helper's window list came with its latest check-in
-        alive = has_list and tref(tid) in set(filter(None, (row["alive"] or "").split(",")))
+        alive = has_list and not idle and tref(tid) in set(filter(None, (row["alive"] or "").split(",")))
         # The step that the helper's loop is inside now starts this task: its window may not be there yet
         busy = presence_of(owner, t0)
         starting = online and busy and busy["task"] == tref(tid)
@@ -1442,7 +1455,7 @@ def liveness(t0):
         # without this filter it would never be, because an open question looked like a reason to wait for ever.
         question = q1("SELECT id FROM questions WHERE task=? AND answer IS NULL AND assumed IS NULL ORDER BY id", (tid,))
         # owner feature secret_requests: so is the owner's secret, until it reaches the task (secret_wakes): a session
-        # lost meanwhile gets its new attempt after that, which then holds the secret
+        # lost meanwhile gets its new attempt after that, which then holds the secret, or before, for a message (below)
         secret = secret_wait(tid)
         # **A message brings a parked task back when its session is gone.** A task that waits for its reminder reads
         # a message in its own session, which stands open meanwhile, and a turn there ends the park until that
@@ -1453,13 +1466,41 @@ def liveness(t0):
         # while its helper tried the window that was gone at every poll. So the park is a live path only while the
         # session is there or has nothing to read: with a message that the delivery tells and no window of its
         # started attempt, the task is judged as one that is not parked. What makes any lost session wait makes this
-        # one wait too (its own open question, the owner's secret, a release, a sign-in, new settings); with none of
-        # them it starts in a new session now, as the reminder would and as no restart. The new attempt ends the park,
+        # one wait too (a key on its way, a take-over, a release, a sign-in, new settings); with none of them it starts
+        # in a new session now, as the reminder would and as no restart. The new attempt ends the park,
         # and the reminder still comes at its time. A parked task with nothing to read is left alone, as before, and
         # so is one whose reminder comes within PARK_SOON: that start reads the message too, and two starts in one
         # minute would be one too many.
-        woken = bool(park and once and launched and has_list and not alive and not starting and
-                     (park["ci_open"] or park["due"] - t0 >= PARK_SOON) and message_waits(t, t0))
+        # **A message brings back a task that waits for an answer too** (23 December 2026): for the answer to its own
+        # open question, or for the owner's to its open card for a key. Nobody knows when that answer comes, and a
+        # message to such a task whose session was lost was read only after it: some stood unread for more than a day,
+        # while their senders read that they had landed. `waits` is that wait in the path's own words. Two waits hold
+        # the start as before: a saved key of any of its cards that is on its way to the machine, because its arrival
+        # starts a session that has it, and an open take-over, because the owner works on the screen that a new
+        # session would use.
+        waits = (f"waiting for the answer to Q-{question['id']}" if question else
+                 f"waiting for the owner's answer to N-{secret['id']}" if secret else None)
+        if secret and q1(f"SELECT 1 FROM needs n, json_each(n.secret, '$.tasks') j WHERE {SECRET_WAITS} AND n.answer "
+                         f"IS NOT NULL AND j.value=? UNION ALL SELECT 1 FROM needs WHERE kind='takeover' AND answer IS "
+                         f"NULL AND takeover_task=? LIMIT 1", (tid, tid)):
+            waits = None
+        # **A window that took neither line of its message is no session for it** (24 December 2026). The delivery holds
+        # that message back for good (line_untaken), and only the end of a hold or a turn end says more to a session:
+        # neither does to a task that waits for an answer (resume_held, turn_end_check). So a message whose turns a
+        # usage limit refused, or an error of the provider, waited unread after the reset too, for the next message or
+        # the answer. The task counts here as one whose window is gone: a new session starts for the message alone,
+        # with the same bound, once that report is DEAF_FOR old and that window holds nothing open (fresh_refusal,
+        # which also keeps it in a hold and in a usage limit). A turn that ended at an error leaves the park of a time
+        # ended (parked), but its reminder is open, so nothing asks that session either: it is such a wait here.
+        if alive and launched and message_unheard(t, t0, waits) and fresh_refusal(t, t["attempt"]) is None:
+            park = park or q1("SELECT * FROM reminders WHERE task=? AND done=0 AND due>? ORDER BY id DESC LIMIT 1",
+                              (tid, t0))
+            alive = not (park or waits)
+        woken = (park or waits) and once and launched and has_list and not alive and not starting and (
+            not park or park["ci_open"] or park["due"] - t0 >= PARK_SOON) and message_waits(t, t0, waits)
+        park_path = park and (f"waiting {park_said(park)}, as {owner} asked (R-{park['id']})"
+                              if park["ci_open"] and ci_of(park) else
+                              f"{PARKED_PATH}{clock(park['due'])}, as {owner} asked (R-{park['id']})")
         unheard = []
         if hold:
             path = held_word(hold)
@@ -1476,9 +1517,7 @@ def liveness(t0):
         elif online and signed_out_now(owner) and own_runtime_task(agents().get(owner) or {}, t["needs"]):
             path = f"waiting for {owner} to be signed in"
         elif park and not woken:
-            path = (f"waiting {park_said(park)}, as {owner} asked (R-{park['id']})"
-                    if park["ci_open"] and ci_of(park) else
-                    f"{PARKED_PATH}{clock(park['due'])}, as {owner} asked (R-{park['id']})")
+            path = park_path
         elif t["state"] == "submitted" and not launched:
             path = ((f"waiting for {owner} to load its new settings" if settings_pending(owner) else
                      "waiting for its session to start") if online else None)
@@ -1492,9 +1531,9 @@ def liveness(t0):
                     None if unheard else "live session" if alive else "helper online")
         elif once and not launched:
             path = "waiting for its session to start"           # the helper has not started this attempt yet
-        elif question:
+        elif question and not (woken and waits):
             path = f"waiting for the answer to Q-{question['id']}"
-        elif secret:
+        elif secret and not (woken and waits):
             path = (f"waiting for the owner's answer to N-{secret['id']}" if secret["answer"] is None else
                     f"waiting for N-{secret['id']} to reach {owner}'s machine")
         elif (card := answer_card(answer_question_of(tid))) is not None and (t["restarts"] >= LOST_IN_A_ROW or (
@@ -1507,6 +1546,26 @@ def liveness(t0):
             path = f"waiting for {owner} to load its new settings"
         else:
             path = None
+        if woken and path is None and q1("SELECT COUNT(*) n FROM events WHERE task=? AND kind='task' AND id>?",
+                                         (tid, woken))["n"] >= LOST_IN_A_ROW:
+            # So many sessions started after that message came, and it is still unread. A new attempt does not end this
+            # wait, as it ends the park of a time (one of a commit's runs goes on, parked), so without the count a start
+            # that fails would come again at each pass. The task waits on as before, the next message has starts of its
+            # own, and the requester hears of it once (a new attempt takes that mark off): what is sure, and what the
+            # helper said of the newest of those starts.
+            path = waits or park_path
+            if not kv_get(f"stuck_notice:{tid}"):
+                why = kv_get(f"start_failed:{tid}") if kv_get(f"start_failed:{tid}:attempt") == str(t["attempt"]) \
+                    else None
+                stuck_told(tid, emit(t["requester"], "say", f"[hub] {tref(tid)} ({t['title']}) has a message that "
+                                     f"waits unread: the hub started the task {LOST_IN_A_ROW} times on {owner} for it, "
+                                     f"and no session read it" +
+                                     (f" (of the last one: {why.rstrip('. ')})" if why else "") +
+                                     f". The task is still {path}, and the hub starts no more sessions for that "
+                                     f"message. Fix the cause, then restart_task starts it again; or cancel it.",
+                                     task=tid))
+                log("hub", f"{LOST_IN_A_ROW} starts of {tref(tid)} on {owner} for a message, and no session read it: "
+                           f"no more starts for that message")
         if unheard:             # its window stands: nothing restarts it, and its requester hears once (takeover_stall)
             takeover_stall(t, unheard, t0)
             continue
@@ -1522,26 +1581,36 @@ def liveness(t0):
             # task waits for, in the whole words of the reminder's own note, and that only the message is its work
             # now: a step that its agent held back until a time must not run early because a message came. It gives
             # the reminder's time in the form that set_reminder takes, so that "the same time" can be given back.
-            ci = ci_of(park) if park["ci_open"] else None
+            ci = ci_of(park) if park and park["ci_open"] else None
+            comes = again = ""      # of its reminder, when it has one
             if ci:          # a CI wait goes on by itself, in its row, and stays a park after this attempt (parked)
                 comes = f"when the GitHub Actions runs of {ci['commit'][:12]} in {ci['repo']} end"
                 again = ("It still comes by itself when the runs end, so there is no need to call set_reminder "
                          "again.")
-            else:
+            elif park:
                 at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(park["due"]))
                 comes = until_clock(park["due"], t0)
                 again = (f"Then call set_reminder again, with at=\"{at}\" unless the message changes the time, so "
                          f"that the task waits quietly until then.")
             # (a session whose Shell box is off gave a time and no note: shell_reminder's note is the hub's own)
-            noted = "" if park["note"] == SHELL_REMINDER_NOTE else f"; your note for it was: \"{park['note']}\""
+            noted = "" if not park or park["note"] == SHELL_REMINDER_NOTE else \
+                f"; your note for it was: \"{park['note']}\""
+            what = f"its reminder R-{park['id']}, which comes {comes}{noted}" if park else ""
+            alone = "the reminder" if park else ""
+            if waits:       # its answer can come before this session is up: the task's own work goes on in it then
+                what = waits.removeprefix("waiting for ") + (f", and for {what}" if park else "")
+                alone = "that answer" + (" or for the reminder" if park else "")
+                again = (again + " The answer still comes to this task by itself, as a message: go on with the task "
+                                 "then.").strip()
+                # This session tries nothing of the task's own work, so its loss never takes the answer's own start
+                # (session_lost). First the mark: a hub that stops between the two writes then has no unmarked session.
+                kv_set(HELD_CUT + str(tid), str(t["attempt"] + 1))
             new_attempt(t, PARK_MESSAGE, note=(
-                f"This session starts for a message, and not because the wait is over. {tref(tid)} waits for its "
-                f"reminder R-{park['id']}, which comes {comes}{noted}. Its session was not running any more when the "
-                f"message came. Read the message "
-                f"with read_messages and do what it asks. Leave what waits for the reminder alone, unless the message "
-                f"changes it. {again}"))
-            log("hub", f"a message brought {owner} back to {tref(tid)} in a new session; R-{park['id']} still comes "
-                       f"{comes}")
+                f"This session starts for a message, and not because the wait is over. {tref(tid)} waits for {what}. "
+                f"The session before this one does not run any more. Read the message with read_messages and do what "
+                f"it asks. Leave what waits for {alone} alone, unless the message changes it. {again}"))
+            log("hub", f"a message brought {owner} back to {tref(tid)} in a new session; " +
+                       (f"R-{park['id']} still comes {comes}" if park else f"it is still {waits}"))
             continue
         reason = "its session is not running" if online else silent_words(owner, row["last_seen"] if row else None, t0)
         q("UPDATE tasks SET live_path=NULL, stalled_since=COALESCE(stalled_since,?), stalled_reason=? WHERE id=? AND "
@@ -1587,27 +1656,84 @@ def liveness(t0):
             log("hub", f"{tref(tid)} has no live path: {reason}")
 
 
-PARK_MESSAGE = "message"        # the reason of an attempt that a message started for a parked task (liveness)
+PARK_MESSAGE = "message"        # the reason of an attempt that a message started for a task that waits (liveness)
 PARK_SOON = 120                 # seconds: a reminder this near brings the task back by itself, and the message with it
 
 
-def message_waits(t, t0):
-    """True when a message waits unread for the session of task row `t` that is worth a new session: one that the
-    delivery tells its helper (the events route), and that somebody is behind. Not a quiet one, which comes with the
-    session's next read (quiet_waits); not a steer of an earlier attempt, which a new attempt carries over by itself
-    (carry_steers); and not the hub's own news that a new session reads at its start anyway or that is over by then:
-    a standing item (standing_news_rows; standing_start_text), the owner's undo of the agent's notes or of one of its
-    lessons (memory_news_rows; notes_start_text, memory_start_text) and a usage limit (LIMIT_SAY: after its reset a
+# True for a "say" row `e` that is a line of the hub's own with nobody behind it: new lines of the agent's own check
+# (join_rows), a key that arrived (secret_wakes), the end of a job of its own. Not one that brings somebody's words (an
+# answer, a report, line_mark's `person`), nor news of a part of the task, which waits for it (events.about). Nobody
+# waits for such a line, so it starts no session for a task that waits for an answer (message_waits).
+HUB_LINE = ("IFNULL(e.about IS NULL AND e.text LIKE '[hub] %' AND e.text NOT LIKE '[hub] Answer to your question Q-%' "
+            "AND e.text NOT LIKE '[hub] Report UP-%' AND e.text NOT LIKE '[hub] The owner answered N-%' AND e.text "
+            "NOT LIKE '[hub] The owner pressed %' AND json_extract(NULLIF(e.extra, ''), '$.person') IS NULL, 0)")
+# The lines that end a wait of a task: the answer to its question, the word about its card for a key, and its reminder.
+# Its session goes on with the task then, if it waits for nothing more (went_on).
+WAIT_ENDS = re.compile(r"\[hub\] (?:Answer to your question Q-|N-\d+: the owner |Reminder R-)|"
+                       r"\[owner[^\]]*\] Answer to Needs-you N-")
+# The hub's own lines (HUB_LINE) that hold somebody's words all the same, which no call gives again: the owner's word on
+# a card, the agent's note in its reminder, the reason in a late word on a permission prompt (late_permission_word),
+# and the note with a resume (resume_plan).
+SAID_LINE = re.compile(r"\[hub\] (?:N-\d+: the owner |Reminder R-|\S+ says (?:allow|deny) on P-|T-\d+ is resumed by )")
+# Of the lines that no call gives again, those with the owner's words or an answer to the task's question: one can hold
+# an order for all of the work, so they have a room of their own, where no other line pushes one out (came_after).
+OWNER_WORDS = re.compile(r"\[hub\] (?:N-\d+: the owner |The owner (?:answered N-|pressed |steered T-)|"
+                         r"Answer to your question Q-)|\[owner[^\]]*\] Answer to Needs-you N-")
+# A line with somebody's words that read_history gives whole by the ref in it: a question, with no word of the agent
+# that passed it up, a report, and a result. The hub's reading of a CI wait (ci_reading) and the mark of a person's
+# task (line_mark) can stand before it.
+PLACED_LINE = re.compile(r"(?:\[hub\] Read by the hub at GitHub .*?End of the hub's reading\. )?"
+                         r"(?:\[hub\] The words of a person \(P-[^)]*\) drive T-\d+: [^.]*\. )?\[hub\] "
+                         r"(?:Question (?!.*, who adds: )|Report |Result for )((?:Q|UP|T)-\d+) ", re.S)
+# The word about its card for a key that is there, or on its way: what the session that reads it does about a key that
+# came after its start, so it is over for a later one, which starts with the key (came_after). Not the word that the
+# agent does not get the key (secret_woken_words).
+KEY_WORD = re.compile(r"\[hub\] N-\d+: the owner .*your machine's vault ")
+# The head of a line of the agent's own check, with the number of its trigger (join_rows): see_triggers gives the rest.
+CHECK_LINE = re.compile(r"\A\[hub\] (?:Trigger |The read of trigger |\d+ more new lines? of run \d+ of trigger )(\d+)")
+
+
+def start_news(extra):
+    """True for the `extra` of the hub's own news that a new session reads at its start anyway or that is over by
+    then: a standing item (standing_news_rows; standing_start_text), the owner's undo of the agent's notes or of one of
+    its lessons (memory_news_rows; notes_start_text, memory_start_text) and a usage limit (LIMIT_SAY: after its reset a
     parked task comes back at its own time, resume_held)."""
-    for e in q("SELECT created, extra FROM events WHERE agent=? AND task=? AND kind='say' AND read_at IS NULL",
+    return bool(extra.get("limit") or extra.get("standing") or extra.get(MEMORY_NEWS))
+
+
+def message_waits(t, t0, waits=None):
+    """The id of the newest message that waits unread for the session of task row `t` and is worth a new session, or
+    None: one that the delivery tells its helper (the events route), and that somebody is behind. Not a quiet one,
+    which comes with the session's next read (quiet_waits); not the owner's answer to a take-over whose stop its helper
+    has not acknowledged, which no session gets yet (takeover_held); not a steer of an earlier attempt, which a new
+    attempt carries over by itself (carry_steers); and not the hub's own news of a start (start_news). waits: the answer
+    that the task waits for, if one (liveness): then no line of the hub's own counts either (HUB_LINE)."""
+    for e in q("SELECT e.id, e.agent, e.created, e.extra FROM events e WHERE e.agent=? AND e.task=? AND e.kind='say' "
+               "AND e.read_at IS NULL" + (f" AND NOT {HUB_LINE}" if waits else "") + " ORDER BY e.id DESC",
                (t["owner"], t["id"])):
         extra = json.loads(e["extra"] or "{}")
-        if quiet_waits(e["created"], extra, t0) or extra.get("limit") or extra.get("standing") or \
-                extra.get(MEMORY_NEWS) or \
+        if quiet_waits(e["created"], extra, t0) or start_news(extra) or takeover_held(e) or \
                 (extra.get("steer") and extra.get("attempt", 1) != t["attempt"]):
             continue
-        return True
-    return False
+        return e["id"]
+    return None
+
+
+DEAF_FOR = 120      # seconds after the report of an untaken line in which a turn that runs still can read its message
+
+
+def message_unheard(t, t0, waits=None):
+    """True when a message waits for the session of task row `t` (message_waits, `waits` as there) that its window's
+    helper told twice and that the session did not take, DEAF_FOR ago or longer: the delivery tells it no third time
+    (line_untaken). Not when any line came after that report: it is told by itself, and its turn reads them all. The
+    report on the window before this one stands for this one too, once a turn of this one ended, so the time counts
+    from this one's start at the earliest: at a fault of the provider the starts for one message come DEAF_FOR apart."""
+    mark = line_untaken(t)
+    up = q1("SELECT created FROM attempts WHERE task=? AND attempt=?", (t["id"], t["attempt"])) if mark else None
+    if not mark or t0 - max(mark, (up["created"] if up else 0) or 0) < DEAF_FOR:
+        return False
+    newest = message_waits(t, t0) if message_waits(t, t0, waits) else None
+    return newest is not None and q1("SELECT created FROM events WHERE id=?", (newest,))["created"] <= mark
 
 
 # Plan C6: losses decided by facts. A helper that names START_ONCE acks a task event when it has started its window,
@@ -1647,7 +1773,8 @@ def session_lost(t, t0):
     last acted, it gets one quiet note, for the loop that keeps a note and dies at the same step."""
     tid, owner = t["id"], t["owner"]
     up = read_row("SELECT started FROM attempts WHERE task=? AND attempt=?", (tid, t["attempt"]))
-    # a session that the hub's hold ended beside the manager (HELD_CUT, owner API 1.336) is no loss of the task's own
+    # a session that the hub's hold ended beside the manager (HELD_CUT, owner API 1.336) is no loss of the task's own,
+    # and neither is one that only a message started while the task waited for an answer (liveness)
     cut = kv_get(HELD_CUT + str(tid)) == str(t["attempt"])
     counted = not cut and (not (up and up["started"]) or not attempt_progress(t))
     why = kv_get(f"start_failed:{tid}")

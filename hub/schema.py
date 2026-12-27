@@ -2572,8 +2572,9 @@ def task_start_text(agent, task_id, resume=False, note="", row=None, opening=Non
     # that APART_TOOLS does not give it
     apart = apart_task_person(task_id) is not None
     up = apart and question_up_task(task_id)        # B5's way up: its one question, and whom it may name
-    # A message started this attempt for a task that waits for its reminder (liveness): its work now is the message,
-    # so this start does not say "continue and finish", which the note after it would then have to take back.
+    # A message started this attempt for a task that waits for its reminder or for an answer (liveness): its work now is
+    # the message, so this start does not say "continue and finish", which the note after it would then have to take
+    # back.
     said += (f'You are in task {tref(task_id)} again, in a new session, and only for a message: the task itself still '
              f'waits. Call the fleet tool list_my_tasks with task_id "{tref(task_id)}" for the task. Do not go on '
              f'with its own work now, and do not deliver it for the message alone.'

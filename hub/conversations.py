@@ -887,7 +887,8 @@ def removed_other_work_rows(convs, cleared, kept=()):
     carried each answer and each passed message, the record of each such message_contact call with its receipt, the
     record of each read that gave an answer or a passed message out, and the session's own records of those calls.
     Each one is found by words that only the hub writes, with numbers that never come back (unused_id): the head
-    "[conversation C-<id>] " of the line of an answer and of passed messages, and the
+    "[conversation C-<id>] " of the line of an answer and of passed messages, also where a later start of that task
+    gives the line again (came_after), and the
     hub's answer to the call, which begins with the message's own CM number. A read's record goes whole, also when the
     read gave other messages out with the answer: each of those stays in its own record. So does a refusal of
     message_contact that showed the conversation's messages to a session that had not read them (conversation_since),
@@ -912,6 +913,14 @@ def removed_other_work_rows(convs, cleared, kept=()):
             said = tuple(sent.get(tid, ()))
             DB.execute("UPDATE events SET text=? WHERE task=? AND kind='say' AND substr(text, 1, ?)=?",
                        (REMOVED_WORDS, tid, len(head), head))
+            # in a later start the line alone goes; the session's record of that start goes whole, as a read's does
+            for r in DB.execute("SELECT id, text FROM events WHERE task=? AND kind='task' AND instr(text, ?)",
+                                (tid, f"\n  - {head}")).fetchall():
+                DB.execute("UPDATE events SET text=? WHERE id=?", (re.sub(
+                    rf"(?m)^  - {re.escape(head)}.*$", f"  - {REMOVED_WORDS}", r["text"]), r["id"]))
+            for r in DB.execute("SELECT id, data FROM thread_events WHERE task=? AND type='user_message' AND "
+                                "instr(data, ?)", (tid, f"  - {head}")).fetchall():
+                DB.execute("UPDATE thread_events SET data=? WHERE id=?", (removed_record(r["data"]), r["id"]))
             # the calls of that task, and, when it is the conversation task of another person's window, the calls of
             # that window: its message_contact and its read_messages keep no task (calls.conversation)
             t = DB.execute("SELECT source_conversation, source_message FROM tasks WHERE id=?", (tid,)).fetchone()

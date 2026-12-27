@@ -100,9 +100,8 @@ WORDS = {
     "no_such_need": "Founderizer couldn't find this card in Needs you.",
     "card_changed": "This card has changed. Open it again to see the latest details.",
     # an AI session's words to a card that has its own answers (hub.request_hand "tool")
-    "card_words_from_tool": "AI and other programs can only submit the answer the owner selected on this card. Send "
-                            "any other comments to the agent in a message. The card will stay open for the owner to "
-                            "answer.",
+    "card_words_from_tool": "AI and other programs can only choose from this card's options. Send any other comments "
+                            "to the agent in a message. The card stays open.",
     # the press of an app that shows no steps, of an option that goes on to the next question of a card with steps
     # (hub.need_step_answer, UI-API.md 1.404): an older app of the owner's. A connected app and an AI session get
     # other words, as their Founderizer is the newest

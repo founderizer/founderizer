@@ -31,6 +31,8 @@ WARM_RECORDS_NOTES = 2      # fewer progress notes than this, and the start carr
 WARM_RECORDS_CHARS = 4000   # the most that the records block adds (about 1,000 tokens)
 WARM_RECORD_LINE = 600      # one carried record
 WARM_RECORDS_READ = 400     # the newest rows of the attempt's records that the start reads, so that it stays small
+WARM_OUTCOMES = 4           # the room for each kind of lines that no tool gives again (newest_whole): so many of
+WARM_OUTCOME_CHARS = 3500   # this length, so an outcome of call_api is whole (job_told's line has at most about 3,400)
 ATTEMPT_PAGE_ROWS = 40      # session records (rows) in one page of an attempt's records in see_earlier_work
 ATTEMPT_PAGE_BEFORE = 40    # rows before a page, read only for the calls whose results the page holds
 FOLLOWS_CHAIN = 5       # how far back the chain of followed tasks is read
@@ -82,6 +84,41 @@ def attempt_window(task_id, attempt):
     times, so this is how the notes, calls and records of one session are found."""
     r = read_row("SELECT created, ended FROM attempts WHERE task=? AND attempt=?", (task_id, attempt))
     return (r["created"], r["ended"] or now() + 1) if r else None
+
+
+def went_on(task_id, attempt):
+    """True when the session of this attempt read the end of its task's wait (WAIT_ENDS) and the task then waited for no
+    other answer: it went on with the work. With another wait open it did not, and the session that this one's end
+    starts needs what the work left before."""
+    for e in read_rows("SELECT e.text, e.read_at FROM events e JOIN tasks t ON t.id=e.task AND t.owner=e.agent WHERE "
+                       "e.task=? AND e.kind='say' AND e.read_at BETWEEN ? AND ?",
+                       (task_id, *attempt_window(task_id, attempt))):
+        if WAIT_ENDS.match(e["text"] or "") and not read_row(
+                "SELECT 1 FROM questions WHERE task=? AND assumed IS NULL AND asked<=? AND IFNULL(answered, 9e99)>? "
+                "UNION ALL SELECT 1 FROM needs n, json_each(n.secret, '$.tasks') j WHERE n.kind='secret' AND j.value=? "
+                "AND n.raised<=? AND IFNULL(CASE WHEN json_extract(n.secret, '$.saved') IS NULL THEN n.answered ELSE "
+                "json_extract(n.secret, '$.woken') END, 9e99)>? LIMIT 1", (task_id, e["read_at"], e["read_at"]) * 2):
+            return True
+    return False
+
+
+def work_attempt(task_id, attempt):
+    """The attempt of a task that did its work last, as a new session finds it after `attempt`: `attempt` itself, or
+    the one before the sessions that started for a message alone (PARK_MESSAGE, liveness), while the task waited for an
+    answer or for its reminder. One of those that went on with the work (went_on) is a session of the work. One that
+    only stands in the place of another one is as that one: it started fresh (FRESH_REASON), at the reset of a usage
+    limit (LIMIT_RESET), after a question on the screen (SCREEN_REASON) or after a sign-in (SIGNED_IN). "resume" is not
+    one of these reasons, because a restart by the requester has it too, and that one ends the wait: its session does
+    the work (restart_continue)."""
+    first = attempt
+    in_its_place = (FRESH_REASON, LIMIT_RESET, SCREEN_REASON, SIGNED_IN)
+    for r in read_rows("SELECT attempt, reason FROM attempts WHERE task=? AND attempt<=? ORDER BY attempt DESC",
+                       (task_id, attempt)):
+        if r["reason"] not in (PARK_MESSAGE, *in_its_place) or went_on(task_id, r["attempt"]):
+            break
+        if r["reason"] == PARK_MESSAGE:
+            first = max(r["attempt"] - 1, 1)
+    return first
 
 
 def attempt_notes(task_id, attempt):
@@ -235,18 +272,13 @@ def unknown_start_text(task_id, closed, note=""):
             f'resolve_outcome(task_id="{tref(task_id)}", outcome_id=..., finding="done" or "not_done", evidence=...).')
 
 
-def warm_attempt(t):
-    """The opening of a new session of the same task, after a lost one, a usage limit or restart_task: what the
-    attempt before it did, and the last words its session said. Rule 9 becomes a thing the agent is handed, not a
-    thing it must reconstruct."""
-    attempt = t["attempt"]
-    notes = attempt_notes(t["id"], attempt)
-    if notes:
-        lines = [f"WHERE ATTEMPT {attempt} STOPPED. It wrote {len(notes)} progress note(s); the last "
-                 f"{min(len(notes), WARM_NOTES)}:"]
-        lines += [f"  - {clip(n['text'])}" for n in notes[-WARM_NOTES:]]
-    else:
-        lines = [f"WHERE ATTEMPT {attempt} STOPPED. It wrote no progress note."]
+# in the title of the steers that a session read (steer_lines)
+STEER_DONE = ", and a step of it can be done already: check that before you do it (rule 9)"
+
+
+def steer_lines(t, start=0, end=9e99, limit=WARM_LINE, most=WARM_NOTES):
+    """The lines of a warm start about the owner's steers to task row `t` that a session of it read from `start` until
+    before `end`, or none: the last `most` of them (0: all), each cut at `limit` characters."""
     # T3 Code idea 3: the owner's steers that a session of this task read. carry_steers moves only the unread ones,
     # and nothing else gave the read ones to a later session.
     # Owner API 1.223: each one names its files that are still on the hub, as the steer itself did (attachment_words),
@@ -254,24 +286,39 @@ def warm_attempt(t):
     # sweep took is left out.
     try:
         steers = read_rows("SELECT s.text, s.request_id FROM steers s JOIN events e ON e.id=s.event_id WHERE "
-                           "s.task=? AND e.read_at IS NOT NULL ORDER BY s.id", (t["id"],))
-        here = (None, tref(t["id"]), str(attempt))
+                           "s.task=? AND e.read_at>=? AND e.read_at<? ORDER BY s.id", (t["id"], start, end))
+        here = (None, tref(t["id"]), str(t["attempt"]))
         contact, closed = contact_session(t["owner"], here), shell_tools(t["owner"], here) is not None
         shown = [(r["text"], [f for f in read_rows("SELECT * FROM attachments WHERE message=? ORDER BY id",
                                                    (r["request_id"],))
                               if attachment_on_disk(f) and
                               owner_file_refused(t["owner"], f["id"], f, t["id"], contact, closed) is None])
-                 for r in steers[-WARM_NOTES:]]
+                 for r in steers[-most:]]
     except Exception as e:      # a new part never stops the start that it helps (print: log() commits)
         print(f"WARNING: the steers of the start of {tref(t['id'])} were not read: {type(e).__name__}.", flush=True)
-        steers = shown = []
-    if steers:
-        lines.append(f"The owner steered this task, and a session before this one read it ({len(steers)}); it still "
-                     f"holds:")
-        # the file line is cut as the text is: up to four names of the owner's, which capped would pay for with the
-        # lines after it
-        lines += [f"  - {clip(text)}" + (" " + clip(attachment_words(files)) if files else "")
-                  for text, files in shown]
+        return []
+    # the file line is cut as the text is: up to four names of the owner's, which capped would pay for with the
+    # lines after it
+    return [f"The owner steered this task, and a session before this one read it ({len(steers)}); it still holds"
+            f"{STEER_DONE}:"] + [
+        f"  - {clip(text, limit)}" + (" " + clip(attachment_words(files)) if files else "")
+        for text, files in shown] if steers else []
+
+
+def attempt_block(t, attempt):
+    """The block of a warm start of task row `t` about one attempt: its notes, the owner's steers, what its tools did,
+    what it sent outside, what is open, its last words and its records. About an attempt before the newest one it says
+    only what a session read, asked or gave before the next attempt began: the rest is of the later ones."""
+    until = attempt_window(t["id"], attempt + 1)[0] if attempt < t["attempt"] else 9e99
+    notes = attempt_notes(t["id"], attempt)
+    if notes:
+        lines = [f"WHERE ATTEMPT {attempt} STOPPED. It wrote {len(notes)} progress note(s); the last "
+                 f"{min(len(notes), WARM_NOTES)}:"]
+        lines += [f"  - {clip(n['text'])}" for n in notes[-WARM_NOTES:]]
+    else:
+        lines = [f"WHERE ATTEMPT {attempt} STOPPED. It wrote no progress note."]
+    steers = steer_lines(t, end=until)
+    lines += steers
     work = tool_work_line(t["id"], attempt)
     if work:
         lines.append(work)
@@ -284,20 +331,20 @@ def warm_attempt(t):
     # plan C8: the named waits of the session before, on both sides; a colleague's question of a Shell-off agent waits
     # too (staff_question)
     for m in read_rows("SELECT id, recipient FROM agent_messages WHERE sender_task=? AND waits=1 AND wait_end IS NULL "
-                       "ORDER BY id", (t["id"],)):
+                       "AND created<? ORDER BY id", (t["id"], until)):
         lines.append(f"It waits for {m['recipient']}'s answer to AM-{m['id']}: the answer comes to this task as a "
                      f"message, and the hub tells you if it will not come.")
     # b5-privacy.md, R3: a person's session has no message_agent to answer one with
     for m in [] if closed or apart_task_person(t["id"]) is not None else read_rows(
             "SELECT m.id, m.sender FROM agent_messages m JOIN events e ON e.id=m.event_id WHERE e.task=? AND "
-            "m.waits=1 AND m.wait_end IS NULL AND m.read_at IS NOT NULL ORDER BY m.id", (t["id"],)):
+            "m.waits=1 AND m.wait_end IS NULL AND m.read_at<? ORDER BY m.id", (t["id"], until)):
         lines.append(f"It read AM-{m['id']} from {m['sender']}, which waits for the answer, and did not answer it: "
                      f'answer with message_agent(in_reply_to="AM-{m["id"]}").')
     # The parts that this task gave (a lead's subtasks, a worker's peer tasks), still open or with a result to check:
     # the session before read their news, and a lost session took that with it.
     parts = [] if closed or not gives_subtasks(t["owner"]) else \
-        read_rows("SELECT id, owner, state FROM tasks WHERE parent=? AND (state NOT IN (?,?,?,?) OR (accepted IS NULL "
-                  "AND state<>'canceled')) ORDER BY id", (t["id"],) + TERMINAL)
+        read_rows("SELECT id, owner, state FROM tasks WHERE parent=? AND created<? AND (state NOT IN (?,?,?,?) OR "
+                  "(accepted IS NULL AND state<>'canceled')) ORDER BY id", (t["id"], until) + TERMINAL)
     if parts:
         lines.append("Its parts that are open or wait for check_result: " +
                      ", ".join(f"{tref(p['id'])} ({p['owner']}, {p['state']})" for p in parts[:WARM_ACTIONS]) +
@@ -309,12 +356,179 @@ def warm_attempt(t):
         lines.append(f'Its last words: "{clip(said, TURN_SAID)}"')
     # support plan F1: a Shell-off session gets no records block (it has no see_earlier_work for the rest)
     records = [] if closed or len(notes) >= WARM_RECORDS_NOTES else warm_records(t["id"], attempt)
-    return "\n\n" + "\n".join(capped(lines) + records + ([] if closed else [
+    # STEER_DONE has a room of its own: in the room of the block its words pushed a line of the work out of the start,
+    # as the steer itself, a call outside or the last words.
+    room = WARM_CHARS + (len(STEER_DONE) if steers else 0)
+    return "\n\n" + "\n".join(capped(lines, room) + records + ([] if closed else [
         f'Read the rest yourself: call_capability(name="see_earlier_work", arguments={{"attempt": {attempt}}}) gives '
         f'that attempt in full, arguments={{}} names every attempt before this one, and '
         f'arguments={{"search": "<words>"}} looks over them.' if earlier_work_unlisted(t["id"]) else
         f'Read the rest yourself: see_earlier_work with attempt={attempt} gives that attempt in full, with no '
         f'argument names every attempt before this one, and with search="<words>" looks over them.']))
+
+
+def read_line(e, limit=WARM_RECORD_LINE):
+    """One line of came_after for a message that a session of the task read: event row `e` with the agent message that
+    it brought, if one (am, sender, words, wait_end). A colleague's words are cut to one line, and never their label,
+    which says whose they are and what they cannot do, or that they are data (agent_delivery), nor the quotation marks
+    around them. When the event does not hold the words as they were sent, the line says that they are not here. A line
+    of a conversation ends with a person's words, and a long one is cut there. Each other line is the hub's, and a long
+    one is cut in its middle: the hub's words stand at both ends of it, whose words it brings, and then what they do
+    not permit, or the call that gives the line again."""
+    if not e["am"]:
+        line = " ".join(str(e["text"] or "").split())
+        end = "" if len(line) <= limit or conversation_event_head(line) else line[-WARM_LINE:].partition(" ")[2]
+        return clip(line, limit - len(end)) + (f" {end}" if end else "")
+    label, words, close = e["text"].rpartition(e["words"])
+    if not words:
+        return f"AM-{e['am']} from {e['sender']}: its words are not here."
+    return label + clip(words, max(limit - len(label), WARM_LINE)) + close + \
+        (f" ({e['wait_end']})" if e["wait_end"] else "")
+
+
+def line_refs(e, apart):
+    """The refs with which read_history gives the words of event row `e` of came_after whole, first the line's own, or
+    [] when it does not. A start can cut a line with refs and name them. It gives each other one whole, so a kind of
+    line that the hub writes one day is whole until it has its place here. A line of a conversation passes on messages,
+    each under a line of the hub's with its ref; a person's words are a JSON string on a line of their own. The record
+    of a question has the answer, and not what the hub adds to it, as the text of an email that the owner changed
+    (need_proposal_note). The record of a result has not what its agent decided by its own reading (went_on_with): the
+    record of each of those questions has it. apart: the session is a person's while people are apart, and the history
+    gives it no answer (history_answer)."""
+    text = e["text"] or ""
+    if e["am"]:
+        return [f"AM-{e['am']}"]
+    if conversation_event_head(text):
+        return re.findall(r"\bCM-\d+", re.sub(r'(?m)^".*$', "", text))
+    if found := re.match(r"\[hub\] Answer to your question Q-(\d+) on ", text):
+        qu = read_row("SELECT answer FROM questions WHERE id=?", (int(found[1]),))
+        return [f"Q-{found[1]}"] if qu and not apart and f": {qu['answer']} -- " in text else []
+    if not (found := PLACED_LINE.match(text)):
+        return []
+    return [found[1]] + re.findall(r'\bQ-\d+(?= ")', text.partition("DECIDED BY ITS OWN READING")[2])
+
+
+def newest_whole(rows):
+    """How many of the newest of these lines, which no call gives again, a start holds (came_after): WARM_OUTCOMES of
+    WARM_OUTCOME_CHARS characters, or more short ones in the same room."""
+    room, count = WARM_OUTCOMES * WARM_OUTCOME_CHARS, 0
+    for row in reversed(rows):
+        room -= min(len(row), WARM_OUTCOME_CHARS)
+        if room < 0:
+            break
+        count += 1
+    return count
+
+
+def came_after(t, first, newest):
+    """The part of a warm start between the block of attempt `first` of task row `t`, the last one that did the task's
+    work (work_attempt), and `newest`, the block of its newest attempt: what neither says of the sessions after
+    `first`, which started for a message alone. It is what those between the two sent outside, did with their own
+    tools, noted and said last, so that nobody does it again: a steer that one of them did still stands here as an
+    order, and a note can be older than the step. And it is what all of them read, because each word is read once and
+    can hold what the work must do when the answer comes: the owner's steers that the newest block cuts or leaves out,
+    each branch that a steer hands over, which only the read of its event gives (message_handoffs), the answers and the
+    messages that a call gives again (line_refs), the owner's other words (OWNER_WORDS), each other line with
+    somebody's words, the outcomes of call_api, the hub's other own lines, and the lines of the task's own checks. Each
+    kind has a bound of its own, so none pushes out another one or a line of a block: the last WARM_NOTES, or twice as
+    many of the notes, of the last words, of the hub's own lines, and for a session without all of the calls that give
+    the rest. What no call gives again to the session stands whole, each kind in a room of its own (newest_whole): both
+    kinds of other words, the outcomes, the steers when the session has no such call or a contact drives it, because
+    the history gives that one none of the owner's words (HISTORY_NO_OWNER_CHAT), and the answers and the messages
+    when it has no history to read. Not here: what a new session has at its start (start_news; the end of an item that
+    this agent kept for a deleted one is here, because no start holds it: standing_left_rows), the word about a key,
+    which is over with the session that read it (KEY_WORD), and for a person's task while people are apart a
+    colleague's words (b5-privacy.md, R3)."""
+    since, between = attempt_window(t["id"], first + 1)[0], range(first + 1, t["attempt"])
+    apart, closed = apart_task_person(t["id"]) is not None, shell_off(t["owner"])
+    more = not apart and not closed     # its session has the calls that give the rest
+    alone = 2 * WARM_NOTES
+    most = WARM_NOTES if more else alone
+    # no call gives a steer to a session without those calls, nor to one that a contact drives
+    whole = not more or contact_session(t["owner"], (None, tref(t["id"]), str(t["attempt"])))
+    branches, owner, words, answers, people, outcomes, hub, checks = [], [], [], [], [], [], [], []
+    triggers, refs = set(), {}
+    for e in read_rows(f"SELECT e.id, e.kind, e.text, e.extra, {HUB_LINE} AS own, m.id AS am, m.sender, "
+                       f"m.text AS words, m.wait_end, s.text AS steer FROM events e LEFT JOIN agent_messages m ON "
+                       f"m.event_id=e.id LEFT JOIN steers s ON s.task=e.task AND s.event_id=e.id WHERE e.agent=? AND "
+                       f"e.task=? AND e.kind='say' AND e.read_at>=? ORDER BY e.id", (t["owner"], t["id"], since)):
+        extra, text = json.loads(e["extra"] or "{}"), e["text"] or ""
+        if extra.get("steer"):
+            branches += [f"{clip(e['steer'])} {line}" for line in message_handoffs(t["owner"], [e]).values()]
+        if (start_news(extra) and not extra.get("standing_left")) or extra.get("steer") or KEY_WORD.match(text) or \
+                (apart and e["am"]):
+            continue
+        if e["own"] and (found := CHECK_LINE.match(text)):
+            checks.append(clip(text))
+            triggers.add(found[1])
+        elif e["own"] and text.startswith("[hub] call_api "):
+            outcomes.append(clip(text, WARM_OUTCOME_CHARS))
+        elif e["own"] and not SAID_LINE.match(text):
+            hub.append(read_line(e))
+        elif found := line_refs(e, apart):
+            line = read_line(e, WARM_OUTCOME_CHARS if closed else WARM_RECORD_LINE)     # closed: no history to read
+            refs[line] = found
+            (answers if text.startswith("[hub] Answer to your question Q-") else people).append(line)
+        else:
+            (owner if OWNER_WORDS.match(text) else words).append(read_line(e, WARM_OUTCOME_CHARS))
+    have = newest.split("\n")
+    steers = [s.removeprefix("  - ") for s in steer_lines(
+        t, since, limit=WARM_OUTCOME_CHARS if whole else WARM_RECORD_LINE, most=0)[1:] if s not in have]
+    lines = [f"WHAT CAME AFTER IT, while the task waited: a message started attempt {first + 1}" +
+             (f", and the newest is attempt {t['attempt']}." if between else ".")]
+    once = "were read then, and no session gets them again: check what was already done before you act on one"
+
+    def by_ref(rows):
+        """The call that gives these lines whole, with each ref that they do not show, the newest line first."""
+        gone = ", ".join(dict.fromkeys(ref for row in rows[::-1] for ref in refs[row] if row not in rows[-most:] or
+                                       not re.search(rf"\b{ref}\b", row)))
+        return "read_history gives a cut one in full by its ref (AM-, CM-, Q-, T-, UP-)." + \
+            (f" These are cut or left out here: {clip(gone, WARM_RECORD_LINE)}." if gone else "")
+    for rows, cap, what, rest in (
+            ([outward_line(c) for c in outward_done(t["id"], None, task_scope(t)) if c["attempt"] in between],
+             WARM_ACTIONS, "call(s) outside were made in between. Never do one of them a second time (rule 9)", ""),
+            ([f"attempt {n}: {work}" for n in between if (work := tool_work_line(t["id"], n))],
+             WARM_NOTES, "attempt(s) in between used tools of their own", ""),
+            ([f"attempt {n}: {clip(r['text'])}" for n in between for r in attempt_notes(t["id"], n)],
+             alone, "progress note(s) of attempts in between", ""),
+            ([f"attempt {n}: {clip(said, TURN_SAID)}" for n in between if
+              (said := (turn_state(t["id"], n) or {}).get("said"))],
+             alone, "attempt(s) in between with their last words", ""),
+            (steers, newest_whole(steers) if whole else most, f"steer(s) of the owner were read then and still hold, "
+             f"which the lines on attempt {t['attempt']} cut or leave out, and a step of one can be done already: "
+             f"check that before you do it (rule 9)",
+             "" if whole else f"read_history gives each one in full by the ref {tref(t['id'])}."),
+            (branches, most, "steer(s) of the owner that were read then hand over a branch, which stands here after "
+             "the steer's first words", ""),
+            (answers, newest_whole(answers) if closed else most, f"answer(s) {once}",
+             "" if closed else by_ref(answers)),
+            (people, newest_whole(people) if closed else most, f"message(s) {once}", "" if closed else by_ref(people)),
+            (owner, newest_whole(owner), f"line(s) with the owner's words or an answer {once}", ""),
+            (words, newest_whole(words), f"other line(s) with somebody's words {once}", ""),
+            (outcomes, newest_whole(outcomes), f"outcome(s) of call_api {once}", ""),
+            (hub, alone, f"line(s) of the hub's own {once}", ""),
+            (checks, WARM_NOTES, f"line(s) of the task's own checks {once}", "" if not more else "see_triggers with "
+             f"trigger_id={' or '.join(sorted(triggers, key=int))} shows the runs of that check with their lines.")):
+        if rows:
+            lines += [f"{len(rows)} {what}" + (f". The last {cap}" if len(rows) > cap else "") + ":"] + \
+                [f"  - {row}" for row in rows[-cap:]] + ([rest] if rest else [])
+    return "\n\n" + "\n".join(lines)
+
+
+def warm_attempt(t):
+    """The opening of a new session of the same task, after a lost one, a usage limit or restart_task: what the
+    attempt before it did, and the last words its session said (attempt_block). Rule 9 becomes a thing the agent is
+    handed, not a thing it must reconstruct. After sessions that started for a message alone, the last attempt that
+    did the task's work (work_attempt) has such a block of its own before it, each with its own cap, as if the other
+    were not there, and came_after says what neither does (23 December 2026)."""
+    newest = attempt_block(t, t["attempt"])
+    try:
+        first = work_attempt(t["id"], t["attempt"])
+        if first < t["attempt"]:
+            return attempt_block(t, first) + came_after(t, first, newest) + newest
+    except Exception as e:      # as the steers: a new part never stops the start that it helps
+        print(f"WARNING: the work before the messages of {tref(t['id'])} was not read: {type(e).__name__}.", flush=True)
+    return newest
 
 
 def session_records(rows):

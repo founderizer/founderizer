@@ -1404,7 +1404,8 @@ def attempt_rows(t, reason, event, t0, counted=False):
             memory_shown_rows(t["owner"], t["id"], t["attempt"] + 1, t0)
             seen_notes_row(t["owner"], t["id"], str(event[3]))
         waiting_say_rows(t["owner"], t["id"])
-        feedback_rows(t["owner"], t0, t["id"])
+        if reason != PARK_MESSAGE:      # the start of the work says it too, after the sessions of messages
+            feedback_rows(t["owner"], t0, t["id"])
     else:
         answer_attempt_rows(t, t0)
     carry_steers(t)

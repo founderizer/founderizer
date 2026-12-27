@@ -691,6 +691,27 @@ class Talk(NeedsCase):
                           + hub.NEED_PROGRAM_WORDS, said)
             self.assertNotIn("their own words", said)
 
+    def test_an_ai_session_reads_that_it_can_choose_from_the_options_of_one_answer_and_of_several(self):
+        """Bug: the refusal of a session's words says that it can only submit what the owner selected, or only one
+        option, while the hub takes the option that its finished work settles, and several on a card that lets them
+        combine."""
+        tool = {"Content-Type": "application/json", "X-Fleet-Client": "founderizer-mcp/1/test",
+                "X-Fleet-Session": "claude-code/0d8aa41c"}
+        for nid, multi, press, answer in ((1, False, {"choice": 1}, "Add a disk"),
+                                          (2, True, {"choices": [0, 2]}, "Clean up; Move the logs")):
+            with self.subTest(multi=multi):
+                self.raise_item(title=f"Disk {nid}?", options=["Clean up", "Add a disk", "Move the logs"], multi=multi)
+                code, refused = self.request(f"/ui/needs/{nid}", self.command(answer="I cleaned it up."), headers=tool)
+                self.assertEqual((code, refused.get("code"), refused.get("error"), self.row(nid)["answer"]),
+                                 (409, "card_words_from_tool",
+                                  "AI and other programs can only choose from this card's options. Send any other "
+                                  "comments to the agent in a message. The card stays open.", None))
+                command = {"request_id": str(uuid.uuid4()), "db": "test-generation", **press}
+                code, receipt = self.request(f"/ui/needs/{nid}", command, headers=tool)
+                self.assertEqual((code, self.row(nid)["answer"]), (200, answer), receipt)
+                self.assertIn(f"[owner via ai-session] Answer to Needs-you N-{nid} (Disk {nid}?): {answer}"
+                              + hub.NEED_TOOL_PRESSED, hub.t_read_messages("manager", {}))
+
     def test_an_item_of_another_agent_gets_no_word_about_a_new_item(self):
         """raise_needs_you is the manager's, so the words of an answer to another agent's item name no such step."""
         hub.q("INSERT INTO needs(id,title,why,todo,raised,by) VALUES(1,'Pick a region','For the new server.',"

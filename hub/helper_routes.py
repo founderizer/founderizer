@@ -1336,6 +1336,20 @@ class HelperRoutes:
                                 answer_lost(t, now())
                         elif w1_run_task(t):    # as mint_refused: its person reads their own line, not these words
                             w1_run_end(tid, f'Its session did not start. Its helper says: "{said}"')
+                        elif (secret_wait(tid) or q1("SELECT 1 FROM questions WHERE task=? AND answer IS NULL AND "
+                                                     "assumed IS NULL LIMIT 1", (tid,))) and \
+                                q1("SELECT 1 FROM attempts WHERE task=? AND attempt=? AND reason=?",
+                                   (tid, seen, PARK_MESSAGE)):
+                            # Only a message started this session, and the task still waits for an answer (liveness):
+                            # without that message it would wait on with no start, so this one ends as a session that
+                            # was lost before its read, whose bound and word to the requester hold here too. The start
+                            # for the answer itself ends the task, when it cannot come either.
+                            kv_set(f"start_failed:{tid}", said)
+                            kv_set(f"start_failed:{tid}:attempt", seen)
+                            q("UPDATE events SET helper_ack=? WHERE agent=? AND kind='task' AND task=? AND helper_ack "
+                              "IS NULL AND COALESCE(json_extract(extra, '$.attempt'), 1)=?", (now(), agent, tid, seen))
+                            log("hub", f"{tref(tid)} cannot start on {agent} for a message, its helper says for good: "
+                                       f"{said}. It waits on")
                         else:
                             start_never_comes(
                                 t, f'failed: the session of {agent} did not start. Its helper says: "{said}"',
