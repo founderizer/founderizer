@@ -108,6 +108,7 @@ RELEASE_JSON = ETC + "/release.json"        # the signed manifest of that releas
 HOSTS_FILE = STATE + "/hosts.json"          # each host's self-update: the release that it was sent, and how it ended
 HOST_FILES = ("ops-root", "ops-read", "inventory", "app-release")     # what self-update takes (host/ops-root)
 HELP_LINE = r"ops-root [0-9]{1,6}, mode [a-z-]+(?:, release ([0-9a-f]{40}|none))?"     # the first line of its help
+LACKS_KEYS = "no release key of this host signed this release"      # verify_bundle's refusal, in each ops-root's words
 HOST_RETRY = 3600                           # seconds before a host that did not answer is asked again for a release
 RECORD_FILE = STATE + "/record.jsonl"
 MINTED_FILE = STATE + "/minted.json"        # ids of the keys this door minted (never their values)
@@ -2055,7 +2056,11 @@ class Door:
         commits down to its own release, which self-update checks the way down by. After a self-update that ended well
         the door asks the help once more: the new ops-root runs at once, and each of its calls puts the host's own parts
         in order (keep_drop_ins), which no call of the old one did. A new ops-root that gives no version line there
-        does not run on that host, and the update failed."""
+        does not run on that host, and the update failed. So it did where the host says that its lists of release keys
+        stay those of before (renew_key_lists of ops-root): it would refuse the next release.
+
+        A host that was off while the release went by that brought the keys of this one refuses this one for its keys
+        (LACKS_KEYS). It then gets that release first, which its own lists know, and this one after it."""
         status, out = self.ssh(host, {"v": 1, "op": "help", "args": []}, None)
         if status in (255, 124):        # no session, or no answer within HELP_WAIT: the door asks again later
             return "unreachable", f"{name} did not answer the door: {out.strip()[-200:]}"
@@ -2064,8 +2069,39 @@ class Door:
             return "failed", f"{name}'s ops-root gave no version ({status}): {out.strip()[-200:]}"
         if found.group(1) == manifest["revision"]:
             return "current", f"{name} runs the host parts of release {manifest['version']}"
+        runs = found.group(1) if found.group(1) not in (None, "none") else ""
+        outcome, said = self.send_host(host, name, manifest, code, runs)
+        if outcome != "refused" or LACKS_KEYS not in said:
+            return outcome, said
+        first = self.first_release(name)
+        if first is None:
+            return "unreachable", f"{said}, and the hub did not give the release that brings its keys"
+        if first["revision"] not in (manifest["revision"], runs):
+            outcome, before = self.send_host(host, name, first, code, runs)
+            if outcome == "done":
+                outcome, said = self.send_host(host, name, manifest, code, first["revision"])
+                return outcome, f"{before}; {said}"
+            said = f"{said}, nor the one that brings its keys: {before}"
+        return outcome, f"{said}. Add {name} to the door again from the app: that writes its release keys"
+
+    def first_release(self, name):
+        """The signed release that this host takes first, because it lacks the keys of the one that the door runs, as
+        the hub gives it (GET /door/release with the host's name; hub.key_release): the door's own release where the
+        hub knows no other, or None when the hub gave no answer. The host checks it with its own keys, and takes none
+        from before its own."""
+        hub = self.configured_access().get("hub") or {}
+        if not hub.get("address"):
+            return None
+        status, answer = self.http("GET", hub_url(hub) + "/door/release", {"X-Fleet-Client": "door",
+                                                                           "X-Fleet-Door-Host": name}, None)
+        return answer if status == 200 and isinstance(answer, dict) and isinstance(answer.get("version"), str) and \
+            re.fullmatch(r"[0-9a-f]{40}", str(answer.get("revision"))) else None
+
+    def send_host(self, host, name, manifest, code, runs):
+        """(outcome, words) of one self-update of this host to this release, from the release that it `runs` ("": none
+        that it names)."""
         try:
-            bundle = host_bundle(code, manifest, found.group(1) if found.group(1) not in (None, "none") else "")
+            bundle = host_bundle(code, manifest, runs)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             return "failed", f"the door could not make the bundle for {name}: {e}"
         status, out = self.ssh(host, {"v": 1, "op": "self-update", "args": []}, json.dumps(bundle).encode())
@@ -2074,6 +2110,9 @@ class Door:
                 out.strip().removeprefix("refused: ")[-300:]
         said = out.strip() or f"{name} takes release {manifest['version']}"
         status, out = self.ssh(host, {"v": 1, "op": "help", "args": []}, None)
+        stay = re.search(r"^release keys of before: (.+)$", out, re.M) if status == 0 else None
+        if stay:
+            return "failed", f"{said}, and its release keys are still those of before: {stay.group(1)}"
         if status in (255, 124) or (status == 0 and re.match(HELP_LINE, out.strip())):
             return "done", said         # a session that did not come: the next call of the host runs the new file
         return "failed", f"{said}, and the new ops-root gave no version ({status}): {out.strip()[-200:]}"
@@ -6171,10 +6210,29 @@ def cmd_update(args):
     print(take(raw))
 
 
+def named_keys():
+    """The release keys that this door checks a release with, those of both pinned files, as one header of its question:
+    a door that lacks the keys of the hub's release gets the release that brings them first (hub.key_release)."""
+    import base64
+    import releases
+    return ",".join(base64.b64encode(key).decode() for name in ("release-key.pub", "early-key.pub")
+                    for key in releases.read_keys(P(ETC), name))
+
+
+def ran_before(revision, running):
+    """Whether the release that runs came after this one: it is in the history of the code that runs."""
+    if not (running and isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision)) or revision == running:
+        return False
+    return run_program(["git", "-C", os.path.join(P(CODE), running), "merge-base", "--is-ancestor", revision, running],
+                       None, {})[0] == 0
+
+
 def cmd_follow(args):
     """root, from the follow timer every 10 minutes: the hub's signed release (GET /door/release on the private
     network, which the hub answers only to the door's address), taken as `update` takes one when it is not the release
-    that runs. The door checks it with its own pinned keys, so the hub only carries it."""
+    that runs. The door checks it with its own pinned keys, so the hub only carries it. The door says which release it
+    runs and which keys it holds, so that the hub can give it an earlier release first; an answer that the door is past
+    already is left at once, with no clone."""
     if os.geteuid() != 0 and not os.environ.get("FLEET_DOOR_ROOT"):
         sys.exit("door.py follow runs as root")
     # The render box and its programs, in every run: the code before this one took the release that brought them, a
@@ -6188,17 +6246,33 @@ def cmd_follow(args):
     if not hub.get("address"):
         print("the access file names no hub yet")
         return
-    status, answer = door_providers.http("GET", hub_url(hub) + "/door/release", {"X-Fleet-Client": "door"}, None)
+    running = running_revision()
+    status, answer = door_providers.http("GET", hub_url(hub) + "/door/release", {
+        "X-Fleet-Client": "door", "X-Fleet-Door-Runs": running or "", "X-Fleet-Door-Keys": named_keys()}, None)
     if status != 200 or not isinstance(answer, dict):
         sys.exit(f"the hub gave no release ({status})")
-    if answer.get("revision") == running_revision():
+    if ran_before(answer.get("revision"), running):
+        print("the door runs a later release than the one that the hub gives, and keeps it")
+        return
+    if answer.get("revision") == running:
         # A door that took this release with the code before it has no copy of its manifest: its hosts get theirs now
         import releases
         with contextlib.suppress(ValueError, releases.Untrusted):
             keep_release(releases.check(answer, releases.read_keys(P(ETC), "release-key.pub")
                                         + releases.read_keys(P(ETC), "early-key.pub")))
+        renew_keys()
         return
+    renew_keys()
     print(take(answer))
+
+
+def renew_keys():
+    """The door's own two lists of release keys become the new ones, once (vault.renew_key_lists): after the manifest of
+    the release that brought this step is kept, which a key of before signed, and before a release that only a new key
+    signed is checked. A host that is added later gets the door's lists (DoorHosts.swift, bundleProgram)."""
+    _, changed, why = vault.renew_key_lists(ETC, root=os.environ.get("FLEET_DOOR_ROOT", ""))
+    for line in filter(None, (*changed, why)):
+        print(line)
 
 
 PROBE_WAIT = 30         # seconds that one check of probe may take; a forward that the host took runs until then

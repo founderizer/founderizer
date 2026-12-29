@@ -86,6 +86,18 @@ MOVED = "refs/founderizer/moved"    # where the clone keeps the ref's own tip wh
 KEY_FILE = "release-key.pub"        # the release public keys, shipped in the repository beside this file
 EARLY_KEY_FILE = "early-key.pub"    # the keys of the early track, which a fleet that takes releases early trusts too
 ENTITLEMENT_KEY_FILE = "entitlement-key.pub"    # the entitlement public keys: another key, and its own file (4.2)
+# The two release addresses of the channel. A hub asks one of them, for the newest release and for one by its revision
+# (hub.poll_release): the second while SECOND_ADDRESS is on, else the first, and never the one after the other did not
+# answer. The commit that changes the keys of KEY_FILE or EARLY_KEY_FILE turns the switch on, never another one
+# (test_private_second_release_address holds the two together).
+FIRST_RELEASES, SECOND_RELEASES = "/releases/", "/releases/2/"
+SECOND_ADDRESS = True
+# The notes of a release that is out, for every fleet (approved) or for the early track. The same keys sign the releases
+# of both tracks at the second address, and the notes are signed with the release, so there they say whom it is for,
+# whatever the channel gives (latest). The number is the count of the texts of one release and track. The notes of a
+# held text begin with the second of TRACK_NOTES. No page answers at these addresses.
+TRACK_NOTES = ("https://platform.founderizer.com/releases/let-go/", "https://platform.founderizer.com/releases/hold/")
+LET_GO = re.compile(r"https://platform\.founderizer\.com/releases/let-go/(approved|early)/[1-9][0-9]{0,5}")
 
 CHANNEL_TIMEOUT = 10        # seconds for GET /releases/latest: a channel that does not answer changes nothing
 # Who asks the channel, by User-Agent. The website gives the early track of a fleet release to a hub only for a fleet
@@ -906,7 +918,7 @@ def _fetch(url, token=None, timeout=CHANNEL_TIMEOUT, agent=HUB_AGENT):
 
 
 def latest(channel, keys, token=None, *, fetch=_fetch, timeout=CHANNEL_TIMEOUT, revision=None, early=False,
-           agent=None):
+           agent=None, second=False):
     """Poll the release channel once.
 
     Returns {"status", "manifest", "says", "entitlement"}: the manifest when one verified, else None with the one
@@ -918,8 +930,15 @@ def latest(channel, keys, token=None, *, fetch=_fetch, timeout=CHANNEL_TIMEOUT, 
 
     With `early` it asks for the early track (`?track=early`), whose releases the early key signs as they are
     published; `keys` must then hold the early keys too, or every early release is refused. `agent`: the User-Agent
-    of a caller that is not a hub (RELEASE_AGENT); a hub sends none and asks as HUB_AGENT."""
-    url = (channel or DEFAULT_CHANNEL).rstrip("/") + "/releases/" + (revision or "latest") + ("?track=early" if early else "")
+    of a caller that is not a hub (RELEASE_AGENT); a hub sends none and asks as HUB_AGENT.
+
+    With `second` it asks at the second release address (SECOND_RELEASES), the newest release and one by its revision
+    alike. There a fleet takes only a release that its signed notes let go (LET_GO): for every fleet (approved), or,
+    when it is `early`, for the early track; it hears a hold in any words. An answer whose manifest did not pass carries `named`, the revision that it names, or
+    None: a word that nobody checked, which only says of a release that the fleet has already that there is nothing to
+    say (hub.poll_release)."""
+    url = (channel or DEFAULT_CHANNEL).rstrip("/") + (SECOND_RELEASES if second else FIRST_RELEASES) + \
+        (revision or "latest") + ("?track=early" if early else "")
     status, body, _headers = fetch(url, token, timeout, agent=agent) if agent else fetch(url, token, timeout)
     if status == 0:
         return {"status": 0, "manifest": None, "entitlement": None, "says": "the release channel did not answer: " + body}
@@ -939,10 +958,17 @@ def latest(channel, keys, token=None, *, fetch=_fetch, timeout=CHANNEL_TIMEOUT, 
     try:
         manifest = check(raw, keys)
     except Untrusted as e:
-        return {"status": status, "manifest": None, "entitlement": fresh, "says": str(e)}
+        named = raw.get("revision") if isinstance(raw, dict) else None
+        return {"status": status, "manifest": None, "entitlement": fresh, "says": str(e),
+                "named": named if isinstance(named, str) and REVISION.fullmatch(named) else None}
     if revision and manifest["revision"] != revision:
         return {"status": status, "manifest": None, "entitlement": fresh,
                 "says": f"the release channel answered with another release than {revision[:12]}"}
+    let_go = LET_GO.fullmatch(manifest["notes"] or "")
+    if second and not manifest["hold"] and not (let_go and (early or let_go[1] == "approved")):
+        return {"status": status, "manifest": None, "entitlement": fresh, "named": manifest["revision"],
+                "says": f"release {manifest['version']} is out for the early track only, and this fleet is not on it"
+                        if let_go else f"release {manifest['version']} is not let go for any fleet yet"}
     return {"status": status, "manifest": manifest, "entitlement": fresh, "says": None}
 
 
@@ -1156,18 +1182,19 @@ STATES = (KEPT, ROLLED_BACK, DONE, FAILED)
 # of a row: the hub looks for the commit first (hub.release_settles).
 UNCONFIRMED = "unconfirmed"
 # `room` is the hub's own step before a run (hub.release_work): the machine had too little memory for the checks, or the
-# disk of the records too little room for the copy that the schema check reads.
-STEPS = ("room", "hold", "branch", "clean", "pinned", "fetch", "have", "already", "minimum", "clone", "merge", "keep",
-         "schema", "selftest", "verify", "take", "push", "follow")
+# disk of the records too little room for the copy that the schema check reads. `machines` is another one: a machine of
+# the fleet does not hold the hub's own release keys yet (hub.release_machines).
+STEPS = ("room", "machines", "hold", "branch", "clean", "pinned", "fetch", "have", "already", "minimum", "clone",
+         "merge", "keep", "schema", "selftest", "verify", "take", "push", "follow")
 
 # **The cause of a run that did not end done** (the reliability plan of 21 November 2026, 3.2): one code of this fixed
 # list, read from git's own words and the machine's state at that moment, or None when nothing says which, never a
 # guess. The hub keeps it in the release's row and acts on its kind (hub.release_work): a network cause rests not at
 # all, and the hub probes the published repository at each poll until it answers (reaches); a lack of room rests the
 # rest of the day; a release that did not pass rests as before; the fleet's own causes are as before.
-MEMORY, DISK = "memory", "disk"
+MEMORY, DISK, MACHINES = "memory", "disk", "machines"
 KINDS = {"network": ("no_ipv4_route", "dns", "connect", "tls", "http", "timeout"), "room": (MEMORY, DISK),
-         "release": ("conflict", "check"), "fleet": ("busy", "hold", "branch", "own_changes")}
+         "release": ("conflict", "check"), "fleet": ("busy", "hold", "branch", "own_changes", MACHINES)}
 CAUSES = tuple(cause for causes in KINDS.values() for cause in causes)
 
 

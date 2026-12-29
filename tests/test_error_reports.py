@@ -352,9 +352,9 @@ class HealthBlock(unittest.TestCase):
         theirs = {
             "state": "verified held updating passed kept rolled_back done failed none other",
             "step": "room hold branch clean pinned fetch have already minimum clone merge keep schema selftest verify "
-                    "take push follow other",
+                    "take push follow machines other",
             "cause": "none no_ipv4_route dns connect tls http timeout memory disk conflict check busy hold branch "
-                     "own_changes other",
+                     "own_changes machines other",
             "check": "uplink ipv4_route ipv6_route dns channel upstream tailnet clock disk memory oom release_lag "
                      "firewall updates restart quiet egress network ssh npm updates_off macos_update egress_table "
                      "records schema timers release_start helper vault manager_session server_update other"}

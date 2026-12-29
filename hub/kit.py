@@ -1712,6 +1712,9 @@ def base_revision(data):
     return base
 
 
+UPDATE_STEP = "update_step:"    # kv + agent: the commit that this machine takes before the hub's own (request_update)
+
+
 def request_update(agent, desired):
     """Ask one machine's helper to update Fleet when it is idle. Returns "current" or "requested".
 
@@ -1727,10 +1730,22 @@ def request_update(agent, desired):
     Until 19 October 2026 it was manual, and the cost was not that somebody had to type three lines: it was that
     a release reached every machine except the hub's, which stayed two releases behind while `/ui/health` warned
     about it and offered an Update button that called a route refusing the manager. A screen that reports a
-    problem carries its fix, so the route takes the manager and a release asks it like the rest."""
+    problem carries its fix, so the route takes the manager and a release asks it like the rest.
+
+    **A machine that slept through a change of the release keys is asked for two updates**, one after the other: first
+    onto the commit that brings it the new keys (machine_commit), and at its report from there onto `desired`
+    (record_status, while UPDATE_STEP holds that first commit)."""
     st = q1("SELECT data FROM machine_status WHERE agent=?", (agent,))
-    if st and same_code(json.loads(st["data"]).get("revision"), desired):
+    rev = json.loads(st["data"]).get("revision") if st else None
+    named = desired if same_code(rev, desired) else machine_commit(desired, "agent", agent, takes=True)
+    if (kv_get(UPDATE_STEP + agent) or None) != (None if named == desired else named):
+        with area("quiet"):
+            kv_set(UPDATE_STEP + agent, None if named == desired else named)
+    if same_code(rev, desired):
         return "current"
+    if named != desired and same_code(rev, named):
+        return "requested"          # it took that commit and waits there for the others of its Mac: record_status asks
+    desired = named
     up = q1("SELECT state, desired FROM machine_updates WHERE agent=?", (agent,))
     if up and (up["state"], up["desired"]) == ("requested", desired):
         return "requested"          # asked already: apply_team asks every machine before a write asks its own agent

@@ -92,11 +92,14 @@ class HelperRoutes:
         helper is older than the release that keys its fetches (code_stranded), in the log by count, and every other
         one is refused. Anything else is refused (code_caller)."""
         caller, t0 = self.code_caller(), now()
+        self.code_space = None              # git's namespace for this fetch (vault_step), or the repository's own refs
         if caller is False:
             return False
         if caller:
             if advert and caller[0] != "join":
                 config_read_kept(caller, t0)
+            if caller[0] == "vault":        # one that lacks the hub's release keys finds the release that brings them
+                self.code_space = vault_step(caller[1])
             return True
         if not config_keyed_only() and not CODE_KEYED["unsure"]:     # no answer of git yet after a start: closed
             return True
@@ -193,6 +196,8 @@ class HelperRoutes:
         try:
             env = code_environment(self.command, path_info, query, None if body is None else len(body), ctype,
                                    protocol if CODE_PROTOCOL.fullmatch(protocol) else None)
+            if self.code_space:
+                env["GIT_NAMESPACE"] = self.code_space
             proc = subprocess.Popen([program, *CODE_BACKEND[1:]], env=env, cwd=env["GIT_PROJECT_ROOT"],
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     start_new_session=True)
@@ -299,9 +304,12 @@ class HelperRoutes:
             q("INSERT INTO server_status(server,data,reported) VALUES(?,?,?) ON CONFLICT(server) DO UPDATE SET "
               "data=excluded.data, reported=excluded.reported", (name, json.dumps(reading), now()))
         browser_room_seen(name, reading, now())         # build plan 04 (D6): a real shortage takes a place
-        head = config_head()        # P1: the hub's own tip now, beside the revision of the 30 s reading
-        return self.json(200, {"ok": True, "desired_revision": kit_revision(), "server": name,
-                               **({CONFIG_HEAD: head} if head else {})})
+        head, desired = config_head(), kit_revision()       # P1: the hub's own tip now, beside the 30 s reading
+        named = machine_commit(head or desired, "server", name) if head or desired else None
+        if named != (head or desired):
+            desired = named         # it slept through a change of the release keys: both fields say what it takes first
+        return self.json(200, {"ok": True, "desired_revision": desired, "server": name,
+                               **({CONFIG_HEAD: named} if head else {})})
 
     def server_egress(self, name):
         """POST /server/<name>/egress (owner feature hosts): the outgoing gate's counts, which the server's own service
@@ -428,7 +436,7 @@ class HelperRoutes:
                              **({"sign_in": "none"} if none else {"sign_in": "at_the_mac"} if here else {}),
                              **({"provider_label": account_label(none)} if none and account_label(none) else {})))
         head = config_head()        # fresh hub config tip, beside the status route's own (additive for older helpers)
-        return self.json(200, {"jobs": jobs, **({CONFIG_HEAD: head} if head else {})})
+        return self.json(200, {"jobs": jobs, **({CONFIG_HEAD: machine_commit(head, "server", name)} if head else {})})
 
     def server_signin(self, name):
         """POST /server/<name>/signin: this server asks the hub to sign one of its agents in (owner feature
@@ -555,6 +563,10 @@ class HelperRoutes:
             return self.json(400, {"error": f"invalid status report: {e}"})
         if secret_hit(json.dumps(data)):
             return self.json(422, {"error": "registered login refused"})
+        tip = config_head()         # its git reads run here, before LOCK, where record_status finds them (machine_step)
+        if tip:
+            for takes in (False, True):
+                machine_commit(tip, "agent", agent, data.get("revision"), takes=takes)
         with LOCK:
             # A delete or a rename holds this lock for its whole commit, so the name can leave while this report
             # waits for it. A report of a name that is gone writes nothing: its machine_status row would come back

@@ -267,7 +267,8 @@ def upkeep(record=None, timers=None, lock=None, owner=0):
     whether a timer of it is installed; `ran_at`, when it last ended, in whole seconds since the epoch, or None; `off`,
     whether it is switched off here (hubsetup.UPKEEP_OFF); `lock`, whether root's shared heavy-job lock is in place; and
     `agents`, for each agent's user a key of UPKEEP_STATES, or a newer release's. The lock is read here and not taken
-    from the record, so a server whose upkeep never ran names a missing one too. `owner` is root outside the tests."""
+    from the record, so a server whose upkeep never ran names a missing one too. `lists` is there only where the last
+    run knew root's lists of release keys: "new" or "old" (hubsetup.renew_keys). `owner` is root outside the tests."""
     try:
         held = os.lstat(lock or SHARED_JOB_LOCK)
         placed = stat.S_ISREG(held.st_mode) and held.st_uid == owner
@@ -282,7 +283,8 @@ def upkeep(record=None, timers=None, lock=None, owner=0):
         return facts
     if isinstance(kept, dict) and type(kept.get("ran_at")) is int and isinstance(kept.get("agents"), dict):
         facts.update(ran_at=kept["ran_at"], off=kept.get("off") is True,
-                     agents={name: word for name, word in kept["agents"].items() if isinstance(word, str)})
+                     agents={name: word for name, word in kept["agents"].items() if isinstance(word, str)},
+                     **({"lists": kept["lists"]} if kept.get("lists") in ("new", "old") else {}))
     return facts
 
 
@@ -3576,6 +3578,49 @@ def may_take(kit, target, run=None, floor=None, head="HEAD"):
     if other:
         return f"{new[:12]} is not release {version}: it differs in {other[0]}"
     return None
+
+
+def key_step(kit, old, new, run=None):
+    """(the commit that a checkout at `old` takes before `new`, None), (None, None) when it needs none, or (None, why
+    git could not say it).
+
+    may_take checks a release with the keys of the commit that the checkout runs, so a machine that slept while the
+    fleet's release keys changed knows no key of the newest release and refuses it, at each try. The last release
+    signed with a key that it knows carries the new key files: on that one it knows the next key. So this gives the
+    commit of the configuration ref just before the first release, from `old` on, that no key of `old` signed: the tree
+    of that last known release, with the owner's files of that day. The keys can change more than once: each call gives
+    the next step only. It names a commit and lets nothing through: the checkout's own may_take decides each move."""
+    import releases                     # here and not at the top: releases imports this module
+    first, last = _commit(kit, run, old), _commit(kit, run, new)
+    if not first or not last:
+        return None, f"{new if first else old} is not a commit of this checkout"
+    text = _blob(kit, run, last, RELEASE_FILE)
+    if text is None or text == _blob(kit, run, first, RELEASE_FILE):
+        return None, None
+    keys = releases.parse_keys(_blob(kit, run, first, RELEASE_KEYS) or "") + \
+        releases.parse_keys(_blob(kit, run, first, EARLY_KEYS) or "")
+
+    def known(rev):
+        try:
+            releases.check(json.loads(_blob(kit, run, rev, RELEASE_FILE) or ""), keys)
+        except (ValueError, releases.Untrusted):
+            return False
+        return True
+    if known(last):
+        return None, None
+    code, out, _ = _git(kit, run, "log", "--first-parent", "--format=%H", f"{first}..{last}", "--", RELEASE_FILE)
+    if code != 0:
+        return None, GitFailed(f"git could not list the releases between {first[:12]} and {last[:12]}")
+    taken = out.split()[::-1]           # the commits that brought a release, the oldest first
+    low, high = 0, len(taken) - 1       # the first unknown one is in taken[low:high + 1]: the last one is unknown
+    while low < high:
+        middle = (low + high) // 2
+        low, high = (middle + 1, high) if known(taken[middle]) else (low, middle)
+    step = _commit(kit, run, taken[low] + "^1") if low else None
+    if not step or not _descends(kit, run, first, step):
+        return None, None
+    problem = may_take(kit, step, run, head=first)
+    return (None, problem if isinstance(problem, GitFailed) else None) if problem else (step, None)
 
 
 def take(kit, target, run=None, floor=None, starts=None):

@@ -276,6 +276,7 @@ RELEASE_CHECK = VAULT_LIB + "/releases.py"          # this checkout's releases.p
 RELEASE_KEYS = VAULT_LIB + "/release-key.pub"       # the release keys that this machine pinned
 EARLY_KEYS = VAULT_LIB + "/early-key.pub"           # and the early ones: a fleet that takes releases early took one
 VAULT_FLOOR = VAULT_LIB + "/release-floor"          # the newest release whose vault.py the broker took (first_floor)
+HOST_PARTS = "/etc/ops-root"                        # ETC of host/ops-root: a server with the door's parts
 VAULT_LOCK = "/run/fleet-vault-program"             # vault.PROGRAM_LOCK: the folder of the program's lock
 RESERVED_USERS = (VAULT_USER, CENTRAL_USER)         # this machine's own users, which never become an agent's
 # The check itself, run by root as python3 -I -S with the root-owned copy first on its path: the revision of a
@@ -889,9 +890,10 @@ def vault_program_script(repo, branch=lifecycle.CONFIG_BRANCH):
     **What root's own clone proves, and the signature proves the rest** (DevOps plan 0.3). Root's own clone proves
     that nobody below root on this machine wrote those bytes. That they are the bytes the owner meant is the release
     signature: the ref's `release.json` is checked with root-owned copies of the check (`releases.py`, RELEASE_CHECK)
-    and of the release keys (RELEASE_KEYS), which the root step of the machine put in place and no release changes,
-    its revision must come after the floor of the releases this broker took (VAULT_FLOOR), and `vault.py` is read out
-    of that signed revision and never out of the ref's own tree. So whoever can push the configuration ref still
+    and of the release keys (RELEASE_KEYS), which the root step of the machine put in place and no release changes, but
+    for the one change of the keys that vault.renew_key_lists holds as fixed text; its revision must come after the
+    floor of the releases this broker took (VAULT_FLOOR), and `vault.py` is read out of that signed revision and never
+    out of the ref's own tree. So whoever can push the configuration ref still
     cannot put a program here: a release whose signature or floor is refused leaves the broker on its program.
 
     Nothing is fetched into a working tree and nothing of the fetched repository is ever run: the program is read
@@ -2741,11 +2743,12 @@ def apart_state(uid, held, run, root=""):
     return "restart_failed" if f"{uid} {mark}" in apart_lines(root + APART_RESTARTED) else "waits"
 
 
-def upkeep_record(off, own_ssh, held, run, root=""):
-    """Writes lifecycle.UPKEEP_RECORD, what the server's own reading says of this run (lifecycle.upkeep)."""
+def upkeep_record(off, own_ssh, held, run, root="", lists=None):
+    """Writes lifecycle.UPKEEP_RECORD, what the server's own reading says of this run (lifecycle.upkeep). `lists`:
+    "new" or "old", root's lists of release keys (renew_keys), or None on a server that has none."""
     agents = {name: apart_state(uid, held, run, root) for name, uid, _gid, _home in apart_accounts(root)}
     apart_put(root + lifecycle.UPKEEP_RECORD, json.dumps(
-        {"v": 1, "ran_at": int(time.time()), "off": off, "own_ssh": own_ssh, "agents": agents}) + "\n")
+        {"v": 1, "ran_at": int(time.time()), "off": off, "own_ssh": own_ssh, "agents": agents, "lists": lists}) + "\n")
 
 
 _APART_PY = ("import errno,hashlib,os,re,subprocess,tempfile\n"
@@ -3078,6 +3081,31 @@ def harden(service_user="fleet", check=False, run=None, root="", account=None):
     return said
 
 
+def renew_keys(root=""):
+    """The vault program's lists of release keys on this server become the new ones, once (vault.renew_key_lists), with a
+    line for each change and each list that stays old: "new", "old" when one of them is, or None where there is none.
+
+    A key of before signed the release that brings this step, so a program with the new lists refuses it. The lists wait
+    until the vault.py beside them is that release's, or none is there. Those of a server with the door's parts change
+    by its own ops-root, which the same release brings only after that server's check of it: here they are only read."""
+    try:
+        taken = vault.KEY_LISTS["release-key.pub"] in pathlib.Path(root + VAULT_LIB, "vault.py").read_text("utf-8")
+    except FileNotFoundError:
+        taken = True
+    except (OSError, ValueError):
+        taken = False
+    states = set()
+    for folder, write in ((VAULT_LIB, taken), (HOST_PARTS, False)):
+        said = harden_part(f"the release keys in {folder}", vault.renew_key_lists, folder, write, root)
+        state, changed, why = ("old", [], said) if isinstance(said, str) else said
+        states.add(state)
+        if state == "old" and not write and not why:
+            why = f"the release keys in {folder} are those of before: they change after that program took this release"
+        for line in filter(None, (*(changed if write else ()), why)):
+            say(line)
+    return "old" if "old" in states else "new" if "new" in states else None
+
+
 def maintain_machine(hub=False, own_ssh=False, run=None, root=""):
     """Run the system settings from root's signed kit. Root never reads or writes a service user's
     .npmrc during a maintenance pass. Install still sets that file when it makes the account. On the
@@ -3087,7 +3115,8 @@ def maintain_machine(hub=False, own_ssh=False, run=None, root=""):
 
     `own_ssh`: the server's SSH file is its owner's own (ops-root's MACHINE_REPAIR). No step here reads or writes SSH,
     each step leaves a setting that somebody made by hand, and Tailscale's own updates stay as that owner chose them.
-    UPKEEP_OFF switches the settings off on this server (upkeep_off).
+    UPKEEP_OFF switches the settings off on this server (upkeep_off), but never the one change of the release keys that
+    root's own programs check a release with (renew_keys): those are no setting.
 
     The shared heavy-job lock (shared_job_lock) comes before each agent's user gets settings of its own: from then on no
     agent sees another's job, and the lock alone keeps two heavy ones apart. Where it cannot be put in place, a server
@@ -3125,7 +3154,8 @@ def maintain_machine(hub=False, own_ssh=False, run=None, root=""):
         ("watchdog", harden_watchdog, at))
     for name, part, arguments in steps:
         say(harden_part(name, part, *arguments))
-    fault = harden_part("the upkeep's record", upkeep_record, off, own_ssh, held, run, root)
+    lists = renew_keys(root)
+    fault = harden_part("the upkeep's record", upkeep_record, off, own_ssh, held, run, root, lists)
     if fault:
         say(fault)
     # The Linux installers and ServerLibraries require libatomic1.
@@ -3187,6 +3217,11 @@ def maintain_central_vault(run=None, kit=ROOT_KIT, conf=CENTRAL_CONF, installed=
         return "the central vault keeps its program: its configuration names no owner key"
     program = [python, "-I", os.path.join(kit, "hubsetup.py")]
     code, out = run(program + ["kit-clone", "--hub-user", user])
+    if code and os.path.realpath(KIT) != os.path.realpath(kit) and owned(KIT):
+        # A clone from before kit_steps cannot walk over a change of the release keys. This program can be newer: a
+        # host's timer runs it from the release that the host took (ops-root's MACHINE_REPAIR), and it checks each
+        # step with the clone's own keys, as the clone's program does.
+        code, out = run([python, "-I", os.path.join(KIT, "hubsetup.py"), "kit-clone", "--hub-user", user])
     if code:
         return "the central vault keeps its program: root's own clone did not take the hub's release: " + \
             one_line(out)[-300:]
@@ -4297,7 +4332,7 @@ def hub_checkout(home):
 
 
 def kit_clone(hub_user="fleet", source=None, root_kit=None, checkout=None, git=None, own=None, keys=None,
-              first=False, tree=None, alone=None):
+              first=False, tree=None, alone=None, texts=None):
     """As root on the hub's machine: root's own clone of the published repository at the revision of the hub's signed
     release.json (the section above). Returns {"revision", "version", "state": "made"|"moved"|"there"|"kept"}.
 
@@ -4309,9 +4344,10 @@ def kit_clone(hub_user="fleet", source=None, root_kit=None, checkout=None, git=N
 
     checkout: the hub's own checkout, where release.json is read (default: hub_checkout of the hub user). source: the
     published repository (releases.DEFAULT_UPSTREAM); the signature names the commit, so it is the same commit from
-    any source. git, own, keys, tree and alone are for the tests: git_root, the step that gives the clone to root, the
-    release keys a run trusts when it cannot read them from the clone itself, the folder of this program, and
-    roots_alone."""
+    any source. A clone that stands at that commit already stays there (kit_stands). A clone whose keys are of before a
+    change of them takes the release that brings the next ones first (kit_steps). git, own, keys, tree, alone and texts
+    are for the tests: git_root, the step that gives the clone to root, the release keys a run trusts when it cannot
+    read them from the clone itself, the folder of this program, roots_alone, and hub_releases."""
     git, root_kit = git or git_root, root_kit or ROOT_KIT
     source = source or releases.DEFAULT_UPSTREAM
     checkout = checkout or hub_checkout(hub_account(hub_user)["home"])
@@ -4341,6 +4377,11 @@ def kit_clone(hub_user="fleet", source=None, root_kit=None, checkout=None, git=N
             return kit_first(root_kit, tree, commit, source, git, own)
         raise Stop(f"the hub's checkout {checkout} carries no {RELEASE_FILE} that can be read, so no release is "
                    f"signed for it yet: the hub writes one with the release it takes") from None
+    if there:
+        stands = kit_stands(raw, root_kit, git)
+        if stands:
+            return stands
+        kit_steps(raw, root_kit, source, git, own, texts or (lambda: hub_releases(checkout, hub_user)))
     trusted = releases.every_key(root_kit) if there else (keys if keys is not None else releases.every_key(KIT))
     try:
         manifest = releases.check(raw, trusted)
@@ -4352,6 +4393,31 @@ def kit_clone(hub_user="fleet", source=None, root_kit=None, checkout=None, git=N
         # hub writes no release.json for a held release, so this one is its user's, signed as it is.
         raise Stop(f"release {manifest['version']} ({revision[:12]}) is held: no fleet takes it, so root's own clone "
                    f"stays where it is")
+    return kit_take(manifest, there, root_kit, source, git, own)
+
+
+def kit_stands(raw, root_kit, git):
+    """kit_clone's answer for a clone that stands at the very commit that the hub's text names, with each file as that
+    commit has it and no other file; else None. **It asks for no signature**: the clone took this commit under a
+    signature of the keys that it had then. A release that changes the keys is signed by a key that it takes out, so a
+    clone that took it knew no key of its text any more, and refused it on each later run until the next release came.
+    Nothing is fetched, moved or written here. A text that holds its release gets no answer, and kit_clone refuses it."""
+    try:
+        manifest = releases.read_manifest(raw)
+    except releases.Untrusted:
+        return None
+    revision = manifest["revision"]
+    if manifest["hold"] or git("rev-parse", "HEAD", cwd=root_kit)[:2] != (0, revision) or \
+            git("--no-optional-locks", "status", "--porcelain", "--untracked-files=all", cwd=root_kit)[:2] != (0, ""):
+        return None
+    say(f"root's own clone is at release {manifest['version']} already ({revision[:12]})")
+    return {"revision": revision, "version": manifest["version"], "state": "there"}
+
+
+def kit_take(manifest, there, root_kit, source, git, own):
+    """kit_clone's move: root's clone at the revision of `manifest`, a release that its keys verified and that is not
+    held. A clone that is `there` only goes forward."""
+    revision = manifest["revision"]
     if there:
         code, current, _ = git("rev-parse", "HEAD", cwd=root_kit)
         if code != 0:
@@ -4376,6 +4442,85 @@ def kit_clone(hub_user="fleet", source=None, root_kit=None, checkout=None, git=N
     (own or give_to_root)(root_kit)
     say(f"root's own clone is at release {manifest['version']} ({revision[:12]}) in {root_kit}")
     return {"revision": revision, "version": manifest["version"], "state": "moved" if there else "made"}
+
+
+KIT_STEPS = 4                       # changes of the release keys that one run walks over (kit_steps)
+KIT_TEXTS = 4 << 20                 # bytes of release texts that root reads from the hub's checkout, thousands of them
+
+
+def kit_steps(raw, root_kit, source, git, own, texts):
+    """**A clone that slept over a change of the release keys** (29 December 2026) knows no key of the release that the
+    hub runs, and refused it, and each one after it, for good. The last release that its own keys verify brought the
+    next keys, so root's clone takes that one first, and then knows the hub's: the way of a machine's checkout
+    (lifecycle.key_step). Each step passes what any move of the clone passes: a signature of the clone's own keys of
+    that moment, no hold, and only forward; and it is on the way to the release of `raw`. `texts` gives the release
+    texts that the hub took, the newest first: words of the hub's user, which open nothing without a signature, as the
+    release.json that this user shows (hub_releases). With no such text the clone stays, and kit_clone says why."""
+    def signed(text):
+        try:
+            return releases.check(text, releases.every_key(root_kit))
+        except releases.Untrusted:
+            return None
+    try:
+        wanted = releases.read_manifest(raw)["revision"]
+    except releases.Untrusted:
+        return
+    for _ in range(KIT_STEPS):
+        if signed(raw):
+            return
+        step = next((one for one in map(signed, texts()) if one and not one["hold"]), None)
+        current = git("rev-parse", "HEAD", cwd=root_kit)[1]
+        if not step or step["revision"] == current or git("fetch", "-q", source, cwd=root_kit)[0] != 0 or \
+                any(git("merge-base", "--is-ancestor", old, new, cwd=root_kit)[0] != 0
+                    for old, new in ((current, step["revision"]), (step["revision"], wanted))):
+            return
+        say(f"root's own clone does not know the keys of the hub's release: it takes release {step['version']} first, "
+            f"the last one that its own keys verify")
+        kit_take(step, True, root_kit, source, git, own)
+
+
+def hub_releases(checkout, hub_user, runs=None):
+    """The release texts (release.json) that the hub took, the newest first, from the history of its checkout; [] when
+    they cannot be read. git runs there as the hub's user and never as root, because the settings of that repository
+    are that user's and can name programs, and root reads no more than KIT_TEXTS of what it says. runs: what comes
+    before `git`, for the tests."""
+    if runs is None:
+        try:
+            home = hub_account(hub_user)["home"]
+        except Stop:
+            return []                   # no such user here, so nobody to run git as
+        runs = ["timeout", "-k", "5", "120", "runuser", "-u", hub_user, "--", "env", "-i", f"HOME={home}",
+                "PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "GIT_TERMINAL_PROMPT=0"]
+
+    def asked(*words, given=b""):
+        try:
+            with subprocess.Popen([*runs, "git", "-C", checkout, *words], cwd="/", stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+                threading.Thread(target=hand_in, args=(child, given), daemon=True).start()
+                said = child.stdout.read(KIT_TEXTS + 1)
+                if len(said) > KIT_TEXTS:
+                    child.kill()
+                    return b""
+        except OSError:
+            return b""
+        return said if child.returncode == 0 else b""
+
+    def hand_in(child, given):
+        with contextlib.suppress(OSError, ValueError):
+            child.stdin.write(given)
+            child.stdin.close()
+    commits = [one for one in asked("log", "--first-parent", "--max-count=4000", "--format=%H", "HEAD", "--",
+                                    RELEASE_FILE).decode("ascii", "replace").split() if releases.REVISION.fullmatch(one)]
+    said, texts = asked("cat-file", "--batch", given="".join(f"{one}:{RELEASE_FILE}\n" for one in commits).encode()), []
+    while said:
+        head, _, said = said.partition(b"\n")
+        size = head.split()[-1] if head.split()[1:2] == [b"blob"] else b""
+        if not size.isdigit():
+            continue                    # "<commit>:release.json missing": a commit that took the file away
+        text, said = said[:int(size)], said[int(size) + 1:]
+        with contextlib.suppress(ValueError, RecursionError):
+            texts.append(json.loads(text.decode("utf-8")))
+    return texts
 
 
 def kit_kept(root_kit, checkout, source, git, own):

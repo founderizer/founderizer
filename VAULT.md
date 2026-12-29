@@ -1201,6 +1201,34 @@ host.
   made from: the repository's name in its source line, the hub's address in `vault.json`, or root's own `vault.py`.
   A hub machine with no server
   service tries a failed first run of the local program again only at `hub.sh` or the Mac's round.
+- **The keys that check a release.** Root's own programs of a Linux server check each release with two lists of keys,
+  `release-key.pub` and `early-key.pub`, in `/usr/local/lib/fleet-vault`, in `/etc/ops-root` on a server with the
+  door's parts, and in `/etc/fleet-door` on the door. An installer writes them. A release changes them only once: the
+  one that replaces the old release keys brings the two new lists as fixed text (`renew_key_lists` in `vault.py` and,
+  word for word, in `host/ops-root`). A key of before signed that release, so a program with the new lists refuses it.
+  Each list therefore changes only after its own program took that release: the door's by the door's timer; the lists
+  in `/etc/ops-root` by the server's own `ops-root`, which that release brings, on its next call; the vault program's by
+  root's upkeep of the server, once the `vault.py` beside them is that release's, or by `vault.py configure`. The step
+  runs only where each old line is one of the five that Founderizer used before. Where one line is not, neither list
+  changes. The hub's facts of that server, or for `/etc/ops-root` the door's record of its hosts' updates, then say
+  that the lists hold the keys of before. In the vault program's folder the step also writes the two new hashes into
+  the lines of these lists in the server's own alarm, if it has such lines. The program that says "done" is the one
+  that changed the lists, so the proof is a read of the two files from outside the server. After that change nobody
+  runs a set-up or repair line of an older version on any server: it writes the lists of before back. Where the upkeep
+  runs, its next run puts the new ones in place, at most 15 minutes later; on another server they stay old until the
+  app or a line of the new version comes. An image or a copy of a whole server from before the change brings the old
+  lists back too, and needs the same step after it. A set-up line of an older version also writes that version's
+  `releases.py`, `fleet-agent-user` and sudoers files. The upkeep does not write these. So where their hashes in the
+  server's alarm are newer, that alarm does not end by itself, and somebody must put the files right by hand.
+- **A machine that was off while that release went by.** Its lists of before refuse each later release. So the hub gives
+  it that one release first, and its own release after it (`key_release` in `hub/owner_knowledge.py`). The door names
+  the keys that it holds when it asks for a release, and asks for that release by the server's name when `ops-root` on
+  a server refuses one for its keys. For a vault program, the hub knows by its checksum that it is from before the
+  change, and answers its fetch from a second ref of the fleet's repository. Each program checks the signature with its
+  own lists and never goes back to an earlier release, so the hub's choice lets nothing through. The hub reads that
+  release from its own history, or from the first release address, which keeps it. A vault program that takes the
+  fleet's code another way than at the hub's port gets no such step: the hub waits for it before the next release, for
+  at most 3 days, and after that `vault.py` and the lists come from the app or from a line of the new version.
 - The owner's Mac app brings the central vault to the `vault.py` of the hub's release by itself. It runs the root step
   of the install over the owner's SSH connection. That step takes only a release that a key in root's own clone
   accepts, and that comes after the clone's revision (`hub.py`, `hubsetup.py`, `Sources/FleetCore/CentralVaultPlan.swift`).

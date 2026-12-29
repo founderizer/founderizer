@@ -3156,21 +3156,37 @@ def door_approvals(src):
             "modes": door_modes_served()}
 
 
-def door_release(src):
+def door_release(src, runs=None, names=None, host=None):
     """GET /door/release: the signed manifest of the release that this hub runs, answered only to the door's own
     address (DevOps plan 13, item 2). The door's follow timer checks it with the door's own pinned keys and takes it,
-    as every machine of the fleet takes the hub's revision, so this route only carries it."""
+    as every machine of the fleet takes the hub's revision, so this route only carries it. A door that lacks the keys
+    of the hub's release gets the release that brings them first (key_release).
+
+    runs, names: what the door says of itself, the revision that it runs and the release keys that it holds
+    (door.named_keys). host: the name of a host of the door's that refused the hub's release for its keys, for which
+    the door asks that first release (door.first_release). All three are hints and let nothing through: they only pick
+    which signed release is carried, and the door and its host check it as each other one."""
     door = TEAM.get("door") or {}
     if not door.get("address") or src != door["address"]:
         raise Refusal(403, "this is the door's route")
-    try:
-        with open(os.path.join(kit_dir(), "release.json"), encoding="utf-8") as f:
-            manifest = json.load(f)
-    except (OSError, ValueError):
-        manifest = None
-    if not isinstance(manifest, dict):
+    manifest = hub_release()
+    if manifest is None:
         raise Refusal(404, "this hub runs no signed release")
-    return manifest
+    named = [releases.parse_keys(name) for name in (names if isinstance(names, str) else "").split(",")]
+    keys = None if host or len(named) > 2 * releases.MAX_KEYS or any(len(one) != 1 for one in named) else \
+        tuple(one[0] for one in named)
+    first = key_release(manifest, keys)
+    if host:
+        said = f"the door asks for its server {host if HOST_NAME.fullmatch(host) else '(no name)'}, which lacks them"
+    else:
+        runs = runs if isinstance(runs, str) and COMMIT_ID.fullmatch(runs) else None
+        row = runs and q1("SELECT version FROM releases WHERE revision=?", (runs,))
+        said = (f"the door runs release {row['version'] if row else 'that this hub never took'} ({runs[:12]})" if runs
+                else "the door does not say what it runs") + \
+            (" and names the keys " + ", ".join(base64.b64encode(key).decode()[:8] for key in keys)
+             if keys else " and names no key")
+    key_release_said("door " + (host or ""), first, manifest, said)
+    return first or manifest
 
 
 def door_fetched(src, copy, digest):

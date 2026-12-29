@@ -100,6 +100,7 @@ class SSHBaseline(unittest.TestCase):
             account = stack.enter_context(patch.object(hubsetup.pwd, "getpwnam"))
             for part in ("tailscale", "swap", "memory", "panic", "watchdog"):
                 stack.enter_context(patch.object(hubsetup, "harden_" + part))
+            stack.enter_context(patch.object(hubsetup, "renew_keys"))
             stack.enter_context(patch.object(hubsetup, "say"))
             stack.enter_context(patch.object(hubsetup.shutil, "which", return_value="/usr/bin/apt-get"))
             vault = stack.enter_context(patch.object(hubsetup, "maintain_central_vault", return_value=None))
@@ -305,8 +306,9 @@ class CentralVaultRelease(unittest.TestCase):
                 tried.append(argv[3])
                 return (1, "fetch refused") if argv[3] == "kit-clone" else (0, "")
 
-            self.assertIn("did not take the hub's release", hubsetup.maintain_central_vault(
-                run=refused, kit=str(kit), conf=str(conf), installed=str(lib / "vault.py"), owned=lambda _: True))
+            with patch.object(hubsetup, "KIT", str(kit)):               # a cloud hub's timer: the clone's own program
+                self.assertIn("did not take the hub's release", hubsetup.maintain_central_vault(
+                    run=refused, kit=str(kit), conf=str(conf), installed=str(lib / "vault.py"), owned=lambda _: True))
             self.assertEqual(tried, ["kit-clone"])
             self.assertEqual((lib / "vault.py").read_bytes(), b"release 2", "a clone that did not move installs nothing")
             self.assertIn("not root's alone", hubsetup.maintain_central_vault(
@@ -317,6 +319,32 @@ class CentralVaultRelease(unittest.TestCase):
                                                               installed=str(lib / "vault.py"), owned=lambda _: True))
             self.assertEqual(calls, [], "a machine with no central vault runs nothing")
 
+
+    def test_a_clone_whose_program_cannot_take_the_release_is_moved_by_the_newer_one_that_runs(self):
+        """A clone that slept over a change of the release keys holds a program from before kit_steps, which refuses
+        every release from then on; the host's timer runs the program of the release that the host took."""
+        with tempfile.TemporaryDirectory() as root:
+            kit, newer, conf = Path(root, "kit"), Path(root, "newer"), Path(root, "vault.json")
+            (kit / ".git").mkdir(parents=True)
+            newer.mkdir()
+            conf.write_text(json.dumps({"hub_uid": os.getuid(), "owner_keys": ["first"]}))
+            user = __import__("pwd").getpwuid(os.getuid()).pw_name
+            for mine, exits, tried in ((lambda _: True, 0, [kit, newer]), (lambda _: True, 1, [kit, newer]),
+                                       (lambda path: path == str(kit), 0, [kit])):
+                ran = []
+
+                def run(argv):
+                    ran.append(argv)
+                    return (1, "not a release that this clone can trust") if len(ran) == 1 else (exits, "")
+                with self.subTest(exits=exits, tried=len(tried)), patch.object(hubsetup, "KIT", str(newer)):
+                    said = hubsetup.maintain_central_vault(run=run, kit=str(kit), conf=str(conf), owned=mine,
+                                                           installed=str(kit / "none"))
+                    self.assertEqual([one for one in ran if one[3] == "kit-clone"],
+                                     [["/usr/bin/python3", "-I", str(one / "hubsetup.py"), "kit-clone", "--hub-user",
+                                       user] for one in tried])
+                    self.assertEqual("did not take the hub's release" in said, exits == 1 or len(tried) == 1)
+                    self.assertEqual([one[2] for one in ran if one[3] == "central-vault"],
+                                     [] if exits or len(tried) == 1 else [str(kit / "hubsetup.py")])
 
     def test_root_s_clone_moves_for_one_run_at_a_time(self):
         """kit-clone holds its own lock while it moves root's clone, so root's timer and a Mac's root step never move it

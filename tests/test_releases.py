@@ -111,8 +111,12 @@ def update_with(run):
     return made
 
 
-def manifest(revision, version="2026.10.2", *, notes=None, minimum=None, hold=False, seed=SEED, signature=None):
-    """One manifest of 4.3, signed as the website signs it."""
+ASKED = "https://channel.invalid/releases/2/"       # the one address that a hub of this tree asks
+LET_GO = "https://platform.founderizer.com/releases/let-go/approved/1"     # the notes of a release for every fleet
+
+
+def manifest(revision, version="2026.10.2", *, notes=LET_GO, minimum=None, hold=False, seed=SEED, signature=None):
+    """One manifest of 4.3, signed as the website signs it, let go for every fleet unless `notes` says another word."""
     body = {"revision": revision, "version": version, "notes": notes, "minimum": minimum, "hold": hold}
     signed = signature if signature is not None else \
         base64.b64encode(releases.sign(seed, releases.signed_text(body))).decode()
@@ -303,13 +307,23 @@ class SecondOpinion(unittest.TestCase):
 # ---------------------------------------------------------------- the manifest and the key file
 
 # The SHA-256 of each key file as root's own copies of it hold it (the vault program's, the door's, ops-root's and a
-# hub's installer tree), and as the devops repository pins those copies (hosts/*/access-drift/trust-anchors.tsv). No
-# release writes those copies, so a change of a key file, a comment included, changes its line here, and the root
-# step that writes the copies moves the pins to it. early-key.pub's line is the file of step 7a of the move to the
-# release server (the release server's key as the second key line); step 7e moves root's copies and their pins to it
-# from 6d7f35fb813d341074a51acf2c8ec7d2f9c075b327d6a014d66fd1cb354acc8e.
-ROOT_COPIES_SHA256 = {"release-key.pub": "ebbb42d785c7c1f0eeb10cd8680073222e3d5182f4f03d57103f2ba5f1e9ae2e",
-                      "early-key.pub": "b60c627cb286e079c10e2d2ccb8d68592028642177d36a692c0190ce94bb3269"}
+# hub's installer tree), and as the devops repository pins those copies (hosts/*/access-drift/trust-anchors.tsv). A
+# change of a key file, a comment included, changes its line here, and those pins move before a server gets the file:
+# from ebbb42d785c7c1f0eeb10cd8680073222e3d5182f4f03d57103f2ba5f1e9ae2e and
+# b60c627cb286e079c10e2d2ccb8d68592028642177d36a692c0190ce94bb3269 for the change of every release key.
+ROOT_COPIES_SHA256 = {"release-key.pub": "7477c38cfa598fd39fafcd2e4287bf3c2cb554668bc8f8db584bf696771db425",
+                      "early-key.pub": "a503fdfdda9714ce2b1de0079c102680114a6f4a9ba89a751a3b8ed7528e7f3a"}
+# Every key that signed a release before that change, by its public line: the website's own (to 2026.11.200), the
+# owner's Mac's approve key, the spare, that Mac's early key and the release server's early key. Each private half was
+# or is where a program could use it, so no file, program or app that a fleet gets may trust one of them again.
+ENDED_KEYS = ("Rx2H3IQWLleJlIx+4x2ckg0JN4d+CGjfF0Zkeon6vmg=", "8Gc80zgZcWqA7nX3+lChW09v2cOSi0lfjf4OzFiY2Ao=",
+              "pQ2RwJ1nL5KXI7dv6Pt71GHMqk61hMA0NQmPUwlSFiY=", "VxNkV9MNGrcPp62dGE9/mQjXsfgq7WAfWfnNzWSGZe4=",
+              "deMR1BcDJwZbVrw7y9NB2d7cTd5Vdsf7f9MBFW7WUT4=")
+# The sixth, which was never in a key file: the release server's own key for Mac builds, a line of the Mac app alone.
+ENDED_APP_KEY = "iiOut854Kb4rPESXU11yotDsTZNCyeyJVChKxSbEKts="
+# The one source of each app that holds the release keys which the app trusts (no app is in the published copy).
+APP_KEY_SOURCES = ("app/Sources/FleetCore/AppUpdate.swift", "app/windows/Founderizer.Windows/Update/ReleaseChannel.cs")
+
 
 class Manifest(unittest.TestCase):
     def setUp(self):
@@ -337,17 +351,58 @@ class Manifest(unittest.TestCase):
             self.assertEqual(self.key_file(wrong), (), wrong[:20])
 
     def test_the_keys_shipped_in_this_repository_are_the_ones_the_hub_would_use(self):
-        """Both key files of this tree read whole, as every fleet and every root copy of them reads them, give at
-        least one key, and are byte for byte the files that root's own copies take (ROOT_COPIES_SHA256). Bugs: a line
-        that does not read (a word pasted before a key, a comment on a key's own line) makes that file carry nothing,
-        so each fleet that trusts it refuses each release that a key of it signed, and no release can bring such a
-        fleet the repaired file; and a change of a key file's words alone (484dd69c9, undone by cc78669c2) makes the
+        """release-key.pub of this tree reads whole, as every fleet and every root copy of it reads it, and gives the
+        release key and its spare, and no third; early-key.pub is there and names no key; and both are byte
+        for byte the files that root's own copies take (ROOT_COPIES_SHA256). Bugs: a line that does not read (a word
+        pasted before a key, a comment on a key's own line) makes that file carry nothing, so each fleet that trusts it
+        refuses each release that a key of it signed, and no release can bring such a fleet the repaired file; a line
+        in early-key.pub, which every fleet's check of a release that it took reads too, trusts one key more than the
+        two that the owner knows; and a change of a key file's words alone (484dd69c9, undone by cc78669c2) makes the
         next install differ from root's pinned copies on each pinned server, or a root step write bytes that no pin
         names."""
+        self.assertEqual(len(releases.read_keys(ROOT)), 2, "release-key.pub reads as another number of keys")
+        with open(os.path.join(ROOT, releases.EARLY_KEY_FILE), encoding="utf-8") as f:
+            self.assertEqual([line for line in f if line.strip() and not line.startswith("#")], [])
         for name in ("release-key.pub", "early-key.pub"):
-            self.assertTrue(releases.read_keys(ROOT, name), f"{name} of this tree carries no key that it reads whole")
             with open(os.path.join(ROOT, name), "rb") as f:
                 self.assertEqual(hashlib.sha256(f.read()).hexdigest(), ROOT_COPIES_SHA256[name], name)
+
+    def test_no_key_that_signed_a_release_before_the_change_is_trusted_again(self):
+        """Not in one of the two key files, not as a line of the entitlement key's, and not in the words of the source
+        that gives each app its keys. The six are six keys, so a line that was cut or typed wrong here holds nothing
+        back. Bug: an app keeps a line of before, the release server's own line for Mac builds included, so whoever
+        holds that key still gives every Mac or PC a build."""
+        lines = (*ENDED_KEYS, ENDED_APP_KEY)
+        ended = [base64.b64decode(line, validate=True) for line in lines]
+        self.assertEqual([len(key) for key in ended], [32] * 6)
+        self.assertEqual(len(set(ended)), 6)
+        for name in (releases.KEY_FILE, releases.EARLY_KEY_FILE, releases.ENTITLEMENT_KEY_FILE):
+            self.assertEqual(set(releases.read_keys(ROOT, name)) & set(ended), set(), name)
+        for name in APP_KEY_SOURCES if os.path.isdir(os.path.join(ROOT, "app")) else ():
+            with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+                text = f.read()
+            self.assertEqual([line for line in lines if line in text], [], name)
+
+    @unittest.skipUnless(os.path.isdir(os.path.join(ROOT, "app")), "the published repository has no app folder")
+    def test_both_apps_trust_exactly_the_keys_of_the_key_file(self):
+        """The Mac app (AppUpdate.swift) and the Windows app (ReleaseChannel.cs) ship the lines of release-key.pub, in
+        its order, and no early key, as early-key.pub names none. Bug: the key files change and one app does not, so
+        that app goes on trusting the keys from before and refuses each build that a new one signed."""
+        with open(os.path.join(ROOT, releases.KEY_FILE), encoding="utf-8") as f:
+            wanted = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+        self.assertTrue(wanted, "release-key.pub names no key")
+        with open(os.path.join(ROOT, "app", "Sources", "FleetCore", "AppUpdate.swift"), encoding="utf-8") as f:
+            mac = f.read()
+        with open(os.path.join(ROOT, "app", "windows", "Founderizer.Windows", "Update", "ReleaseChannel.cs"),
+                  encoding="utf-8-sig") as f:
+            windows = f.read()
+        shipped = re.findall(r'^ +public static let shippedKeys = """\n(.*?)\n +"""\n', mac, re.S | re.M)
+        self.assertEqual([block.split() for block in shipped], [wanted], "AppUpdate.swift")
+        shipped = re.findall(r'^ +public const string ShippedKeys =([^;]*);', windows, re.M)
+        self.assertEqual(["".join(re.findall(r'"([^"]*)"', text)).split("\\n") for text in shipped], [wanted + [""]],
+                         "ReleaseChannel.cs")
+        self.assertEqual(re.findall(r"^ +public static let earlyKeys = (.*)", mac, re.M), ['""'])
+        self.assertEqual(re.findall(r"^ +public const string EarlyKeys = (.*);", windows, re.M), ['""'])
 
     def test_a_manifest_is_read_field_by_field(self):
         good = manifest("a" * 40, notes="https://platform.founderizer.com/releases/2026.10.2", minimum="b" * 40)
@@ -2029,8 +2084,7 @@ class HubRoutes(OwnerAPI):
     # ---- the poll
 
     def test_a_check_records_the_release_the_channel_offers(self):
-        with self.channel(manifest("a" * 40, version="2026.10.3",
-                                   notes="https://platform.founderizer.com/releases/2026.10.3")):
+        with self.channel(manifest("a" * 40, version="2026.10.3")):
             code, answer = self.press("check")
             self.assertEqual((code, answer["started"], answer["applying"]), (200, True, False))
             self.finish()
@@ -2039,7 +2093,7 @@ class HubRoutes(OwnerAPI):
         one = state["releases"][0]
         self.assertEqual((one["revision"], one["version"], one["state"], one["hold"], one["applied"]),
                          ("a" * 40, "2026.10.3", "verified", False, False))
-        self.assertEqual(one["notes"], "https://platform.founderizer.com/releases/2026.10.3")
+        self.assertEqual(one["notes"], "https://github.com/founderizer/founderizer/commit/" + "a" * 40)
         self.assertEqual(state["last_check"]["status"], 200)
         self.assertIsNone(state["last_check"]["says"])
         self.assertEqual(state["revision"], git("rev-parse", "HEAD", cwd=self.kit))      # and nothing moved
@@ -2153,7 +2207,7 @@ class HubRoutes(OwnerAPI):
         Until the release that brought this, it did not ask at all. It asks with no token, at most once in the poll
         time. Its hub runs as hub.sh installs it, and its checkout is on the configuration ref."""
         self.assertFalse(self.releases_state()["entitlement"]["have_token"])
-        latest = ("https://channel.invalid/releases/latest", None)
+        latest = (ASKED + "latest", None)
         with self.installed():
             self.assertTrue(hub.installed_hub())
             self.assertEqual(self.swept(), [latest])
@@ -2223,7 +2277,7 @@ class HubRoutes(OwnerAPI):
             git("checkout", "-q", hub.CONFIG_BRANCH, cwd=self.kit)
             self.assertEqual(self.swept(), [])                                      # still in the same poll time
             self.assertEqual(self.swept(hub.now() + hub.RELEASE_POLL + 1),
-                             [("https://channel.invalid/releases/latest", None)])
+                             [(ASKED + "latest", None)])
 
     def test_a_fleet_that_holds_an_entitlement_polls_as_before_whatever_its_checkout(self):
         """The path from before this release, unchanged: a fleet with an entitlement asks with it as the bearer,
@@ -2234,10 +2288,10 @@ class HubRoutes(OwnerAPI):
         self.assertEqual(self.press("entitlement", token=token)[0], 200)
         git("checkout", "-q", "-b", "main", cwd=self.kit)
         self.assertFalse(hub.installed_hub())
-        self.assertEqual(self.swept(), [("https://channel.invalid/releases/latest", token)])
+        self.assertEqual(self.swept(), [(ASKED + "latest", token)])
         self.assertEqual(self.swept(), [])                                          # the poll's own gate, as before
         self.assertEqual(self.swept(hub.now() + hub.RELEASE_POLL + 1),
-                         [("https://channel.invalid/releases/latest", token)])
+                         [(ASKED + "latest", token)])
 
     def test_the_owners_own_check_does_not_postpone_the_automatic_update(self):
         """The sweep is the only thing that ever applies a release by itself, and it reaches the update only past
@@ -3168,6 +3222,9 @@ class HubUpdates(Repositories, HubRoutes):
         hub._release["thread"] = None
         git("remote", "set-url", "origin", self.origin, cwd=self.kit)
         self.no_release_file()
+        for agent in TEAM["agents"]:        # each machine runs what the hub runs (hub.release_machines)
+            hub.q("INSERT INTO machine_status(agent,data,reported) VALUES(?,?,?)",
+                  (agent, json.dumps({"revision": self.pinned}), hub.now()))
 
     @staticmethod
     def restarts():
@@ -3404,8 +3461,8 @@ class HubUpdates(Repositories, HubRoutes):
     def readings(self, *features):
         for name in TEAM["agents"]:
             hub.q("INSERT INTO machine_status(agent,data,reported) VALUES(?,?,?) ON CONFLICT(agent) DO UPDATE SET "
-                  "data=excluded.data, reported=excluded.reported", (name, json.dumps({"features": list(features)}),
-                                                                     hub.now()))
+                  "data=excluded.data, reported=excluded.reported",
+                  (name, json.dumps({"revision": self.pinned, "features": list(features)}), hub.now()))
 
     def test_a_commit_of_another_writer_during_the_checks_gets_the_hub_s_restore_and_the_release_lands(self):
         """The hub's own judge of a tip that moved under the push (kit_held): an outsider's knowledge file that lands
@@ -4414,11 +4471,10 @@ class HubUpdates(Repositories, HubRoutes):
         table[before] = manifest(before, "2026.11.121")
         fetch = channel_of(table)
         self.assertEqual(self.sweep(fetch), {"2026.11.122": ("verified", None), "2026.11.121": (releases.DONE, "follow")})
-        self.assertEqual(fetch.seen, ["https://channel.invalid/releases/latest",
-                                      "https://channel.invalid/releases/" + before])
+        self.assertEqual(fetch.seen, [ASKED + "latest", ASKED + before])
         self.assertEqual((self.kit / "hub.py").read_text(), "# the hub\nVERSION = 2\n")
         self.assertEqual(self.sweep(fetch)["2026.11.122"], (releases.DONE, "follow"))
-        self.assertEqual(fetch.seen[2:], ["https://channel.invalid/releases/latest"])
+        self.assertEqual(fetch.seen[2:], [ASKED + "latest"])
         self.assertEqual((self.kit / "hub.py").read_text(), "# the hub\nVERSION = 3\n")
         self.assertEqual([r["version"] for r in self.releases_state()["releases"]], ["2026.11.122", "2026.11.121"])
 
@@ -4447,10 +4503,10 @@ class HubUpdates(Repositories, HubRoutes):
             with patch.object(releases, "latest", functools.partial(releases.latest, fetch=fetch)):
                 self.assertEqual(self.press("check")[0], 200)
                 self.finish()
-            self.assertEqual(fetch.seen, ["https://channel.invalid/releases/latest"], minimum)
+            self.assertEqual(fetch.seen, [ASKED + "latest"], minimum)
         fetch = channel_of({"latest": manifest(released)})
         self.assertEqual(self.sweep(fetch), {"2026.10.2": (releases.DONE, "follow")})
-        self.assertEqual(fetch.seen, ["https://channel.invalid/releases/latest"])
+        self.assertEqual(fetch.seen, [ASKED + "latest"])
 
     def by_version(self):
         return {r["version"]: r["state"] for r in self.releases_state()["releases"]}
@@ -4506,7 +4562,7 @@ class HubUpdates(Repositories, HubRoutes):
         with self.installed():
             self.assertEqual(self.sweep(fetch), {"2026.10.2": (releases.DONE, "follow")})
         self.assertEqual([(one["url"], one["token"]) for one in fetch.seen],
-                         [("https://channel.invalid/releases/latest", None)])
+                         [(ASKED + "latest", None)])
         one = self.newest()
         self.assertEqual((one["automatic"], one["pinned"]), (True, self.pinned))
         self.assertEqual((self.head(), self.ref(hub.CONFIG_BRANCH)), (one["reached"], one["reached"]))
@@ -4641,6 +4697,7 @@ class HubUpdates(Repositories, HubRoutes):
         git("push", "-q", "origin", "HEAD:" + hub.CONFIG_BRANCH, cwd=self.kit)
         hub._revision_cache.update(at=0.0, value=None)
         self.pinned = self.head()
+        hub.q("UPDATE machine_status SET data=?", (json.dumps({"revision": self.pinned}),))   # each machine took it too
         self.assertTrue(self.releases_state()["have_release_key"])
         code, _ = self.run_update(self.publish(self.code(2)), seed=NEXT_SEED)
         self.assertEqual(code, 200)

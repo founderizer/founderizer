@@ -1263,8 +1263,11 @@ FLEET_REFUSED = {"same": "compares no files", "covers": "compares no files", "dr
 @form("help", write=False, help="the forms of this host, and the release that this file came from")
 def do_help(req, data):
     """The forms; its first line is the door's reading of this file (door.py, update_hosts): its version, the host's
-    mode, and the release that self-update gave it, or none for the copy of an install."""
+    mode, and the release that self-update gave it, or none for the copy of an install. Where this host's lists of
+    release keys stay those of before, its last line says why, and the door reads that one too (renew_key_lists)."""
     lines = [f"{f['name']:<17} {f['kind']:<6} {f['help']}" for f in FORMS.values()]
+    stay = renew_key_lists()
+    lines += [f"release keys of before: {stay}"] if stay else []
     release = read(RELEASE_FILE).strip()
     return f"ops-root {VERSION}, mode {mode()}, release {release if SHA1.fullmatch(release) else 'none'}\n" + \
         "\n".join(lines)
@@ -8613,6 +8616,79 @@ def file_keys(path):
     return keys[:4]
 
 
+# One change of the release keys. Only install.sh writes the two lists above, and self-update, the one way by which a
+# release reaches this host, checks each one with them. So the one release that changes the keys brings them here too:
+# the same two texts, the same five lines of before and the same rule as vault.renew_key_lists, so that this file stands
+# alone. A host has this file only after its own check took that release, which a key of before signed, so its lists
+# never change too early. The step goes away with the first version that a new key signed.
+KEY_LISTS = {
+    "release-key.pub": """\
+# The Founderizer release public keys (PRODUCT.md 4.3): the keys that sign a release for every fleet.
+#
+# One base64 line for each 32-byte Ed25519 public key, and lines that start with # are for the reader. A fleet can
+# check a release with them and can never make one: no private half is on a hub or on a server of ours.
+#
+# **This file holds a set, and every key in it is trusted.** That is what makes a key replaceable: the release that
+# brings the next keys is signed with a key that they replace, and every release after it with one of the new ones. A
+# fleet that skipped the release in between takes that one first (lifecycle.key_step).
+# At most four lines; a line that is not a 32-byte key makes the whole file carry nothing, because a key file that
+# is half read is a mistake and a fleet that cannot say which keys it trusts takes no release.
+#
+# The lines, in order: the release key, and its spare. No key that signed a release before this file came is here or
+# in early-key.pub, and a list that is changed is written whole, never added to.
+z8/OmoFzVBn2tt+ZDqrrtGK4RCn2B5/BonD0/sQlfxk=
+eyea5wvcsQOTWf1l7yD82Y+ocoauTDPAOad+Lrmjcxo=
+""",
+    "early-key.pub": """\
+# The Founderizer early release public keys (PRODUCT.md 4.3, "Two tracks"): none.
+#
+# A key of this file signed each release as it came out, for the fleets that take each release first. The keys of
+# release-key.pub now sign the releases of both tracks, and the signed text of a release says which one it is for, so
+# this file names no key and stays empty of them. The file itself stays: the programs that read it are older than this
+# change, and some of them ask only whether it is there.
+""",
+}
+# Every line that a list of a fleet held before: the approve key, the spare one, the two early ones, the website's first.
+KEY_LINES_BEFORE = frozenset((
+    "8Gc80zgZcWqA7nX3+lChW09v2cOSi0lfjf4OzFiY2Ao=", "pQ2RwJ1nL5KXI7dv6Pt71GHMqk61hMA0NQmPUwlSFiY=",
+    "VxNkV9MNGrcPp62dGE9/mQjXsfgq7WAfWfnNzWSGZe4=", "deMR1BcDJwZbVrw7y9NB2d7cTd5Vdsf7f9MBFW7WUT4=",
+    "Rx2H3IQWLleJlIx+4x2ckg0JN4d+CGjfF0Zkeon6vmg="))
+
+
+def renew_key_lists():
+    """This host's two lists of release keys become KEY_LISTS, each replaced as a whole: None, or why they stay as they
+    are. Neither changes where a line is not one of KEY_LINES_BEFORE, or where a list or its folder is a link or not
+    root's alone. An early list that is missing or empty is due too, and a call that broke off between the two files is
+    finished by the next one. A host with no list has nothing to change. It never stops the call."""
+    due = []
+    try:
+        if not os.path.lexists(P(KEY_FILE)):
+            return None
+        for path, name in ((ETC, None), (KEY_FILE, "release-key.pub"), (EARLY_FILE, "early-key.pub")):
+            try:
+                held = os.lstat(P(path))
+            except FileNotFoundError:
+                due.append((path, name))
+                continue
+            if not (stat.S_ISREG if name else stat.S_ISDIR)(held.st_mode) or held.st_uid != os.geteuid() or \
+                    held.st_mode & 0o022:
+                return f"{path} is a link or not root's alone"
+            if not name:
+                continue
+            with open(P(path), "rb") as f:
+                data = f.read(64 * 1024)
+            if data == KEY_LISTS[name].encode():
+                continue
+            lines = [line.strip() for line in data.decode("utf-8", "replace").splitlines()]
+            if any(line and not line.startswith("#") and line not in KEY_LINES_BEFORE for line in lines):
+                return f"{path} holds a line that no release of before had: look at that line by hand"
+            due.append((path, name))
+        for path, name in due:          # release-key.pub first: between the two, no key is trusted that was not
+            replace(path, KEY_LISTS[name].encode(), 0o644)
+    except (OSError, Refused, Failed) as e:
+        return f"they could not all be changed ({e}), and the next call goes on"
+
+
 def signed_text(m):
     return b"\n".join([b"founderizer-release-1", m["revision"].encode(), m["version"].encode(),
                        (m.get("notes") or "").encode(), (m.get("minimum") or "").encode(),
@@ -9147,6 +9223,7 @@ def main(argv):
         if len(argv) != 2:
             raise Refused("ops-root takes one argument: the request")
         keep_drop_ins()         # each call: the door's two drop-ins are in place and read (install.sh writes them too)
+        renew_key_lists()       # and so are the new lists of release keys; help says why they are not
         req = decode(argv[1])
         if req.get("op") == "help" and fleet_machine():
             # The door asks for help immediately after each signed host update. A maintenance

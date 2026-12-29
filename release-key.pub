@@ -1,19 +1,15 @@
-# The Founderizer release public keys (PRODUCT.md 4.2 and 4.3): the keys that sign a release for every fleet.
+# The Founderizer release public keys (PRODUCT.md 4.3): the keys that sign a release for every fleet.
 #
-# One base64 line for each 32-byte Ed25519 public key, and lines that start with # are for the reader. No private
-# half is on any server or hub: the approve key is in the Secure Enclave of the owner's Mac and signs only after the
-# owner's Touch ID, and the spare is in the owner's own password manager. A fleet can check a release and can never
-# make one. A fleet that takes each release early trusts the keys of early-key.pub as well.
+# One base64 line for each 32-byte Ed25519 public key, and lines that start with # are for the reader. A fleet can
+# check a release with them and can never make one: no private half is on a hub or on a server of ours.
 #
-# **This file holds a set, and every key in it is trusted.** That is what makes a key replaceable: the release
-# that brings the next key is signed with the key it replaces, every release after it is signed with the new one,
-# and a fleet that skipped the release in between still carries a key that checks both. PRODUCT.md 4.3, "How a
-# signing key is replaced", says how a key is brought in, how long both stay here and when the old line goes.
+# **This file holds a set, and every key in it is trusted.** That is what makes a key replaceable: the release that
+# brings the next keys is signed with a key that they replace, and every release after it with one of the new ones. A
+# fleet that skipped the release in between takes that one first (lifecycle.key_step).
 # At most four lines; a line that is not a 32-byte key makes the whole file carry nothing, because a key file that
 # is half read is a mistake and a fleet that cannot say which keys it trusts takes no release.
 #
-# The lines, in order: the approve key, and the spare, which signs the release that replaces a lost key. The website's
-# own key signed every release up to 2026.11.200, which brought these two, and is no longer here: no fleet that took
-# this release trusts it again.
-8Gc80zgZcWqA7nX3+lChW09v2cOSi0lfjf4OzFiY2Ao=
-pQ2RwJ1nL5KXI7dv6Pt71GHMqk61hMA0NQmPUwlSFiY=
+# The lines, in order: the release key, and its spare. No key that signed a release before this file came is here or
+# in early-key.pub, and a list that is changed is written whole, never added to.
+z8/OmoFzVBn2tt+ZDqrrtGK4RCn2B5/BonD0/sQlfxk=
+eyea5wvcsQOTWf1l7yD82Y+ocoauTDPAOad+Lrmjcxo=

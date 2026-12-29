@@ -14,6 +14,7 @@ every test has its own HOME, so no floor of this computer's own is read or writt
 import atexit
 import base64
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -46,9 +47,12 @@ from leftovers import ROOT, scratch_home
 KIT = Path(ROOT)
 SEED = bytes(range(160, 192))           # this file's release key: the real one lives only on the website host
 OTHER_SEED = bytes(range(192, 224))     # a key that is not the fleet's
+THIRD_SEED = bytes(range(64, 96))       # and one more, for a second change of the keys
 KEY = releases.public_key(SEED)
 OTHER_KEY = releases.public_key(OTHER_SEED)
-CODE = ("lifecycle.py", "onboard.py", "releases.py", "remote_mcp.py")      # what `lifecycle.py may-take` runs with
+THIRD_KEY = releases.public_key(THIRD_SEED)
+CODE = ("lifecycle.py", "onboard.py", "releases.py", "remote_mcp.py",      # what `lifecycle.py may-take` runs with
+        "ports.py")     # and its start check, on a server whose agents have browsers (lifecycle.kept_ports)
 TEAM = {"hub": {"machine": "hub", "port": 8765},
         "addresses": {"owner": "127.0.0.1", "hub": "127.0.0.2", "vps": "127.0.0.3"},
         "agents": {"manager": {"role": "manager", "runtime": "claude", "machine": "hub", "can": []},
@@ -73,8 +77,8 @@ def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
     for cls in (Check, Floor, Command, TakeOnce, StartCheck, StartCheckCommand, HelperUpdate, TaskStartSync,
                 TaskStartExact, ServerUpdate, ServerUpdateExact, ServerNewCheckout, ServerNewCheckoutExact,
-                ExactFollow, CompiledFiles, HelperFetch, HubMovers, JoinScript, HubScript, OwnerMCP, ConfigRef,
-                HandoverRecipients):
+                ExactFollow, CompiledFiles, HelperFetch, HubMovers, SleptMachine, JoinScript, HubScript, OwnerMCP,
+                ConfigRef, HandoverRecipients):
         names = cls.__dict__ if issubclass(cls, OwnerAPI) else dir(cls)
         suite.addTests(cls(name) for name in names if name.startswith("test_"))
     return suite
@@ -226,6 +230,29 @@ def fleet_at_three(root):
         fleet = Fleet(base / "fleet")
         _MADE.update(fleet=fleet, two=fleet.release(2), three=fleet.release(3))
     return _MADE["fleet"].copy(root), _MADE["two"], _MADE["three"]
+
+
+def fleet_that_changed_its_keys(root):
+    """(a fleet whose release keys changed after release 3, its commits by name), in `root`: `three`; `four`, signed by
+    the old key, with the new key alone in the file of the keys; `step`, a write of the owner after it; `five`, signed
+    by the new key; and `tip`, one more write of the owner. Made once in this process, as fleet_at_three."""
+    if "slept" not in _MADE:
+        base = Path(tempfile.mkdtemp(prefix="fleet-signed-slept-"))
+        atexit.register(shutil.rmtree, str(base), True)
+        fleet, _, three = fleet_at_three(base / "fleet")
+
+        def profile(words):
+            return fleet.commit(lambda work: (work / "profiles/vps.md").write_text(PROFILE + words), "Owner's words")
+        at = {"three": three, "four": fleet.release(4, files={lifecycle.RELEASE_KEYS: key_line(OTHER_KEY)}),
+              "step": profile("\nQuick.\n"), "five": fleet.release(5, seed=OTHER_SEED, keys=OTHER_KEY),
+              "tip": profile("\nSlow.\n")}
+        _MADE["slept"] = fleet, at
+    fleet, at = _MADE["slept"]
+    return fleet.copy(root), dict(at)
+
+
+def key_line(key):
+    return base64.b64encode(key).decode() + "\n"
 
 
 class Repositories(unittest.TestCase):
@@ -381,6 +408,54 @@ class Check(Repositories):
         five = self.fleet.release(5, seed=OTHER_SEED, keys=(KEY, OTHER_KEY))
         git("fetch", "-q", "origin", cwd=self.kit)
         self.assertIsNone(self.may(five))
+
+    def test_a_fleet_takes_this_trees_key_files_from_an_old_key_and_only_the_new_keys_after_that(self):
+        """The change of every release key, whole, for each key of before. This tree's two files name two keys, both in
+        release-key.pub. A fleet whose two files hold the four keys of before takes the release that brings them, which
+        that key signed; then the release that each of the two signed; and no release of a key of before, early or not,
+        on its hub or on one of its machines. The lines are made-up ones in the places of the files' own, whose private
+        halves no test has; the words around them are the files' own. Bugs: the tree holds other files than those of
+        the change; a file that does not read whole after it, so the fleet takes nothing more; a key of before that
+        stays in one of the two, so whoever holds it still gives it code."""
+        before = {"approve": SEED, "spare": b"\x11" * 32, "Mac's early": b"\x12" * 32, "server's early": b"\x13" * 32}
+        lines = {who: base64.b64encode(releases.public_key(seed)).decode() + "\n" for who, seed in before.items()}
+        old = {releases.KEY_FILE: "# Before\n" + lines["approve"] + lines["spare"],
+               releases.EARLY_KEY_FILE: "# Before\n" + lines["Mac's early"] + lines["server's early"]}
+        new, after = {}, []
+        for name in old:
+            text = (KIT / name).read_text().splitlines(keepends=True)
+            for at, line in enumerate(text):
+                if line.strip() and not line.startswith("#"):
+                    after.append(bytes([0x21 + len(after)]) * 32)
+                    text[at] = base64.b64encode(releases.public_key(after[-1])).decode() + "\n"
+            new[name] = "".join(text)
+        self.assertEqual([len(releases.read_keys(str(KIT), name)) for name in old], [2, 0],
+                         "these are not the two files of the change")
+        self.assertEqual(len(after), 2)
+        four = self.fleet.release(4, files=old)
+        git("fetch", "-q", "origin", cwd=self.kit)
+        self.assertIsNone(lifecycle.take(str(self.kit), four))
+        self.assertEqual(len(releases.every_key(str(self.kit))), 4)
+        for number, (who, seed) in enumerate(before.items()):
+            with self.subTest(signed_by=who):
+                fleet = self.fleet.copy(self.tmp / f"fleet-{number}")
+                kit = fleet.machine("changing")
+
+                def hub_keys():
+                    return releases.every_key(str(fleet.releaser))
+                for version, by in enumerate([seed] + after, 5):
+                    reached = fleet.release(version, seed=by, keys=hub_keys(), files=new)
+                    git("fetch", "-q", "origin", cwd=kit)
+                    self.assertIsNone(lifecycle.take(str(kit), reached), version)
+                    self.assertEqual(len(hub_keys()), len(after), "the hub trusts another number of keys")
+                    self.assertEqual(releases.every_key(str(kit)), hub_keys())
+                for ended, by in before.items():
+                    with self.assertRaises(releases.Untrusted, msg=ended):
+                        releases.check(signed("a" * 40, "2026.11.90", by), hub_keys())
+                    forged = fleet.commit(lambda work: (work / lifecycle.RELEASE_FILE).write_text(
+                        json.dumps(signed(git("rev-parse", "HEAD", cwd=fleet.pub), "2026.11.90", by))), "An ended key")
+                    git("fetch", "-q", "origin", cwd=kit)
+                    self.assertIn("is refused", lifecycle.may_take(str(kit), forged), ended)
 
     def test_a_valid_manifest_over_a_tree_that_is_not_its_revision_is_refused(self):
         def tamper(work):
@@ -2105,6 +2180,245 @@ class HubMovers(OwnerAPI):
             hub.finish_machine_rename(hub.now())
         self.assertEqual(self.head(), commit)
         self.assertIsNone(hub.kv_get("machine_rename"))
+
+
+class SleptMachine(HubMovers):
+    """A machine that slept while the fleet's release keys changed (28 December 2026). It checks each release with the
+    keys of the release that it runs, so it refuses the newest one, signed by a key that it never saw, at each try and
+    for good. The hub names to it the commit that brings the new keys first, and its own tip after the machine's report
+    from there. The machine's own check stays the one that decides each move: each of these machines moves by the code
+    that it runs, with a floor of its own user, and no check of it is answered by the test."""
+
+    def setUp(self):
+        super().setUp()
+        self.fleet, self.at = fleet_that_changed_its_keys(self.root / "changed")
+        self.three, self.step, self.tip = self.at["three"], self.at["step"], self.at["tip"]
+        self.kit = self.fleet.machine("changed-hub")            # the hub took every release in its turn
+        hub.CFG["team_path"] = str(self.kit / "team.json")
+
+    def hub_follows(self):
+        git("fetch", "-q", "origin", cwd=self.kit)
+        git("reset", "-q", "--hard", "origin/" + lifecycle.CONFIG_BRANCH, cwd=self.kit)
+        hub._revision_cache.update(at=0.0, value=None)
+        return self.head()
+
+    def machine(self, name="slept", at=None, floor=None):
+        """(the checkout of a machine at commit `at`, release 3, the floor of its user)."""
+        folder, home = self.fleet.machine(name), self.root / ("home-" + name) / lifecycle.FLEET_DIR
+        git("reset", "-q", "--hard", at or self.three, cwd=folder)
+        home.mkdir(parents=True)
+        return folder, floor or home / lifecycle.FLOOR_FILE
+
+    def runs(self, folder):
+        return git("rev-parse", "HEAD", cwd=folder)
+
+    def report(self, folder, agent="vps"):
+        hub.q("INSERT OR IGNORE INTO agent_keys(agent,sha256,created,source) VALUES(?,?,?,'owner')",
+              (agent, hashlib.sha256(agent.encode()).hexdigest(), hub.now()))
+        code, got = self.request("/helper/status/" + agent, {"revision": self.runs(folder)}, source="127.0.0.3",
+                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + agent})
+        self.assertEqual(code, 200, got)
+        return got
+
+    def asked(self, agent="vps"):
+        """The commit of the newest update that the hub asked this helper for."""
+        row = hub.q1("SELECT extra FROM events WHERE agent=? AND kind='update' ORDER BY id DESC", (agent,))
+        return json.loads(row["extra"])["desired_revision"] if row else None
+
+    def updates(self, folder, floor, target):
+        """The helper's own update onto `target`: None, or the words of its failure."""
+        life = lifecycle.Lifecycle(str(folder), "vps", {"role": "worker", "runtime": "codex"}, None, lambda: False,
+                                   restart=lambda: True, run=machine_run, home=str(floor.parent.parent),
+                                   floor=str(floor))
+        life.report = lambda *a, **k: None
+        return None if life.apply(target) else life.detail
+
+    def wakes(self, folder, floor, agent="vps"):
+        """The machine reports, and takes each update that the answer asks for, until none is asked: the commits that
+        it ran, in order."""
+        ran = [self.runs(folder)]
+        for _ in range(6):
+            got = self.report(folder, agent)
+            if not got["update_requested"]:
+                return ran
+            self.assertEqual(got["desired_revision"], self.asked(agent))
+            self.assertIsNone(self.updates(folder, floor, got["desired_revision"]))
+            ran.append(self.runs(folder))
+        self.fail(f"the hub asks without an end: {ran}")
+
+    def follows(self, folder, floor, target, starts="helper"):
+        return lifecycle.follow_config_ref(str(folder), floor=str(floor), starts=starts, head=target,
+                                           code=[self.fleet.origin], place=str(floor.parent / "follow"))
+
+    # ---- one machine
+
+    def test_a_machine_that_slept_refuses_the_newest_release_by_itself(self):
+        """What the hub's word is for: with the keys of release 3 the newest release is no release."""
+        folder, floor = self.machine()
+        for refused in (self.updates(folder, floor, self.tip), self.follows(folder, floor, self.tip)):
+            self.assertIn("is not a signature of it by a release key this checkout carries", refused)
+        self.assertEqual(self.runs(folder), self.three)
+
+    def test_a_machine_two_versions_behind_takes_the_one_with_the_new_keys_and_then_the_newest(self):
+        folder, floor = self.machine()
+        self.assertEqual(self.wakes(folder, floor), [self.three, self.step, self.tip])
+        self.assertIsNone(hub.kv_get(hub.UPDATE_STEP + "vps"))
+        self.assertEqual(self.report(folder)[lifecycle.CONFIG_HEAD], self.tip)
+        self.assertEqual(hub.q1("SELECT state FROM machine_updates WHERE agent='vps'")["state"], "current")
+
+    def test_two_changes_of_the_keys_are_two_steps_also_one_of_the_early_key_alone(self):
+        six = self.fleet.release(6, seed=OTHER_SEED, keys=OTHER_KEY, files={lifecycle.EARLY_KEYS: key_line(THIRD_KEY)})
+        seven = self.fleet.release(7, seed=THIRD_SEED, keys=THIRD_KEY)
+        self.assertEqual(self.hub_follows(), seven)
+        folder, floor = self.machine()
+        self.assertEqual(self.wakes(folder, floor), [self.three, self.step, six, seven])
+        eight = self.fleet.release(8, seed=OTHER_SEED, keys=OTHER_KEY)      # a key that release 5 knows already
+        self.hub_follows()
+        self.assertEqual(hub.machine_commit(eight, "agent", "vps", self.at["five"]), eight)
+
+    def test_a_task_of_a_machine_that_slept_starts_on_the_rules_of_the_commit_that_it_can_take(self):
+        """The task's start names the commit, with the hashes of that commit's own steering files, and the follow at
+        the start takes it: with the tip, the follow is refused and the session starts on the files of release 3."""
+        folder, floor = self.machine()
+        self.report(folder)
+        fields = {"owner": "vps", "title": "Order paper", "details": "", "done_when": "ordered", "needs": "none",
+                  "goal": None, "goal_id": None, "parent": None, "follows": None, "case_id": None, "why": "x"}
+        with hub.transaction():
+            tid = hub.admit_task("manager", fields)
+        code, got = self.request("/events/vps?delivery=1&wait=0", source="127.0.0.3",
+                                 headers={"Authorization": "Bearer vps"})
+        self.assertEqual(code, 200, got)
+        extra, = [e["extra"] for e in got["events"] if e["kind"] == "task" and e["task"] == hub.tref(tid)]
+        self.assertEqual(extra[lifecycle.CONFIG_HEAD], self.step)
+        self.assertIsNone(self.follows(folder, floor, extra[lifecycle.CONFIG_HEAD]))
+        self.assertEqual(self.runs(folder), self.step)
+        self.assertEqual((folder / "profiles/vps.md").read_text(), PROFILE + "\nQuick.\n")
+        self.assertEqual(extra["steering"]["profiles/vps.md"],
+                         hashlib.sha256((folder / "profiles/vps.md").read_bytes()).hexdigest())
+        self.assertIsNone(self.follows(folder, floor, self.report(folder)[lifecycle.CONFIG_HEAD]))
+        self.assertEqual(self.runs(folder), self.tip)
+
+    def test_a_server_s_service_that_slept_follows_what_the_hub_names(self):
+        """server.Service.update with the two fields of the hub's answer: a commit that it refuses is marked stuck, and
+        never tried again, so the first commit named after the sleep must be one that it takes."""
+        folder, floor = self.machine()
+        service = server.Service({"name": "worker-9", "repo": self.fleet.origin}, None, kit=str(folder),
+                                 home=str(floor.parent.parent), floor=str(floor))
+        service.code, service.restart, ran = [self.fleet.origin], (lambda: None), []
+        service.report = lambda homes=True: None
+        hub.TEAM["servers"] = {"worker-9": {"kind": "linux", "user": "fleet-server"}}
+        for _ in range(3):
+            self.server_reported("worker-9", folder)
+            service.config_head = service.desired = hub.machine_commit(hub.config_head(), "server", "worker-9")
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                service.update()
+            self.assertEqual((said.getvalue(), service.stuck), ("", None))
+            ran.append(self.runs(folder))
+        self.assertEqual(ran, [self.step, self.tip, self.tip])
+
+    def server_reported(self, name, folder):
+        hub.q("INSERT INTO server_status(server,data,reported) VALUES(?,?,?) ON CONFLICT(server) DO UPDATE SET "
+              "data=excluded.data, reported=excluded.reported", (name, json.dumps({"revision": self.runs(folder)}),
+                                                               hub.now()))
+
+    def test_a_machine_that_knows_the_key_is_named_the_hub_s_own_tip_with_no_search(self):
+        """Every machine of an ordinary day, and a commit that the hub does not know or no commit at all."""
+        with patch.object(lifecycle, "key_step", side_effect=AssertionError("searched")):
+            for at in (self.at["five"], self.tip, None, "unknown"):
+                self.assertEqual(hub.machine_commit(self.tip, "agent", "vps", at), self.tip)
+        self.assertEqual(hub.machine_commit(self.tip, "agent", "vps", "f" * 40), self.tip)
+        self.assertEqual(hub.machine_commit(self.tip, "agent", "vps", self.at["four"]), self.tip)
+        self.assertIsNone(hub.machine_commit(None, "agent", "vps", self.three))
+
+    def test_a_start_under_the_lock_runs_no_git_and_waits_when_the_answer_is_not_there(self):
+        folder, _ = self.machine()
+        self.report(folder)
+        heads = hub.start_heads("vps")
+        self.assertEqual(heads[lifecycle.CONFIG_HEAD], self.step)
+        with patch.object(hub, "git_kit", side_effect=AssertionError("git under LOCK")):
+            self.assertEqual(hub.start_heads("vps", cached=True), heads)
+            hub.q("UPDATE machine_status SET data=? WHERE agent='vps'", (json.dumps({"revision": self.step}),))
+            self.assertEqual(hub.start_heads("vps", cached=True), {})
+        self.assertEqual(hub.start_heads("vps")[lifecycle.CONFIG_HEAD], self.tip)
+
+    # ---- a Mac, whose checkouts have one floor
+
+    def mac(self):
+        """A Mac with the helpers of two agents and the server's service, all of one user, asleep at release 3."""
+        hub.TEAM["addresses"]["mini"] = "127.0.0.3"
+        hub.TEAM["servers"] = {"mini": {"kind": "mac", "user": "dana"}}
+        for name in ("vps", "next"):
+            hub.TEAM["agents"][name] = {"role": "worker", "runtime": "codex", "machine": "mini", "can": ["shell"]}
+        one, floor = self.machine("one")
+        return one, self.machine("two", floor=floor)[0], self.machine("service", floor=floor)[0], floor
+
+    def named_to_service(self):
+        return hub.machine_commit(hub.config_head(), "server", "mini")
+
+    def test_the_checkouts_of_one_mac_all_take_the_new_keys_before_one_goes_on(self):
+        """The floor of the Mac's user only rises: a helper that goes on at once shuts the others out of the release
+        that brings them the key. The service is never shut out, because it checks with the keys of the floor: nobody
+        waits for it, and it waits for the helpers."""
+        one, two, service, floor = self.mac()
+        self.report(two, "next")
+        self.server_reported("mini", service)
+        self.assertEqual(self.wakes(one, floor), [self.three, self.step])           # it waits there for the other
+        self.assertEqual(self.report(one)[lifecycle.CONFIG_HEAD], self.step)
+        self.assertEqual(self.named_to_service(), self.three)                       # the service stays where it is
+        self.assertEqual(self.wakes(two, floor, "next"), [self.three, self.step, self.tip])
+        self.assertEqual(self.wakes(one, floor), [self.step, self.tip])
+        self.assertIsNone(self.follows(service, floor, self.named_to_service(), "server"))
+        self.assertEqual(self.runs(service), self.tip)
+
+    def test_the_checkouts_of_one_mac_arrive_whoever_moves_first_and_no_named_move_is_refused(self):
+        """One helper moves by its own updates, the other by its task's starts, and the service follows."""
+        one, two, service, floor = self.mac()
+
+        def updates():
+            got = self.report(one)
+            said = got["update_requested"] and self.updates(one, floor, got["desired_revision"])
+            self.report(one)                        # a helper reports at once when it starts on what it took
+            return said
+
+        def starts():
+            named = self.report(two, "next")[lifecycle.CONFIG_HEAD]
+            said = named != self.runs(two) and self.follows(two, floor, named)
+            self.report(two, "next")
+            return said
+
+        def serves():
+            self.server_reported("mini", service)
+            named = self.named_to_service()
+            said = named != self.runs(service) and self.follows(service, floor, named, "server")
+            self.server_reported("mini", service)
+            return said
+        for order in ((updates, starts, serves), (starts, serves, updates), (serves, updates, starts)):
+            with self.subTest(first=order[0].__name__):
+                floor.unlink(missing_ok=True)
+                for folder in (one, two, service):
+                    git("reset", "-q", "--hard", self.three, cwd=folder)
+                self.server_reported("mini", service)
+                hub.q("DELETE FROM machine_updates")
+                for folder, name in ((one, "vps"), (two, "next")):
+                    self.report(folder, name)
+                for name in ("vps", "next"):
+                    hub.request_update(name, self.tip)          # as at each release while they slept (apply_team)
+                shutil.rmtree(floor.parent / "follow", True)
+                for _ in range(3):
+                    self.assertEqual([move() or None for move in order], [None] * 3)
+                self.assertEqual([self.runs(folder) for folder in (one, two, service)], [self.tip] * 3)
+
+    def test_a_checkout_that_is_off_holds_nobody_and_comes_back_at_its_next_start(self):
+        one, two, service, floor = self.mac()
+        self.report(two, "next")
+        hub.q("UPDATE machine_status SET reported=? WHERE agent='next'", (hub.now() - hub.MACHINE_STALE - 1,))
+        self.assertEqual(self.wakes(one, floor), [self.three, self.step, self.tip])
+        named = self.report(two, "next")[lifecycle.CONFIG_HEAD]
+        self.assertIn("newest release this user took", self.updates(two, floor, self.step))     # the floor passed it
+        self.assertEqual(named, self.tip)
+        self.assertIsNone(self.follows(two, floor, named))
+        self.assertEqual(self.runs(two), self.tip)
 
 
 class Shell(Mover):

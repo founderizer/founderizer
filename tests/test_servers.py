@@ -815,6 +815,23 @@ class Servers(OwnerAPI):
         self.assertNotIn(KEY, json.dumps([dict(r) for r in hub.q("SELECT * FROM log")]))
         self.assertEqual(self.count("signin_jobs"), 0)
 
+    def test_a_server_that_slept_is_told_the_commit_that_it_takes_first_in_every_field(self):
+        """A service from before config_head reads desired_revision alone, and one of today the two: with the hub's tip
+        in either, a server that slept through a change of the release keys refuses it and stays (machine_commit;
+        test_signed_code.SleptMachine runs the service's own update on it)."""
+        self.joined()
+        head, first, asked = git("rev-parse", "HEAD", cwd=self.kit), "a" * 40, []
+
+        def named(tip, kind, name, *args, **kwargs):
+            asked.append((tip, kind, name))
+            return first
+        with patch.object(hub, "machine_commit", named):
+            status, answer = self.reading()
+            jobs = self.service("/server/mini/jobs")
+        self.assertEqual((status, answer["desired_revision"], answer["config_head"]), (200, first, first))
+        self.assertEqual((jobs[0], jobs[1]["config_head"]), (200, first))
+        self.assertEqual(set(asked), {(head, "server", "mini")})
+
     def test_server_jobs_answers_fresh_config_head_additively(self):
         """GET /server/<name>/jobs carries the hub's fresh config_head beside jobs, and omits it cleanly when none."""
         self.joined()
@@ -3781,6 +3798,26 @@ class CodeOverHubPort(OwnerAPI):
                 self.refused(said, *reader)
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM join_failures")["n"], 0)
         self.assertTrue(self.runs_free())
+
+    def test_only_a_vault_program_that_lacks_the_keys_finds_the_release_that_brings_them_in_the_ref_s_place(self):
+        """hub.vault_step says in which namespace of git's this fetch reads. Bugs: another reader gets the older
+        commit too, or the requests of one fetch read two repositories."""
+        keys, asked = self.readers(), []
+        other = git("commit-tree", "-p", self.config, "-m", "one more", self.config + "^{tree}", cwd=self.served)
+        git("update-ref", "refs/namespaces/apart/refs/heads/config", other, cwd=self.served)
+        env = lambda *reader: self.keyed(keys["worker-5"], "server", "127.0.0.7", *reader)
+        with patch.object(hub, "vault_step", lambda server: asked.append(server) or "apart"):
+            for reader, commit in (("vault",), other), ((), self.config), ((None,), self.config):
+                with self.subTest(reader=reader):
+                    folder = self.root / f"reader-{commit[:8]}-{len(reader)}"
+                    git("init", "-q", "--bare", str(folder))
+                    done = self.git_client("fetch", "-q", self.url, "+refs/heads/config:refs/heads/config", cwd=folder,
+                                           env=env(*reader))
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(git("rev-parse", "refs/heads/config", cwd=folder), commit)
+        self.assertEqual(set(asked), {"worker-5"})
+        self.assertEqual(self.refs(keys["worker-5"], "server", "127.0.0.7", "vault")[1], self.ALL |
+                         {"refs/namespaces/apart/refs/heads/config"})
 
     def test_a_server_its_vault_program_and_the_owners_computer_each_read_with_their_own_key(self):
         """Setup's form and R6: a server key from its server's address reads as that server, and with X-Fleet-Reader:

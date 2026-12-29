@@ -914,6 +914,8 @@ def upkeep_line(machine, on, shown, t0):
         facts.append("switched off on this server")
     if said and not said["lock"]:
         facts.append("the shared heavy-job lock is not in place")
+    if said and said.get("lists") == "old":
+        facts.append("root's lists there still hold the release keys of before")
     each = []
     for agent in shown:
         named = agent_os_user(team, agent)

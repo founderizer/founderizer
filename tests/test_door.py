@@ -518,7 +518,7 @@ class Access(DoorCase):
 
         def program(argv, stdin, env, timeout=600):
             ran.append(argv)
-            return 0, ""
+            return int("merge-base" in argv and argv[-1] == old), ""        # the new release came after the old one
         for _ in range(2):          # the second round finds the same release: nothing runs
             with patch("releases.check", lambda raw, keys: dict(raw)), \
                     patch("releases.read_keys", lambda folder, name: []), \
@@ -534,7 +534,8 @@ class Access(DoorCase):
                 with open(self.root + door.SYSTEMD + "/fleet-door-follow.service") as f:
                     self.assertIn("door.py follow", f.read())
                 ran.clear()
-        self.assertEqual(asked, [("GET", f"http://{HUB}:8765/door/release", {"X-Fleet-Client": "door"})] * 2)
+        self.assertEqual(asked, [("GET", f"http://{HUB}:8765/door/release", {
+            "X-Fleet-Client": "door", "X-Fleet-Door-Runs": runs, "X-Fleet-Door-Keys": ""}) for runs in (old, new)])
         # nothing of the release runs again; the render box, whose socket is not there, is asked for once more
         self.assertEqual(ran, [["systemctl", "enable", "--now", "fleet-door-render.socket"]])
         # the door keeps the signed manifest of the release that it runs, for its hosts' self-update, also when the
@@ -546,6 +547,44 @@ class Access(DoorCase):
                 contextlib.redirect_stdout(io.StringIO()):
             door.cmd_follow(None)
         self.assertEqual(door.read_json(door.RELEASE_JSON, None), {"revision": new, "version": "2026.11.9"})
+
+    def test_the_follow_timer_names_the_door_s_release_and_keys_and_leaves_a_release_that_the_door_is_past(self):
+        """The hub hands a door that lacks the keys of its release the one that brings them first, by what the door
+        says of itself. An answer from before the door's own release moves nothing, takes no clone and is no failure:
+        the hub can be wrong about the door every 10 minutes. Bugs: the door names the keys of one file alone; it
+        goes back to that release; it clones it at each round."""
+        code, keys = self.root + door.CODE, [base64.b64encode(bytes([n]) * 32).decode() for n in range(3)]
+        work, names = os.path.join(self.root, "published"), []
+        run = lambda *argv, cwd=None: subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *argv], cwd=cwd, check=True,
+            capture_output=True, text=True).stdout.strip()
+        run("init", "-q", work)
+        for n in range(3):
+            run("commit", "-q", "--allow-empty", "-m", f"release {n}", cwd=work)
+            names.append(run("rev-parse", "HEAD", cwd=work))
+        before, runs, after = names
+        run("clone", "-q", "--no-local", work, os.path.join(code, runs))
+        run("reset", "-q", "--hard", runs, cwd=os.path.join(code, runs))
+        os.symlink(os.path.join(code, runs), os.path.join(code, "current"))
+        os.makedirs(self.root + door.ETC, exist_ok=True)
+        for name, lines in (("release-key.pub", keys[:2]), ("early-key.pub", keys[2:])):
+            with open(os.path.join(self.root + door.ETC, name), "w") as f:
+                f.write("# a line of words\n" + "\n".join(lines) + "\n")
+        asked, taken, program = [], [], door.run_program
+        for answer, said in ((before, "keeps it"), (after, "took it")):
+            def http(method, url, headers, data, timeout=30):
+                asked.append(headers)
+                return 200, {"revision": answer, "version": "2026.11.9"}
+            with self.subTest(answer=said), patch.object(door.door_providers, "http", http), \
+                    patch.object(door, "take", lambda raw: taken.append(raw["revision"]) or "took it"), \
+                    patch.object(door, "renew_keys", lambda: None), \
+                    patch.object(door, "run_program", lambda argv, *a, **k: program(argv, *a, **k) if argv[0] == "git"
+                                 else (0, "")), contextlib.redirect_stdout(io.StringIO()) as out:
+                door.cmd_follow(None)
+            self.assertIn(said, out.getvalue())
+        self.assertEqual(taken, [after])
+        self.assertEqual(asked, [{"X-Fleet-Client": "door", "X-Fleet-Door-Runs": runs,
+                                  "X-Fleet-Door-Keys": ",".join(keys)}] * 2)
 
     def test_follow_waits_while_the_access_file_names_no_hub(self):
         self.write_access(dict(ACCESS, hub={}))
@@ -7655,8 +7694,13 @@ class HostUpdates(HostPath):
         self.releases = releases
         for folder in ("/usr/local/sbin", "/usr/local/lib/ops-root"):
             os.makedirs(self.host + folder, exist_ok=True)
+        self.line = base64.b64encode(releases.public_key(self.SEED)).decode() + "\n"
         with open(self.host + door_targets.OPS_ROOT.KEY_FILE, "w") as f:
-            f.write(base64.b64encode(releases.public_key(self.SEED)).decode() + "\n")
+            f.write(self.line)
+        # The test key's line is the host's list of today, so that no call has a list to change (renew_key_lists)
+        lists = patch.dict(door_targets.OPS_ROOT.KEY_LISTS, {"release-key.pub": self.line, "early-key.pub": ""})
+        lists.start()
+        self.addCleanup(lists.stop)
         data = json.loads(json.dumps(ACCESS))
         data["agents"] = {"ops-one": {"address": ONE, "business": "one", "servers": {"web-1": "fix", "site-1": "fix"}}}
         data["hosts"] = {name: data["hosts"][name] for name in ("web-1", "site-1")}
@@ -7719,6 +7763,93 @@ class HostUpdates(HostPath):
                          {"web-1": {"revision": second["revision"], "outcome": "done",
                                     "at": door.read_json(door.HOSTS_FILE, {})["web-1"]["at"]}})
 
+    def test_a_host_takes_the_release_that_changes_the_keys_and_then_one_that_only_a_new_key_signed(self):
+        """Each call here runs the ops-root that the host holds then: the one of before, which knows no change of the
+        keys, and the one that the release brought. Bug: a host changes its lists before it took that release, which it
+        then refuses for good; it never changes them and refuses the release after it; or the door counts a host whose
+        lists stay old as done."""
+        root, here = door_targets.OPS_ROOT, sys.modules[__name__].HostUpdates
+        old, new = self.SEED, bytes(range(32, 64))
+        lists = {"release-key.pub": "# new\n" + base64.b64encode(self.releases.public_key(new)).decode() + "\n",
+                 "early-key.pub": "# none\n"}
+        step = f"\nKEY_LISTS = {lists!r}\nKEY_LINES_BEFORE = frozenset([{self.line.strip()!r}])\n"
+
+        def sudo(argv, stdin=None, env=None):
+            held = self.host + root.SELF
+            program = door_targets.load("ops_root_of_the_host", held) if os.path.exists(held) else root
+            with patch.object(program, "ROOT", self.host), patch.object(door_targets, "OPS_ROOT", program):
+                return here.sudo(self, argv, stdin, env)
+        for keys, last in ((self.line, "done"), (self.line + "A" * 43 + "=\n", "refused")):
+            with self.subTest(last), patch.object(root, "renew_key_lists", lambda: None), \
+                    patch.object(self, "sudo", sudo), patch.object(self, "SEED", old, create=True):
+                for path in (root.SELF, root.RELEASE_FILE, root.EARLY_FILE):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(self.host + path)
+                with open(self.host + root.KEY_FILE, "w") as f:
+                    f.write(keys)
+                brings = self.release(extra=f"{step}# {last}\n")
+                self.door.http = lambda *a, m=brings: (200, m)      # what the hub hands out for a host with old lists
+                self.assertEqual(door.update_hosts(self.door), [("web-1", "done" if last == "done" else "failed")])
+                now = {name: self.host_file(f"{root.ETC}/{name}").decode() for name in lists if last == "done"}
+                self.assertEqual(now, lists if last == "done" else {})
+                if last != "done":
+                    self.assertIn("release keys are still those of before: /etc/ops-root/release-key.pub holds a line",
+                                  self.door.record.after(0)[-1]["why"])
+                self.SEED = new
+                self.release(extra=f"{step}# after {last}\n")
+                self.assertEqual(door.update_hosts(self.door), [("web-1", last)])
+
+    def test_a_host_that_missed_the_release_with_the_new_keys_gets_it_first_and_then_the_newest(self):
+        """A host that was off for that release holds the old lists and refuses each later one. The door asks the hub
+        for the release that brings the keys, by the host's name, sends it, and then its own. Bugs: the host stays
+        behind for good; a hub that did not answer counts as the host's refusal, and nobody asks again before the next
+        release; a host that refuses that release too is done; the door goes round on one that it sent already."""
+        root, here = door_targets.OPS_ROOT, sys.modules[__name__].HostUpdates
+        old, new = self.SEED, bytes(range(32, 64))
+        lists = {"release-key.pub": "# new\n" + base64.b64encode(self.releases.public_key(new)).decode() + "\n",
+                 "early-key.pub": "# none\n"}
+        step = f"\nKEY_LISTS = {lists!r}\nKEY_LINES_BEFORE = frozenset([{self.line.strip()!r}])\n"
+
+        def sudo(argv, stdin=None, env=None):
+            held = self.host + root.SELF
+            program = door_targets.load("ops_root_of_the_host", held) if os.path.exists(held) else root
+            with patch.object(program, "ROOT", self.host), patch.object(door_targets, "OPS_ROOT", program):
+                return here.sudo(self, argv, stdin, env)
+        held_before = {"release-key.pub": self.line, "early-key.pub": ""}
+        refused, asked, answers = "no release key of this host signed this release", [], []
+        self.door.http = lambda method, url, headers, data: asked.append((method, url, headers)) or answers[-1]
+        with patch.object(root, "renew_key_lists", lambda: None), patch.object(self, "sudo", sudo):
+            with patch.object(self, "SEED", old, create=True):
+                before = self.release(extra=f"\nKEY_LISTS = {held_before!r}\n")
+                self.assertEqual(door.update_hosts(self.door), [("web-1", "done")])
+                self.assertEqual(asked, [])
+                first = self.release(extra=step)                    # the host is off
+            with patch.object(self, "SEED", new, create=True):
+                newest = self.release(extra=step + "# the newest\n")
+            forged = dict(first, version="2026.11.99")
+            for n, (answer, outcome, words) in enumerate((
+                    ((0, "timed out"), "unreachable", "did not give the release that brings its keys"),
+                    ((200, {"revision": "HEAD", "version": "x"}), "unreachable", "did not give the release"),
+                    ((200, newest), "refused", refused + ". Add web-1 to the door again from the app"),
+                    ((200, before), "refused", refused + ". Add web-1 to the door again from the app"),
+                    ((200, forged), "refused", f"keys: {refused}. Add web-1 to the door again from the app"),
+                    ((200, first), "done", "2026"))):
+                answers.append(answer)
+                self.commands.clear()
+                if outcome != "unreachable":                        # a refusal waits for the next release: here it is
+                    os.remove(self.root + door.HOSTS_FILE)
+                with self.subTest(n), patch.object(door, "now", lambda n=n: time.time() + n * (door.HOST_RETRY + 1)):
+                    self.assertEqual(door.update_hosts(self.door), [("web-1", outcome)])
+                    line = self.door.record.after(0)[-1]
+                    self.assertIn(words, line["why"])
+                    self.assertEqual(self.host_file(root.RELEASE_FILE).decode().strip(),
+                                     (newest if outcome == "done" else before)["revision"])
+            self.assertEqual([json.loads(base64.b64decode(argv[-1]))["op"] for argv in self.commands],
+                             ["help", "self-update", "self-update", "help", "self-update", "help"])
+            self.assertEqual({name: self.host_file(f"{root.ETC}/{name}").decode() for name in lists}, lists)
+        self.assertEqual(asked, [("GET", f"http://{HUB}:8765/door/release",
+                                  {"X-Fleet-Client": "door", "X-Fleet-Door-Host": "web-1"})] * 6)
+
     def test_a_host_that_runs_the_release_already_gets_nothing_and_writes_no_line(self):
         manifest = self.release()
         with open(self.host + door_targets.OPS_ROOT.RELEASE_FILE, "w") as f:
@@ -7739,6 +7870,7 @@ class HostUpdates(HostPath):
         self.assertEqual(door.update_hosts(self.door), [])                      # not again at once
         answers.update(help=(0, "ops-root 1, mode fix\nhelp ...\n"),
                        **{"self-update": (3, "refused: no release key of this host signed this release\n")})
+        self.door.http = lambda *asked: (200, manifest)     # the hub knows no release that this host lacks
         later = time.time() + door.HOST_RETRY + 1
         with patch.object(door, "now", lambda: later):
             self.assertEqual(door.update_hosts(self.door), [("web-1", "refused")])
@@ -7746,7 +7878,8 @@ class HostUpdates(HostPath):
         with patch.object(door, "now", lambda: later + 2 * door.HOST_RETRY):
             self.assertEqual(door.update_hosts(self.door), [])
         line = self.door.record.after(0)[-1]
-        self.assertEqual((line["outcome"], line["why"]), ("refused", "no release key of this host signed this release"))
+        self.assertEqual((line["outcome"], line["why"]), ("refused", "no release key of this host signed this release. "
+                         "Add web-1 to the door again from the app: that writes its release keys"))
         self.assertEqual(sent, ["help", "help", "self-update"])
         self.release(extra="# next\n")
         answers["self-update"] = (0, "ops-root 2 from release 2026.11.9\n")

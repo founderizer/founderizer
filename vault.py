@@ -15024,7 +15024,7 @@ def configure_answer(state, conf, reading, changes):
 
 def configure(config=VAULT_CONF_PATH, owner_keys=(), fleet=None, swap="keep", check=False, run=None, read=None,
               settle=CONFIGURE_SETTLE, lock=CONFIGURE_LOCK, egress="keep", egress_rules_step=None, remove_owner_keys=(),
-              source=None):
+              source=None, lists=()):
     """This machine's own root step (the section above). `owner_keys` are added to the vault's list, `fleet` is set
     where the vault has none, and `swap` is "on", "off" or "keep". With `check` it reads and changes nothing.
     `remove_owner_keys` (the remove form) are taken out of the vault's list, in a run that adds none, and never the
@@ -15039,13 +15039,17 @@ def configure(config=VAULT_CONF_PATH, owner_keys=(), fleet=None, swap="keep", ch
     the broker runs without its socket for the proxy, and a broker that does not stay up gets the old configuration
     back; then it installs, starts or stops the proxy, and starts it again only when its unit changed or it does not
     run. A second run with the same arguments changes nothing and restarts nothing. Returns the answer of the section
-    above, or raises ConfigureStop."""
+    above, or raises ConfigureStop.
+
+    `lists`: the folders whose lists of release keys are renewed first (renew_key_lists). A list that stays old stops
+    nothing else: the answer's `lists` then says "old", and `lists_why` why. Its `state` stays the keys' own."""
     run = run or root_shell
     read = read or (lambda path: open(path, encoding="utf-8").read())
     if swap not in ("on", "off", "keep") or egress not in ("on", "off", "keep"):
         raise ConfigureStop("swap and egress are on, off or keep. Nothing changed.")
     held = configure_lock(lock) if lock and not check else None
     try:
+        renewed = [one for one in (renew_key_lists(folder, write=not check) for folder in lists) if one[0]]
         answer = configure_locked(config, list(owner_keys), fleet, swap, check, run, read, settle,
                                   list(remove_owner_keys))
         # The outgoing gate (configure_egress): read where the machine has it, switched only on its own word. With
@@ -15065,6 +15069,11 @@ def configure(config=VAULT_CONF_PATH, owner_keys=(), fleet=None, swap="keep", ch
             answer.update(part, changed=answer["changed"] + changes)
             if changes:
                 answer["state"] = "would make" if check else "made"
+        if renewed:
+            why = " ".join(filter(None, (one[2] for one in renewed)))
+            answer.update({"lists": "old" if "old" in (one[0] for one in renewed) else "new",
+                           "changed": sum((one[1] for one in renewed), []) + answer["changed"]},
+                          **({"lists_why": why} if why else {}))
         return answer
     finally:
         if held is not None:
@@ -15235,7 +15244,7 @@ def configure_main(args, euid=None, program=None):
         answer = configure(args.config, args.add_owner_key, args.fleet, args.swap, args.check,
                            egress=getattr(args, "egress", "keep"),
                            remove_owner_keys=getattr(args, "remove_owner_key", None) or [],
-                           source=getattr(args, "source", None))
+                           source=getattr(args, "source", None), lists=(KEY_FOLDER,))
     except ConfigureStop as e:
         print(json.dumps(dict({"ok": False, "reason": str(e)}, **({"undone": True} if e.undone else {}))))
         return 1
@@ -15639,34 +15648,143 @@ def write_root_file(path, data, mode, uid, gid):
 
 
 def alarm_pin(text, write):
-    """The line of PROGRAM_PATH in the server's list of watched root files (PROGRAM_ALARM: path, owner, group, mode and
-    SHA-256, with tabs between them) holds the hash of `text`, the program that this step leaves there: (changed, why
-    not). A server's own alarm reads that list, and without this it rings at each release that changes the program. The
-    hash is that of the text that this code made, never of what the disk holds, so another change of the file still
-    rings. A change by root of what the text is made from does not: the repository's name in the source line, the hub's
-    address in vault.json and this program itself. No other byte of the list changes, but a list that another program
-    installs between this read and this write (some milliseconds) is lost. A server with no such list or line has
-    nothing to change, and a list that a user who is not root can change is left alone: its folder and it are root's,
-    and neither is a link."""
-    pin, changed = hashlib.sha256(text.encode()).hexdigest().encode(), False
+    """The line of PROGRAM_PATH in the server's list of watched root files holds the hash of `text`, the program that
+    this step leaves there (alarm_pins). A change by root of what the text is made from does not ring: the
+    repository's name in the source line, the hub's address in vault.json and this program itself."""
+    return alarm_pins({PROGRAM_PATH: text}, write)
+
+
+def alarm_pins(texts, write, root=""):
+    """The line of each path of `texts` in the server's list of watched root files (PROGRAM_ALARM: path, owner, group,
+    mode and SHA-256, with tabs between them) holds the hash of its text: (changed, why not). A server's own alarm reads
+    that list, and without this it rings at each release that changes such a file. The hash is that of the text that
+    this code holds, never of what the disk holds, so another change of the file still rings. No other byte of the list
+    changes, but a list that another program installs between this read and this write (some milliseconds) is lost. A
+    server with no such list or line has nothing to change, and a list that a user who is not root can change is left
+    alone: its folder and it are root's, and neither is a link. `root` is for the tests."""
+    alarm, changed = root + PROGRAM_ALARM, False
+    pins = {path.encode(): hashlib.sha256(text.encode()).hexdigest().encode() for path, text in texts.items()}
     try:
-        for path, form in ((os.path.dirname(PROGRAM_ALARM), stat.S_ISDIR), (PROGRAM_ALARM, stat.S_ISREG)):
+        for path, form in ((os.path.dirname(alarm), stat.S_ISDIR), (alarm, stat.S_ISREG)):
             held = os.lstat(path)
             if not form(held.st_mode) or held.st_uid != os.geteuid() or held.st_mode & 0o022:
                 return False, f"{path} is a link or not root's alone, so the alarm's hash there did not change."
-        with open(PROGRAM_ALARM, "rb") as f:
+        with open(alarm, "rb") as f:
             lines = f.read().split(b"\n")
         for at, line in enumerate(lines):
             fields = line.split(b"\t")
-            if len(fields) == 5 and fields[0] == PROGRAM_PATH.encode() and fields[4] != pin:
-                lines[at], changed = b"\t".join(fields[:4] + [pin]), True
+            if len(fields) == 5 and fields[0] in pins and fields[4] != pins[fields[0]]:
+                lines[at], changed = b"\t".join(fields[:4] + [pins[fields[0]]]), True
         if changed and write:
-            write_root_file(PROGRAM_ALARM, b"\n".join(lines), stat.S_IMODE(held.st_mode), held.st_uid, held.st_gid)
+            write_root_file(alarm, b"\n".join(lines), stat.S_IMODE(held.st_mode), held.st_uid, held.st_gid)
     except FileNotFoundError:
         return False, None
     except OSError as e:
-        return False, f"{PROGRAM_ALARM} could not be changed ({e.strerror}), so the alarm's hash there is the old one."
+        return False, f"{alarm} could not be changed ({e.strerror}), so the alarm's hash there is the old one."
     return changed, None
+
+
+# ---------------------------------------------------------------- one change of the release keys (root)
+#
+# Root's own programs of a Linux server check each release with a copy of the two lists of release keys that only an
+# installer writes, and no release may change one. So the one version that changes the keys brings this step, which
+# root runs (hubsetup.maintain_machine, `vault.py configure`, and the door's follow): it knows one change, from the five
+# lines of before to the two files below, which stand here as fixed text and are never read from a release. A server with
+# the door's parts changes the lists of those parts by its own ops-root, which holds the same step. After it there is
+# nothing left to do. A list with any other line stays as it is. The next change of the keys is a change of its
+# own: this step goes away with the first version that a new key signed.
+KEY_LISTS = {
+    "release-key.pub": """\
+# The Founderizer release public keys (PRODUCT.md 4.3): the keys that sign a release for every fleet.
+#
+# One base64 line for each 32-byte Ed25519 public key, and lines that start with # are for the reader. A fleet can
+# check a release with them and can never make one: no private half is on a hub or on a server of ours.
+#
+# **This file holds a set, and every key in it is trusted.** That is what makes a key replaceable: the release that
+# brings the next keys is signed with a key that they replace, and every release after it with one of the new ones. A
+# fleet that skipped the release in between takes that one first (lifecycle.key_step).
+# At most four lines; a line that is not a 32-byte key makes the whole file carry nothing, because a key file that
+# is half read is a mistake and a fleet that cannot say which keys it trusts takes no release.
+#
+# The lines, in order: the release key, and its spare. No key that signed a release before this file came is here or
+# in early-key.pub, and a list that is changed is written whole, never added to.
+z8/OmoFzVBn2tt+ZDqrrtGK4RCn2B5/BonD0/sQlfxk=
+eyea5wvcsQOTWf1l7yD82Y+ocoauTDPAOad+Lrmjcxo=
+""",
+    "early-key.pub": """\
+# The Founderizer early release public keys (PRODUCT.md 4.3, "Two tracks"): none.
+#
+# A key of this file signed each release as it came out, for the fleets that take each release first. The keys of
+# release-key.pub now sign the releases of both tracks, and the signed text of a release says which one it is for, so
+# this file names no key and stays empty of them. The file itself stays: the programs that read it are older than this
+# change, and some of them ask only whether it is there.
+""",
+}
+# Every line that a list of a fleet held before: the approve key, the spare one, the two early ones, the website's first.
+KEY_LINES_BEFORE = frozenset((
+    "8Gc80zgZcWqA7nX3+lChW09v2cOSi0lfjf4OzFiY2Ao=", "pQ2RwJ1nL5KXI7dv6Pt71GHMqk61hMA0NQmPUwlSFiY=",
+    "VxNkV9MNGrcPp62dGE9/mQjXsfgq7WAfWfnNzWSGZe4=", "deMR1BcDJwZbVrw7y9NB2d7cTd5Vdsf7f9MBFW7WUT4=",
+    "Rx2H3IQWLleJlIx+4x2ckg0JN4d+CGjfF0Zkeon6vmg="))
+KEY_FOLDER = "/usr/local/lib/fleet-vault"           # hubsetup.VAULT_LIB, the lists of the vault program
+
+
+def key_lists_due(folder):
+    """{name: its lstat, or None where it is not there} of the lists of `folder` that do not hold KEY_LISTS yet.
+    ConfigureStop where this step may change none of them: a link, a file or folder that is not root's alone, or a line
+    that is not one of KEY_LINES_BEFORE. An early list that is missing or empty is due too."""
+    due = {}
+    for path in (folder, *(os.path.join(folder, name) for name in KEY_LISTS)):
+        try:
+            held = os.lstat(path)
+        except FileNotFoundError:
+            due[os.path.basename(path)] = None
+            continue
+        if not (stat.S_ISDIR if path == folder else stat.S_ISREG)(held.st_mode) or held.st_uid != os.geteuid() or \
+                held.st_mode & 0o022:
+            raise ConfigureStop(f"{path} is a link or not root's alone, so no list of release keys changed there.")
+        if path == folder:
+            continue
+        with open(path, "rb") as f:
+            data = f.read(64 * 1024)
+        if data == KEY_LISTS[os.path.basename(path)].encode():
+            continue
+        lines = [line.strip() for line in data.decode("utf-8", "replace").splitlines()]
+        if any(line and not line.startswith("#") and line not in KEY_LINES_BEFORE for line in lines):
+            raise ConfigureStop(f"{path} holds a line that no release of before had, so neither list changed there: "
+                                f"look at that line by hand.")
+        due[os.path.basename(path)] = held
+    return due
+
+
+def renew_key_lists(folder, write=True, root=""):
+    """Root's two lists of release keys in `folder` become KEY_LISTS, each replaced as a whole, and the server's own file
+    alarm learns their hashes (alarm_pins): (state, [what changed], why not). The state is "new", "old", or None where
+    the folder has no such list. Neither file changes where a line is unknown (key_lists_due); a run that broke off
+    between the two files, or before the alarm, is finished by the next one. It writes under the lock of the vault
+    program, which reads these lists, and takes that lock only when there is something to write. Without `write` it only
+    reads. What it says is no proof of a change: that is a read from outside this server. `root` is for the tests."""
+    place, rows, held = root + folder, {f"{folder}/{name}": text for name, text in KEY_LISTS.items()}, None
+    if not os.path.lexists(os.path.join(place, "release-key.pub")):
+        return None, [], None
+    try:
+        due, (pinned, why) = key_lists_due(place), alarm_pins(rows, False, root)
+        if write and (due or pinned):
+            os.makedirs(root + PROGRAM_LOCK, mode=0o700, exist_ok=True)
+            held = configure_lock(root + PROGRAM_LOCK + "/lock")
+            due = key_lists_due(place)      # again, now that no other run can write
+            for name in due:                # release-key.pub first: between the two, no key is trusted that was not
+                was = due[name] or os.lstat(place)
+                write_root_file(os.path.join(place, name), KEY_LISTS[name].encode(), 0o644, was.st_uid, was.st_gid)
+            pinned, why = alarm_pins(rows, True, root)
+    except ConfigureStop as e:
+        return "old", [], str(e)
+    except OSError as e:
+        return "old", [], f"The release keys in {folder} could not all be changed ({e.strerror}): the next run goes on."
+    finally:
+        if held is not None:
+            os.close(held)
+    return "new" if write or not due else "old", ([f"the release keys in {folder}"] if due else []) + (
+        [f"the alarm's hashes of the release keys in {folder}"] if pinned else []), why
 
 
 def configure_source(kind, conf, check, read, run=None):

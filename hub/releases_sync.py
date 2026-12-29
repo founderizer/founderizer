@@ -2357,14 +2357,121 @@ def release_rests(row):
     return True
 
 
-def release_stops(manifest, room, disk):
+RELEASE_MACHINES_SAID = 5       # machines that the words of a waiting release name, before "and N more"
+RELEASE_MACHINES_WAIT = 3 * 86400       # seconds that a release waits for machines (release_machines)
+
+
+def release_machines():
+    """The machines of this fleet that do not hold the release keys of the hub's own checkout yet, each in the words of
+    the owner's Updates page: [] when each one does, and while the hub asks at the first release address
+    (releases.SECOND_ADDRESS). Never called under LOCK, because the first read of a commit starts git.
+
+    A machine checks a release with the two key files of the commit that it runs (lifecycle.may_take), so it refuses one
+    whose key came with a later commit. What a machine runs is the revision of its newest report: each agent's helper
+    reports one (machine_status), and so does each server's own service (server_status). An agent whose helper never
+    reported counts too, but not one in setup, and a server that has no service has none to wait for. Both files count
+    as one list, so an early-key.pub that is empty or not there lacks nothing by itself.
+    **What the hub cannot read does not hold the keys**: a report with no whole commit id, a commit that this repository
+    does not have, which a fetch brings (fetch_soon), and a release-key.pub with no key. A silent machine whose last
+    report holds them is not waited for, however old that report is, and for one that does not, the owner sees which
+    one it is.
+
+    **A server's vault program counts too**, with the server's name, while its helper says that it runs one from before
+    the release that brought the keys (broker_old): after that release it has them, or gets them on its own server.
+
+    **Root's own clone counts too**, where the central vault stands on this server and a timer of root's moves the
+    clone (release_root_clone). Until it takes a release with kit_steps, its program knows only the hub's newest one.
+
+    **The wait ends by itself after RELEASE_MACHINES_WAIT** (release_waited), so a machine that never comes back holds
+    no release from its fleet, and the owner has nothing to do. The hub names the commit that brings the keys to a
+    machine that wakes after that (machine_commit)."""
+    if not releases.SECOND_ADDRESS:
+        return []
+    need, held, t0, lacking = set(releases.every_key(kit_dir())), {}, now(), []
+
+    def holds(rev):
+        if not (isinstance(rev, str) and COMMIT_ID.fullmatch(rev)):
+            return False
+        if rev not in held:
+            files = kit_files(rev, (releases.KEY_FILE, releases.EARLY_KEY_FILE))
+            own, early = (releases.parse_keys((files[name] or b"").decode("utf-8", "replace"))
+                          for name in (releases.KEY_FILE, releases.EARLY_KEY_FILE))
+            held[rev] = set(own + early) if own else None
+            if files[releases.KEY_FILE] is None:
+                fetch_soon()
+        return held[rev] is not None and need <= held[rev]
+
+    def runs(row):
+        return holds(json.loads(row["data"]).get("revision") if row else None)
+
+    def says(what, row):
+        if row is None:
+            return f"{what} (no report yet)"
+        return f"{what} (last report on {owner_day(row['reported'])})" if t0 - row["reported"] > MACHINE_STALE else what
+    services = {r["server"]: r for r in q("SELECT server, data, reported FROM server_status")}
+    helpers = {r["agent"]: r for r in q("SELECT agent, data, reported FROM machine_status")}
+    without = [name for name in server_names() if name in services and not runs(services[name])]
+    lacking += [says(f"server {name}", services[name]) for name in without]
+    for name, agent in agents().items():
+        row = helpers.get(name)
+        if unplaced(name) or agent.get("machine") in without or (row is None and not agent_active(name)) or runs(row):
+            continue            # its server is named already, or it carries no key files, or it holds the keys
+        lacking.append(says(f"{agent_name(name)} on server {agent.get('machine') or name}", row))
+    lacking += [f"server {name}" for name, broker in sorted(broker_programs(t0).items())
+                if name not in without and broker_old(broker["source"])]
+    clone = release_root_clone()
+    if clone is not None and not need <= clone:
+        lacking.append("the central vault's program on this server")
+    return [] if lacking and release_waited(holds) else lacking
+
+
+def release_root_clone():
+    """The release keys of root's own clone on this server (hubsetup.kit_clone), as a set, where the central vault takes
+    its program from it by a timer of root's (hubsetup.maintain_central_vault), or None: there is no such clone, vault
+    or timer, or its key file gives no key, so that no release moves it and none waits for it."""
+    if not (os.path.isfile(hubsetup.CENTRAL_CONF) and any(os.path.isfile(path) for path in lifecycle.UPKEEP_TIMERS)):
+        return None
+    return set(releases.every_key(hubsetup.ROOT_KIT)) or None
+
+
+def release_waited(holds):
+    """True when the machines of this fleet had RELEASE_MACHINES_WAIT to take the release that brought the hub's keys:
+    since the first release with them that this fleet took, or, in a fleet that took none (it was made with them),
+    since the first release that waited. `holds`: whether a commit carries the keys (release_machines), which starts
+    git, so never under LOCK."""
+    began, over = None, now() - RELEASE_MACHINES_WAIT
+    for row in q("SELECT revision, finished FROM releases WHERE state=? AND finished IS NOT NULL ORDER BY finished DESC, "
+                 "id DESC", (releases.DONE,)):
+        if began is not None and began < over or not holds(row["revision"]):
+            break
+        began = row["finished"]
+    if began is None:
+        began = q1("SELECT MIN(finished) t FROM releases WHERE state=? AND cause=?",
+                   (releases.KEPT, releases.MACHINES))["t"]
+    return began is not None and began < over
+
+
+def release_machines_words(version, lacking):
+    """Why the hub waits with release `version` (release_machines), as the owner's Updates page says it."""
+    more = len(lacking) - RELEASE_MACHINES_SAID
+    named = lacking[:RELEASE_MACHINES_SAID] + ([f"{more} more"] if more > 0 else [])
+    return (f"release {version} waits until each machine of your fleet has the update before it. Not yet: " +
+            ", ".join(named) + (". Your fleet then takes it by itself" if releases_automatic() else
+                                ". Press Update again after that") +
+            f", or without them after {RELEASE_MACHINES_WAIT // 86400} days.")
+
+
+def release_stops(manifest, room, disk, lacking=()):
     """Inside LOCK: the answer that ends this release before a run of it starts, in the form of releases.Update's, or
-    None: it is held, so no fleet takes it, with room or without; or this server has too little free for its checks:
-    memory and swap (`room`, releases.memory_room), or the disk of the records, for the copy that the schema check
-    reads (`disk`, records_room). What the system does not say is no lack."""
+    None: it is held, so no fleet takes it, with room or without; or a machine of this fleet could not take it after
+    the hub (`lacking`, release_machines); or this server has too little free for its checks: memory and swap (`room`,
+    releases.memory_room), or the disk of the records, for the copy that the schema check reads (`disk`, records_room).
+    What the system does not say is no lack."""
     run, version = releases.Update(kit_dir(), manifest), manifest["version"]
     if manifest["hold"]:
         return run.before()         # its first line, which answers with no step of git
+    if lacking:
+        return run.answer(releases.KEPT, "machines", release_machines_words(version, lacking), releases.MACHINES)
     if room is not None and room["free"] < releases.CHECK_NEED:
         return run.answer(releases.KEPT, "room", f"this server has {room['free'] >> 20} MB of memory and swap free, "
                           f"and the checks of release {version} need {releases.CHECK_NEED >> 20} MB, so this fleet did "
@@ -2387,8 +2494,9 @@ def release_again(row):
     - "rests": not now, and counted, as before for a release whose run failed on this hub (release_rests), or for
       the rest of the day for one that had no room here (release_room_rests).
     - True: as a new release, which waits for the first moment no turn runs (release_wait): a release whose last run
-      failed for the network once a probe passed, one that had too little memory or disk to start, which release_work
-      reads again before it starts any, and one that had no room once its rest ended.
+      failed for the network once a probe passed, one that had too little memory or disk to start or that waits for a
+      machine of the fleet, which release_work reads again before it starts any, and one that had no room once its rest
+      ended.
     - False: as before: the sweep runs it at a poll at which no turn runs.
 
     Until this, a release kept at its fetch was never "fresh", so on a fleet that worked at each poll it was never
@@ -2404,7 +2512,7 @@ def release_again(row):
         if release_rests(row):
             return "rests"
         return True if release_reached(row) else "probe"
-    if row["state"] == releases.KEPT and (row["cause"] == releases.MEMORY or
+    if row["state"] == releases.KEPT and (row["cause"] in (releases.MEMORY, releases.MACHINES) or
                                           row["cause"] == releases.DISK and row["step"] == "room"):
         return True             # nothing ran, and nothing does until what it lacked is there (release_stops)
     if kind == "room" and row["state"] != releases.KEPT:
@@ -2552,8 +2660,16 @@ def release_found(since):
         TOPICS.bump(EVERY_AGENT)
 
 
+def release_notes(row):
+    """The page of a release for a person: its notes, or its commit when they say only whom it is for, at an address
+    that no page answers (releases.TRACK_NOTES)."""
+    if (row["notes"] or "").startswith(releases.TRACK_NOTES):
+        return releases.DEFAULT_UPSTREAM.removesuffix(".git") + "/commit/" + row["revision"]
+    return row["notes"]
+
+
 def release_row_view(row):
-    return {"id": row["id"], "revision": row["revision"], "version": row["version"], "notes": row["notes"],
+    return {"id": row["id"], "revision": row["revision"], "version": row["version"], "notes": release_notes(row),
             "minimum": row["minimum"], "hold": bool(row["hold"]), "state": row["state"], "step": row["step"],
             "says": row["says"], "pinned": row["pinned"], "reached": row["reached"], "seen_at": row["seen"],
             "started_at": row["started"], "finished_at": row["finished"], "automatic": bool(row["automatic"]),
@@ -2625,11 +2741,21 @@ def poll_release(fetch=None):
     The release it answers is the one this fleet takes next. The newest one is not taken while this fleet lacks its
     minimum (releases.Update step `minimum`), and the channel offers only the newest one, so the poll asks for the
     release at that minimum, and so on back, and answers the first one whose minimum this fleet has (a marked
-    commit, COORDINATION.md "Readiness"). The rows are recorded oldest first, as the releases came."""
+    commit, COORDINATION.md "Readiness"). The rows are recorded oldest first, as the releases came.
+
+    Each of these questions goes to one release address, the second one while releases.SECOND_ADDRESS is on, and none
+    to the other when it gave nothing: the next poll asks again. There an answer that does not verify and names a
+    release that this fleet has already is no news, and leaves no line: nothing in it could be taken."""
     token = entitlement_token()
     ask = {"fetch": fetch} if fetch else {}
     ask["early"] = setting("releases.early")            # PRODUCT.md 4.3 "Two tracks": which track this fleet asks
+    ask["second"] = releases.SECOND_ADDRESS
     answer = releases.latest(release_channel(), release_keys(), token, **ask)
+    if ask["second"] and answer.get("named") and \
+            git_kit("merge-base", "--is-ancestor", answer["named"], "HEAD")[0] == 0:
+        answer = dict(answer, says=None)
+    if ask["second"] and answer["status"] == 404:       # nothing is out at the second address yet, which is no error
+        answer = dict(answer, says=None)
     chain, missed = [answer["manifest"]] if answer["manifest"] else [], None
     while chain and len(chain) < RELEASE_WALK and not chain[-1]["hold"] and chain[-1]["minimum"] and \
             git_kit("merge-base", "--is-ancestor", chain[-1]["minimum"], "HEAD")[0] != 0:
@@ -2787,6 +2913,7 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
         # and would carry that write in without the steps it never ran. One cut during the run is not followed (own).
         settle_kit_push()
         room = releases.memory_room()       # the machine's memory now, read outside the lock (W2)
+        lacking = release_machines()        # and so is what each machine of the fleet runs
         with LOCK:
             if row["state"] in (releases.DONE, PASSED):
                 return                                  # this fleet runs this release already, or one that holds it
@@ -2813,7 +2940,7 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
             # while another copy of the records may stand there, the owner's or the one of a Teams package's check: it
             # takes its own until it ends, the update waits for that end, and records_copy reads the room again then.
             stops = release_stops(manifest, room if automatic else None,
-                                  None if going or teams_sweeps() else records_room(records_folder(), q1))
+                                  None if going or teams_sweeps() else records_room(records_folder(), q1), lacking)
             # A release that was kept because its run met the full disk is no new one, so it holds no session start,
             # until a poll reads that the disk is too full: then its row says so, and it is taken as one that never
             # started (release_again).
@@ -2831,6 +2958,9 @@ def release_work(applying, automatic=False, fetch=None, take=False, look=False):
                     finish_release(row["id"], stops["state"], stops["step"], stops["says"], automatic, stops)
                 elif stops["cause"] == releases.DISK:
                     release_disk_told(row)      # a message that was not written with the row comes at the next poll
+                elif stops["cause"] == releases.MACHINES and row["says"] != stops["says"]:
+                    # the same wait with other machines: no new end, which the hub would count as one more run
+                    q("UPDATE releases SET says=? WHERE id=?", (stops["says"], row["id"]))
                 return
             if idle:
                 kv_set("release_waits", None)

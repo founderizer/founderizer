@@ -1372,7 +1372,9 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         if parts == ["door", "sealed"]:              # DevOps plan C4: the door fetches its copies
             return self.door_route(lambda: door_sealed(self.client_address[0]))
         if parts == ["door", "release"]:             # DevOps plan 13.2: the door takes the hub's release by itself
-            return self.door_route(lambda: door_release(self.client_address[0]))
+            return self.door_route(lambda: door_release(self.client_address[0], self.headers.get("X-Fleet-Door-Runs"),
+                                                        self.headers.get("X-Fleet-Door-Keys"),
+                                                        self.headers.get("X-Fleet-Door-Host")))
         if parts == ["door", "peer-policy"]:
             return self.door_route(lambda: door_peer_policy(self.client_address[0]))
         if parts == ["door", "approvals"]:           # DevOps plan 5.4: the owner's signed yeses to door calls

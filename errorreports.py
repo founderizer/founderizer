@@ -116,9 +116,9 @@ COMMIT = re.compile(r"[0-9a-f]{40}")
 # watch's keys) to be in its copy.
 STATES = ("verified", "held", "updating", "passed", "kept", "rolled_back", "done", "failed", "none", "other")
 STEPS = ("room", "hold", "branch", "clean", "pinned", "fetch", "have", "already", "minimum", "clone", "merge", "keep",
-         "schema", "selftest", "verify", "take", "push", "follow", "other")
+         "schema", "selftest", "verify", "take", "push", "follow", "machines", "other")
 CAUSES = ("none", "no_ipv4_route", "dns", "connect", "tls", "http", "timeout", "memory", "disk", "conflict", "check",
-          "busy", "hold", "branch", "own_changes", "other")
+          "busy", "hold", "branch", "own_changes", "machines", "other")
 CHECKS = ("uplink", "ipv4_route", "ipv6_route", "dns", "channel", "upstream", "tailnet", "clock", "disk", "memory",
           "oom", "release_lag", "firewall", "updates", "restart", "quiet", "egress", "network", "ssh", "npm",
           "updates_off", "macos_update", "egress_table",

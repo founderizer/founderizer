@@ -9,6 +9,7 @@ against a stand-in machine that writes into a temporary root and runs nothing.
 """
 import base64
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -3315,8 +3316,8 @@ class KitClone(unittest.TestCase):
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t.invalid", *args], cwd=cwd,
                               capture_output=True, text=True, check=True).stdout.strip()
 
-    def commit(self, message, n):
-        (self.published / "release-key.pub").write_text(base64.b64encode(releases.public_key(SEED)).decode() + "\n")
+    def commit(self, message, n, seed=SEED):
+        (self.published / "release-key.pub").write_text(base64.b64encode(releases.public_key(seed)).decode() + "\n")
         (self.published / "hubsetup.py").write_text(f"# the installer of release {n}\n")
         self.git("add", "-A", cwd=self.published)
         self.git("commit", "-q", "-m", message, cwd=self.published)
@@ -3392,6 +3393,137 @@ class KitClone(unittest.TestCase):
         self.release(held, version="2026.11.201")       # the same release, not held: the hold alone refused it
         self.assertEqual(self.clone()["state"], "moved")
         self.assertEqual(self.head(), held)
+
+    def change_of_keys(self):
+        """Releases of a clone's future: one with the next key alone, that the key of today signed, and two that only
+        the next key signed. The hub's checkout holds the release.json of each release it took, as a hub's does."""
+        self.release(self.revisions[0])
+        self.clone()
+        self.git("init", "-q", "-b", "config", str(self.hub))
+        self.took("the hub runs release 1")
+        self.change = self.commit("release 3, the next key", 3, seed=OTHER_SEED)
+        self.after = [self.commit(f"release {n}", n, seed=OTHER_SEED) for n in (4, 5)]
+
+    def took(self, message):
+        self.git("add", "-A", cwd=self.hub)
+        self.git("commit", "-q", "--allow-empty", "-m", message, cwd=self.hub)
+
+    def walk(self, said=None):
+        texts = functools.partial(hubsetup.hub_releases, str(self.hub), "nobody", runs=[])
+        with patch.object(hubsetup, "say", (said if said is not None else []).append):
+            return hubsetup.kit_clone(checkout=str(self.hub), source=str(self.published), root_kit=str(self.root_kit),
+                                      own=self.owned.append, texts=texts)
+
+    def test_a_clone_that_slept_over_a_change_of_the_release_keys_takes_the_release_that_brings_them_first(self):
+        """A bug here: root's clone stayed for good at the last release before a change of the keys, when the hub took
+        that release and the next one between two runs of root's timer (T-19628)."""
+        self.change_of_keys()
+        for revision, seed, version in ((self.change, SEED, "2026.11.300"), (self.after[0], OTHER_SEED, "2026.11.301"),
+                                        (self.after[1], OTHER_SEED, "2026.11.302")):
+            self.release(revision, seed=seed, version=version)
+            self.took(version)
+        (self.hub / "kept").write_text("a change of the hub's own\n")
+        self.took("no release")
+        said = []
+        self.assertEqual(self.walk(said), {"revision": self.after[1], "version": "2026.11.302", "state": "moved"})
+        self.assertEqual(self.head(), self.after[1])
+        self.assertEqual([line.split("2026.11.")[1][:3] for line in said], ["300", "300", "302"], said)
+        self.assertEqual(releases.every_key(str(self.root_kit)), (releases.public_key(OTHER_SEED),))
+        self.assertEqual(len(self.owned), 3, "each step ends with the clone in root's hands")
+
+    def at_the_change(self):
+        """The clone at the release that brings the next key: it knows no key any more that signed this release."""
+        self.change_of_keys()
+        self.release(self.change, version="2026.11.300")
+        self.took("2026.11.300")
+        self.assertEqual(self.walk()["state"], "moved")
+        self.assertEqual(releases.every_key(str(self.root_kit)), (releases.public_key(OTHER_SEED),))
+
+    def test_a_clone_at_the_release_that_changed_the_keys_takes_each_later_step_there(self):
+        """A bug here: the clone took that release once, and each later kit-clone refused it until the next release, so
+        every root step of the app stopped on every hub in that time (T-19703)."""
+        self.at_the_change()
+        held = {path: path.read_bytes() for path in self.root_kit.rglob("*") if path.is_file()}
+        ran, git = [], hubsetup.git_root
+        with patch.object(hubsetup, "git_root", lambda *args, **more: ran.append(args) or git(*args, **more)):
+            for _ in range(2):
+                said = []
+                self.assertEqual(self.walk(said), {"revision": self.change, "version": "2026.11.300", "state": "there"})
+                self.assertEqual(said, [f"root's own clone is at release 2026.11.300 already ({self.change[:12]})"])
+        self.assertEqual({"fetch", "checkout", "clean", "clone", "remote"} & {word for args in ran for word in args}, set())
+        self.assertEqual({path: path.read_bytes() for path in self.root_kit.rglob("*") if path.is_file()}, held)
+        self.assertEqual(len(self.owned), 2, "nothing is given to root again")
+        self.release(self.after[0], seed=OTHER_SEED, version="2026.11.301")
+        self.assertEqual((self.walk()["state"], self.head()), ("moved", self.after[0]))
+
+    def test_a_text_that_no_key_of_the_clone_signed_is_taken_only_for_the_very_commit_with_its_own_files(self):
+        self.at_the_change()
+        for name, text in (("an older release", dict(revision=self.revisions[0])),
+                           ("a newer release", dict(revision=self.after[0])),
+                           ("a commit that nobody has", dict(revision="0" * 40)),
+                           ("the same release, held", dict(revision=self.change, hold=True)),
+                           ("the same release, held by a key that the clone knows",
+                            dict(revision=self.change, hold=True, seed=OTHER_SEED))):
+            with self.subTest(name):
+                self.release(**dict(dict(version="2026.11.300"), **text))
+                with self.assertRaises(hubsetup.Stop) as stop:
+                    self.walk()
+                self.assertIn("is held" if text.get("seed") else "not a release that this clone can trust", str(stop.exception))
+                self.assertEqual(self.head(), self.change)
+        self.release(self.change, version="2026.11.300")
+        for name, path, text in (("a changed file", "hubsetup.py", "# changed\n"),
+                                 ("a changed key list", "release-key.pub", "# no key\n"),
+                                 ("a file more", "more.py", ""), ("a file more in a folder more", "more/more.py", "")):
+            with self.subTest(name):
+                file = self.root_kit / path
+                before = file.read_text() if file.exists() else None
+                file.parent.mkdir(exist_ok=True)
+                file.write_text(text)
+                with self.assertRaises(hubsetup.Stop):
+                    self.walk()
+                file.unlink() if before is None else file.write_text(before)
+        self.assertEqual(self.walk()["state"], "there")
+
+    def test_no_text_of_the_hub_s_user_moves_the_clone_without_a_signature_and_a_way_forward(self):
+        self.change_of_keys()
+        aside = self.git("commit-tree", "-m", "aside", "-p", self.revisions[0], self.change + "^{tree}",
+                         cwd=self.published)
+        self.git("update-ref", "refs/heads/aside", aside, cwd=self.published)
+        for name, text in (("nothing between", None),
+                           ("the change signed by the next key", dict(revision=self.change, seed=OTHER_SEED)),
+                           ("the change held", dict(revision=self.change, hold=True)),
+                           ("a release that is not on the way to the hub's", dict(revision=aside)),
+                           ("a release that the clone holds", dict(revision=self.revisions[0]))):
+            with self.subTest(name):
+                self.git("checkout", "-q", "-B", "config", self.git("rev-list", "--max-parents=0", "HEAD", cwd=self.hub),
+                         cwd=self.hub)
+                if text:
+                    self.release(**text)
+                    self.took(name)
+                self.release(self.after[1], seed=OTHER_SEED, version="2026.11.302")
+                self.took("release 5")
+                with self.assertRaises(hubsetup.Stop) as stop:
+                    self.walk()
+                self.assertIn("not a release that this clone can trust", str(stop.exception))
+                self.assertEqual(self.head(), self.revisions[0])
+
+    def test_the_hub_s_texts_are_read_as_its_user_the_newest_first_and_no_more_than_a_limit(self):
+        self.git("init", "-q", "-b", "config", str(self.hub))
+        read = functools.partial(hubsetup.hub_releases, str(self.hub), "nobody")
+        self.assertEqual(read(runs=[]), [], "a checkout with no commit")
+        self.assertEqual(hubsetup.hub_releases(str(self.hub), "no-such-user-here"), [], "no user to run git as")
+        for text in ('{"version": "1"}', "no JSON", None, '{"version": "2"}'):
+            path = self.hub / "release.json"
+            path.unlink() if text is None else path.write_text(text)
+            self.took(str(text))
+        self.assertEqual(read(runs=[]), [{"version": "2"}, {"version": "1"}])
+        with patch.object(hubsetup, "KIT_TEXTS", 60):
+            self.assertEqual(read(runs=[]), [])
+        with patch.object(hubsetup, "hub_account", lambda user: {"home": "/home/" + user}), \
+                patch.object(hubsetup.subprocess, "Popen", side_effect=OSError) as ran:
+            self.assertEqual(read(), [])
+        self.assertEqual(ran.call_args.args[0][:12], ["timeout", "-k", "5", "120", "runuser", "-u", "nobody", "--", "env",
+                                                      "-i", "HOME=/home/nobody", "PATH=/usr/local/bin:/usr/bin:/bin"])
 
     def test_a_release_that_the_early_key_signed_is_taken(self):
         """The owner's fleet takes releases early with no one there, so root's clone trusts the keys of both files

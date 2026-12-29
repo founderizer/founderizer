@@ -4362,7 +4362,7 @@ class AgentsApart(unittest.TestCase):
         server joined before this release, is never kept apart."""
         called = []
         names = ("harden_npm", "harden_tailscale", "harden_swap", "harden_memory", "harden_panic", "harden_watchdog",
-                 "proc_hidden", "shared_job_lock")
+                 "proc_hidden", "shared_job_lock", "renew_keys")
         with contextlib.ExitStack() as stack:
             for name in names:
                 stack.enter_context(patch.object(hubsetup, name, return_value=name))
@@ -4513,6 +4513,50 @@ class Upkeep(unittest.TestCase):
         self.assertIn("agents_apart", self.steps)
         self.assertEqual(self.files(), before)
         self.assertEqual(self.agents()["fleet-ada"], "on")
+
+    # ---- root's lists of release keys
+
+    def lists(self, folder, *keys):
+        "Root's two lists of release keys in `folder`, as an installer of before left them."
+        place = self.root / folder.lstrip("/")
+        place.mkdir(parents=True, exist_ok=True)
+        place.chmod(0o755)
+        for name, lines in (("release-key.pub", keys), ("early-key.pub", ())):
+            (place / name).write_text("# of before\n" + "".join(f"{line}\n" for line in lines))
+            (place / name).chmod(0o644)
+        return lambda: {path.name: path.read_text() for path in place.glob("*.pub")}
+
+    def test_the_vault_programs_release_keys_change_once_also_where_the_upkeep_is_switched_off(self):
+        """Bug: a server with a vault keeps keys that sign no release any more, and takes none again; the lists change
+        before the vault program took this release, which a key of before signed, and it then refuses it; the switch of the
+        settings holds the change back; or a list that stays old is not said, or reads as new."""
+        def kept():
+            return json.loads(self.record.read_text())["lists"]
+        before, vaults, parts = sorted(vault.KEY_LINES_BEFORE), hubsetup.VAULT_LIB, hubsetup.HOST_PARTS
+        self.assertNotIn("release keys", self.upkeep())
+        self.assertIsNone(kept(), "a server with no such list")
+        central = self.lists(vaults, *before)
+        program = self.root / vaults.lstrip("/") / "vault.py"
+        program.write_text("# the program of the release before\n")
+        said, old = self.upkeep(), central()
+        self.assertIn(f"the release keys in {vaults} are those of before: they change after that program took", said)
+        self.assertNotEqual(old, vault.KEY_LISTS)
+        self.assertEqual(kept(), "old")
+        self.off.parent.mkdir(parents=True)
+        self.off.touch()
+        shutil.copyfile(vault.__file__, program)
+        self.assertIn(f"the release keys in {vaults}", self.upkeep())
+        self.assertEqual((central(), kept()), (vault.KEY_LISTS, "new"))
+        self.assertNotIn("the release keys in", self.upkeep())
+        self.assertEqual(kept(), "new", "a later run finds nothing to change")
+        host = self.lists(parts, *before[:2])
+        said = self.upkeep()
+        self.assertIn(f"the release keys in {parts} are those of before", said)
+        self.assertNotEqual(host(), vault.KEY_LISTS, "its own ops-root changes them, after its check of this release")
+        self.assertEqual(kept(), "old", "one list of the two is new")
+        own = self.lists(vaults, before[0], "A" * 43 + "=")
+        self.assertIn(f"{vaults}/release-key.pub holds a line that no release of before had", self.upkeep())
+        self.assertNotEqual(own(), vault.KEY_LISTS)
 
     # ---- what an owner set by hand
 
@@ -4974,7 +5018,7 @@ class ProcHidden(unittest.TestCase):
     def test_root_maintenance_takes_the_step(self):
         called = []
         names = ("harden_npm", "harden_tailscale", "harden_swap", "harden_memory", "harden_panic", "harden_watchdog",
-                 "agents_apart", "shared_job_lock")
+                 "agents_apart", "shared_job_lock", "renew_keys")
         with contextlib.ExitStack() as stack:
             for name in names:
                 stack.enter_context(patch.object(hubsetup, name, return_value=name))

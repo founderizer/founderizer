@@ -460,7 +460,7 @@ class Turns(test_releases.HubUpdates):
         working = self.task_for()
         windows("vps", hub.tref(working))
         turn(working, running=True)
-        helper_reports("vps", hub.STUCK_SCREENS)
+        helper_reports("vps", hub.STUCK_SCREENS, revision=self.pinned)
         self.screen(working, still=True)
         released = self.publish(self.code(2))
         with self.channel(manifest(released)), \

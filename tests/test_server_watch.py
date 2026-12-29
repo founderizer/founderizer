@@ -1295,6 +1295,13 @@ class UpkeepRead(unittest.TestCase):
         self.assertEqual(self.read(), {"timer": True, "ran_at": 1792564736, "off": True, "lock": True,
                                        "agents": {"fleet-ada": "on", "fleet-bob": "a_newer_word"}})
 
+    def test_the_last_run_s_word_on_root_s_lists_of_release_keys_is_new_or_old(self):
+        """Bug: a server whose lists stayed old is not found by its name, or a word that no run writes is handed on."""
+        for word, there in (("new", True), ("old", True), (None, False), ("older", False), (["old"], False)):
+            self.record.write_text(json.dumps({"v": 1, "ran_at": 5, "off": False, "agents": {}, "lists": word}))
+            self.assertEqual(self.read(), {"timer": False, "ran_at": 5, "off": False, "lock": False, "agents": {},
+                                           **({"lists": word} if there else {})}, word)
+
     def test_a_record_that_cannot_be_read_is_no_run(self):
         """Bug: a record that is cut in the middle, or of another shape, stops the server's whole reading, or gives an
         agent a word that no run said."""
@@ -1351,6 +1358,14 @@ class UpkeepSaid(ServerWatch):
             self.report(upkeep=given)
             self.assertNotIn("upkeep", self.kept(), given)
         self.assertEqual(hub.upkeep_state(None, "fleet-ada", self.t0)[0], "not known")
+
+    def test_a_server_whose_lists_of_release_keys_stayed_old_is_named(self):
+        """Bug: nobody sees which server would take no release that a new key signs; or a wrong word of a server's own
+        costs its whole report."""
+        for word, there in (("new", True), ("old", True), ("Old!", False), (7, False), (["old"], False)):
+            self.report(upkeep=self.fact(lists=word))
+            self.assertEqual(self.kept()["upkeep"], self.fact(**({"lists": word} if there else {})), word)
+            self.assertEqual("still hold the release keys of before" in self.line("ada"), word == "old", word)
 
     def test_each_state_of_an_agent(self):
         """On, waits for a restart, off with the reason, or not known."""

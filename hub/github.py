@@ -2576,6 +2576,11 @@ def record_status(agent, data):
             # A commit that the hub does not have yet can hold the update (contains_revision fetches it): it waits.
             q("UPDATE machine_updates SET state='requested', detail=NULL, started=NULL WHERE agent=?", (agent,))
             log(agent, f"its helper started again before its update ended; it is asked again for {target[:12]}")
+    # a machine that slept took the commit that brings it the new release keys, or waits there for the others of its Mac
+    # (request_update's UPDATE_STEP): it goes on by itself, asked at its report, and nobody has to press anything
+    if desired and kv_get(UPDATE_STEP + agent) and \
+            not q1("SELECT 1 FROM machine_updates WHERE agent=? AND state<>'current'", (agent,)):
+        request_update(agent, desired)
     retry_update(agent, data.get("revision"), desired)
     up = q1("SELECT * FROM machine_updates WHERE agent=?", (agent,))
     # The manager's helper too: its kit update is a worker's (request_update), so a release, a change of its own
@@ -2584,7 +2589,7 @@ def record_status(agent, data):
     answer = {"desired_revision": (up["desired"] if requested and up["desired"] else desired), "update_requested": requested}
     head = config_head()            # P1: the hub's own tip now, beside the revision of the 30 s reading
     if head:
-        answer[CONFIG_HEAD] = head
+        answer[CONFIG_HEAD] = machine_commit(head, "agent", agent)
     # **The standing session cannot be told that a tool is new**, so its helper starts it again (restart_for_tools).
     # Only when this hub served that session its list: before that there is nothing to compare, and a session that
     # has not asked yet will get the current one anyway.

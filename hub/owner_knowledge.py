@@ -2608,6 +2608,304 @@ def config_head():
     return head if head and COMMIT_ID.fullmatch(head) else None
 
 
+# **A machine that slept through a change of the release keys** (28 December 2026). A checkout checks each release with
+# the keys of the release that it runs (lifecycle.may_take), so one that slept knows no key of the newest release and
+# refuses it at each try, for good. The last release that a key it knows signed brings the new keys: the hub names that
+# commit to it first, and its own tip once the machine reports that it runs it. The machine's code is of the day that it
+# fell asleep, so only the hub's word can bring it there, in the two fields that such a machine reads: `config_head`
+# (its task starts, its server service) and the `desired_revision` of an update. It is a name only: the machine's own
+# check decides each move, as before.
+RELEASE_BLOBS = collections.OrderedDict()   # {(checkout, commit): git's id of its release.json, "" for none}
+KEY_STEPS = collections.OrderedDict()       # {(checkout, a machine's revision, the id of the tip's release.json): the
+#                                             commit that it takes first, or None}
+NAMED_COMMITS = collections.OrderedDict()   # {(checkout, kind, name): (what machine_commit read, the commit it named)}
+NAMED_KEPT = 1024
+NAMED_LOCK = threading.Lock()               # the three above
+
+
+def named_keep(kept, key, value):
+    with NAMED_LOCK:
+        kept[key] = value
+        kept.move_to_end(key)
+        while len(kept) > NAMED_KEPT:
+            kept.popitem(last=False)
+    return value
+
+
+def release_blob(rev):
+    """git's id of the release.json at commit `rev`, "" when it has none, None when git gives no such commit now."""
+    key = (kit_dir(), rev)
+    with NAMED_LOCK:
+        if key in RELEASE_BLOBS:
+            return RELEASE_BLOBS[key]
+    code, out, _ = git_kit("ls-tree", rev, "--", lifecycle.RELEASE_FILE)
+    return None if code != 0 else named_keep(RELEASE_BLOBS, key, out.split()[2] if out.strip() else "")
+
+
+def machine_step(rev, head):
+    """The commit that a machine at `rev` takes before `head` (lifecycle.key_step), or None when it takes `head`, or
+    when git cannot say it now: a commit that the hub does not know, which can come later, so that is not kept."""
+    mine, tip = release_blob(rev), release_blob(head)
+    if not tip or mine in (None, tip):      # the release that the hub runs, whatever data came after it: no key to know
+        return None
+    key = (kit_dir(), rev, tip)
+    with NAMED_LOCK:
+        if key in KEY_STEPS:
+            return KEY_STEPS[key]
+    step, problem = lifecycle.key_step(kit_dir(), rev, head, git_plain_run)
+    return None if problem else named_keep(KEY_STEPS, key, step)
+
+
+def floor_members(kind, name, head):
+    """[(the revision that it reports, whether the others wait for it)] of each checkout under the release floor of this
+    agent's helper (kind "agent") or of this server's service ("server"), itself first. The floor is the OS user's
+    (lifecycle.floor_path): on a Linux server each agent has its own, on a Mac every agent, the server's service and a
+    hub there are one user. The others wait for a helper that answers and whose last update did not fail: not for one
+    that is off or on which the release does not start, and never for the service, which no floor shuts out
+    (machine_commit)."""
+    team = team_read()
+    servers, agents_ = team.get("servers") or {}, team.get("agents") or {}
+    user = lambda machine: (servers.get(machine) or {}).get("user")
+    place = agent_os_user(team, name) if kind == "agent" else (name, user(name))
+    who = [(kind, name)]
+    if place and place[1] != OS_USER_UNKNOWN:
+        who += [("agent", n) for n in agents_ if agent_os_user(team, n) == place and ("agent", n) != who[0]]
+        if place[0] in servers and user(place[0]) == place[1] and kind != "server":
+            who.append(("server", place[0]))
+    found = []
+    for its, n in who:
+        row = q1("SELECT data, reported FROM machine_status WHERE agent=?" if its == "agent" else
+                 "SELECT data, reported FROM server_status WHERE server=?", (n,))
+        data = json.loads(row["data"]) if row else {}
+        waited = its == "agent" and bool(row) and now() - row["reported"] <= MACHINE_STALE and \
+            (data.get("start_check") or {}).get("result") != "refused" and \
+            not q1("SELECT 1 FROM machine_updates WHERE agent=? AND state='failed'", (n,))
+        found.append((data.get("revision"), waited))
+    if place and (servers.get(place[0]) or {}).get("kind") == "mac" and \
+            (team.get("hub") or {}).get("machine") == place[0]:
+        found.append((head, False))
+    return found
+
+
+def machine_commit(head, kind, name, rev=None, cached=False, takes=False):
+    """The commit that the hub names to this agent's helper (kind "agent") or to this server's service ("server"),
+    whose tip is `head`: `head`, or the commit that it takes first because its keys are of before a change
+    (machine_step). `rev`: the revision that it reports now, else the one of its last report. cached: no git (under
+    LOCK): what the last call without it named, or None when something that it read has changed since.
+
+    takes: for a helper's own update, which checks a move with the keys of its checkout (lifecycle.take). A task's start
+    and the server's service, which this is without it, check it with the keys of the release floor when their
+    checkout is behind it (lifecycle.follow_hub_commit).
+
+    **Checkouts under one release floor go together** (floor_members). The floor only rises, so the first of a Mac's
+    checkouts on the newest release would refuse to the others' own updates the release that brings them its key: until
+    each helper that answers runs that one, a checkout that has it already, or whose floor has, is named the commit
+    that it runs, and stays there. A helper that a floor has passed comes back at its next task's start."""
+    if not head:
+        return None
+    seen = floor_members(kind, name, head)
+    if rev:
+        seen[0] = (rev, True)
+    key, made = (kit_dir(), kind, name, takes), (head, tuple(seen))
+    if cached:
+        with NAMED_LOCK:
+            kept = NAMED_COMMITS.get(key)
+        return kept[1] if kept and kept[0] == made else None
+
+    def name_it():
+        known = [(r, waited) for r, waited in seen if isinstance(r, str) and REVISION.match(r)]
+        steps = {r: machine_step(r, head) for r, _ in known}
+        own = seen[0][0]
+        if own not in steps or not any(steps.values()):
+            return head
+        floor = own                     # the newest release that a checkout of this floor runs
+        for r in steps:
+            if r != floor and contains_revision(r, floor):
+                floor = r
+
+        def ahead(step):                # still open to an own update: the floor is not of a release after it
+            return step if step and (step.startswith(floor) or not contains_revision(floor, step)) else None
+        mine = takes and ahead(steps[own]) or steps[floor] or head
+        others = {ahead(steps[r]) for r, waited in known[1:] if waited} - {None}
+        first = next((s for s in others if all(contains_revision(o, s) for o in others)), None)
+        if not first or contains_revision(first, mine):
+            return mine
+        code, out, _ = git_kit("rev-parse", "--verify", "-q", own + "^{commit}")
+        return out.strip() if code == 0 else mine
+    return named_keep(NAMED_COMMITS, key, (made, name_it()))[1]
+
+
+# **Root's own programs that lack the release keys of the hub's release** (29 December 2026): the door, a host of the
+# door's and a server's vault program check a release with key lists on their own disk. One that was off while the
+# release went by that brought the hub's keys refuses every release after it, for good. That one release carries a
+# signature that it knows, so the hub hands it that one first, however long ago it was, and its own once it has the keys
+# or the program that it brought. Which one it gets comes from what that program says of itself (the keys that it
+# names, its refusal, its program's checksum), never from the time. The hub lets nothing through with it: each of
+# them checks the signature, and that it never goes back, itself.
+KEY_RELEASES = collections.OrderedDict()    # {(checkout, the hub's release, the keys): the release key_release found}
+KEY_RELEASE_SAID = {}                       # {who: (what key_release_said wrote last, when)}, in this process only
+KEY_RELEASE_EVERY = 86400                   # seconds between two lines about one that stays where it is
+KEY_RELEASE_LOCK = threading.Lock()         # the two above, and one write of KEY_STEP_REF at a time
+
+
+def hub_release():
+    """The signed manifest of the release that this hub's checkout runs, or None."""
+    try:
+        with open(os.path.join(kit_dir(), lifecycle.RELEASE_FILE), encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return manifest if isinstance(manifest, dict) else None
+
+
+def keys_at(rev):
+    """The release keys of both key files at this commit of the hub's checkout, as a set."""
+    files = kit_files(rev, (releases.KEY_FILE, releases.EARLY_KEY_FILE))
+    return {key for data in files.values() for key in releases.parse_keys((data or b"").decode("utf-8", "replace"))}
+
+
+def keys_came():
+    """(the commit that brought the hub's release keys, the commit before it), or None: the newest commit of its history
+    that changed a key file and whose parent has some keys and lacks one of the hub's."""
+    need = set(releases.every_key(kit_dir()))
+    code, out, _ = git_kit("log", "--format=%H %P", "HEAD", "--", releases.KEY_FILE, releases.EARLY_KEY_FILE)
+    for commit, *parents in (line.split() for line in (out if code == 0 else "").splitlines()):
+        old = keys_at(parents[0]) if parents else set()
+        if old and not need <= old:
+            return commit, parents[0]
+    return None
+
+
+def key_release(manifest, keys=None):
+    """The signed release that a program with these keys takes before `manifest`, the hub's own, or None when it takes
+    that one. keys None: one that names no key it holds, as each from before this: the hub then goes by the lists of
+    the commit before the one that brought its own.
+
+    The hub has that release in its history of release.json. A hub that was made or put back at a later release has not,
+    and asks the first release address, which keeps it for good. In both cases the hub checks the signature with the
+    keys of the program that lacks the new ones, not with its own, which can have left the old ones, and gives it only
+    when it is no stop and a commit of the hub's own history that brings a key which that program lacks. Where it finds
+    none, the program gets the hub's release, and refuses it as before. Never called under LOCK: it starts git, and it
+    can ask the channel."""
+    need = set(releases.every_key(kit_dir()))
+    if keys is None:
+        came = keys_came()
+        keys = tuple(sorted(keys_at(came[1]))) if came else ()
+
+    def known(release):
+        try:
+            return not releases.check(release, keys)["hold"]
+        except releases.Untrusted:
+            return False
+    if not keys or need <= set(keys) or known(manifest):
+        return None
+    place = (kit_dir(), manifest.get("revision"), keys)
+    with NAMED_LOCK:
+        if place in KEY_RELEASES:
+            return KEY_RELEASES[place]
+    code, out, _ = git_kit("log", "--first-parent", "--format=%H", "HEAD", "--", lifecycle.RELEASE_FILE)
+    taken = out.split() if code == 0 else []        # the commits that brought a release, the newest first
+    low, high = 0, len(taken)                       # those with the hub's keys stand before the ones without them
+    while low < high:
+        middle = (low + high) // 2
+        low, high = (middle + 1, high) if need <= keys_at(taken[middle]) else (low, middle)
+    found = None
+    for commit in taken[max(low - 1, 0):]:          # the first one with them; after a second change, the one before it
+        with contextlib.suppress(ValueError):
+            one = json.loads(kit_files(commit, (lifecycle.RELEASE_FILE,))[lifecycle.RELEASE_FILE] or b"")
+            if known(one):
+                found = one
+                break
+    if not found or keys_at(found["revision"]) <= set(keys):
+        found = releases.latest(release_channel(), keys, entitlement_token(),
+                                early=setting("releases.early"))["manifest"]
+    if not found or found["hold"] or git_kit("merge-base", "--is-ancestor", found["revision"], "HEAD")[0] != 0 or \
+            keys_at(found["revision"]) <= set(keys):
+        return None
+    return named_keep(KEY_RELEASES, place, found)
+
+
+def key_release_said(who, first, manifest, said):
+    """The hub's log says when a program of root's gets another release than the hub's own (key_release), and again each
+    day while that stays so: one that comes no further is seen there, with what it said of itself."""
+    what, t0 = first and (said, first["revision"], manifest.get("revision")), now()
+    with KEY_RELEASE_LOCK:
+        kept = KEY_RELEASE_SAID.get(who)
+        if not first:
+            KEY_RELEASE_SAID.pop(who, None)
+        if not first or kept and kept[0] == what and t0 - kept[1] < KEY_RELEASE_EVERY:
+            return
+        KEY_RELEASE_SAID[who] = (what, t0)
+    log("hub", f"{said}: the hub gives it release {first['version']} ({first['revision'][:12]}) first, which brings "
+               f"the keys of release {manifest.get('version')}")
+
+
+KEY_STEP_SPACE = "founderizer-keys"         # git's namespace in which a vault program finds the first release
+KEY_STEP_REF = f"refs/namespaces/{KEY_STEP_SPACE}/refs/heads/{lifecycle.CONFIG_BRANCH}"
+BROKERS_OLD = collections.OrderedDict()     # {(the commit that brought the keys, a program's SHA-256): broker_old}
+
+
+def broker_old(source):
+    """Whether the vault program with this SHA-256 (broker_programs) is of a release before the one that brought the
+    hub's release keys. False for a checksum that the hub's history does not hold: nothing says that it is old."""
+    came = keys_came()
+    if not came or not source:
+        return False
+    with NAMED_LOCK:
+        if (came[0], source) in BROKERS_OLD:
+            return BROKERS_OLD[came[0], source]
+
+    def sums(*revisions):
+        code, out, _ = git_kit("log", "--format=%H", *revisions, "--", VAULT_PROGRAM)
+        return [vault_source(rev) for rev in out.split()] if code == 0 else [None]
+    since = [vault_source(came[0]), *sums(f"{came[0]}..HEAD")]
+    before = [] if source in since else sums(came[1])
+    old = source in before
+    return old if None in since + before else named_keep(BROKERS_OLD, (came[0], source), old)
+
+
+def key_step_served(first):
+    """Whether KEY_STEP_REF of the served repository names a commit that carries `first` (key_release): a tree with its
+    signed release.json alone, on the release's own commit, so that a fetch brings both. The same release gives the
+    same commit each time."""
+    code, url, _ = git_kit("remote", "get-url", "origin")
+    bare = kit_origin_path(url) if code == 0 else None
+    if not kit_is_bare(bare):
+        return False
+    program, env = kit_git()
+    env = dict(env, **{f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER") for what, value in
+                       (("NAME", "Fleet hub"), ("EMAIL", "hub@fleet.invalid"), ("DATE", "1700000000 +0000"))})
+
+    def git(*args, given=b""):
+        r = subprocess.run([program, *GIT_OWN_SETTINGS, "--no-replace-objects", "--git-dir", bare, *args], input=given,
+                           capture_output=True, timeout=CODE_GIT_LIMIT, env=env)
+        return r.stdout.decode().strip() if r.returncode == 0 else ""
+    with KEY_RELEASE_LOCK:
+        try:
+            blob = git("hash-object", "-w", "--stdin", given=json.dumps(first, sort_keys=True).encode())
+            tree = blob and git("mktree", given=f"100644 blob {blob}\t{lifecycle.RELEASE_FILE}\n".encode())
+            commit = tree and git("commit-tree", "-p", first["revision"], "-m", "The release with the keys", tree)
+            if commit and git("rev-parse", "--verify", "-q", KEY_STEP_REF) != commit:
+                git("update-ref", "--no-deref", KEY_STEP_REF, commit)
+            return bool(commit) and git("rev-parse", "--verify", "-q", KEY_STEP_REF) == commit
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+
+def vault_step(server):
+    """The git namespace in which this server's vault program, which fetches now, finds the configuration ref with the
+    release that brings the hub's release keys, or None when it gets the hub's own: where its lists are the new ones
+    (root's upkeep says so), or where the hub does not know its program as one from before them (broker_old)."""
+    broker, manifest = broker_programs().get(server), hub_release()
+    first = None
+    if broker and manifest and (upkeep_whole(server) or {}).get("lists") != "new" and broker_old(broker["source"]):
+        first = key_release(manifest)
+    key_release_said("vault " + server, first, manifest or {}, f"the vault program on server {server} "
+                     f"({broker['source'][:12] if broker else ''}) is of before the change of the release keys. If "
+                     f"this line comes again tomorrow, repair that server from the app")
+    return KEY_STEP_SPACE if first and key_step_served(first) else None
+
+
 # **The hub's own commit for root's vault program** (Vault's release read; the ref agreed with Vault and Setup on 3
 # December 2026): root takes a release of vault.py only from the commit of the configuration ref that the hub itself
 # runs (config_head), never from the ref's tip, which any writer of the bare repository moves, and it takes no word from
@@ -2864,16 +3162,19 @@ def steering_hashes(agent, head):
 
 def start_heads(agent, cached=False):
     """What an answer that starts a session of this agent adds: {CONFIG_HEAD, STEERING} at the hub's tip of this moment,
-    both or neither: {} when the tip or any steering file cannot be read whole now. A task's start then waits in the
-    hub (the events answer holds it, fail closed, for a helper that checks the map); the other starts say so
-    (open_heads). A read that failed is not tried again for HEADS_RETRY seconds (HEADS_FAILED): no git runs for it
-    meanwhile. cached: the map only from STEERING_READ, which a read before LOCK filled, so that no git runs under LOCK;
-    a tip that moved since that read gives {}, and its start waits for the next poll."""
+    or at the commit that a machine that slept takes first (machine_commit: its session then starts on the rules of
+    that commit, and not on the older ones that its checkout holds), both or neither: {} when the tip or any steering
+    file cannot be read whole now. A task's start then waits in the hub (the events answer holds it, fail closed, for a
+    helper that checks the map); the other starts say so (open_heads). A read that failed is not tried again for
+    HEADS_RETRY seconds (HEADS_FAILED): no git runs for it meanwhile. cached: the map only from STEERING_READ, which a
+    read before LOCK filled, so that no git runs under LOCK; a tip that moved since that read gives {}, and its start
+    waits for the next poll."""
     t0, folder = time.monotonic(), kit_dir()
     if cached:
         # the checkout's files only, never git (config_head's fallback for a worktree or reftable): under LOCK no git
         # runs, and a tip that the files do not say holds the start to the next poll
         head = head_commit(folder)
+        head = machine_commit(head, "agent", agent, cached=True) if head else None
         with KIT_FILES_LOCK:
             steering = STEERING_READ.get((folder, head, agent)) if head else None
         return {CONFIG_HEAD: head, STEERING: dict(steering)} if steering is not None else {}
@@ -2895,6 +3196,7 @@ def start_heads(agent, cached=False):
     if not head:
         fails((folder, "", ""))
         return {}
+    head = machine_commit(head, "agent", agent)
     if failed((folder, head, agent)):
         return {}
     steering = steering_hashes(agent, head)
@@ -2932,7 +3234,7 @@ def open_heads(agent):
     if heads:
         return heads
     head = config_head()
-    return {STEERING_UNREAD: True, **({CONFIG_HEAD: head} if head else {})}
+    return {STEERING_UNREAD: True, **({CONFIG_HEAD: machine_commit(head, "agent", agent)} if head else {})}
 
 
 def steering_holds_told(agent, held, gone):
@@ -3105,7 +3407,7 @@ def upkeep_status(value):
     """What a Linux server says of root's upkeep of it (lifecycle.upkeep), or None. An older helper sends none, and a
     value of another shape is dropped whole and never refuses the report: both read as "not known" (upkeep_state). It is
     kept beside `security` and not in it, because the owner API hands that object on whole. An agent's word is a key of
-    lifecycle.UPKEEP_STATES or a newer release's, never a text of the server's."""
+    lifecycle.UPKEEP_STATES or a newer release's, never a text of the server's. `lists` stays only as "new" or "old"."""
     if not isinstance(value, dict) or not all(isinstance(value.get(k), bool) for k in ("timer", "off", "lock")):
         return None
     ran, users = value.get("ran_at"), value.get("agents")
@@ -3113,7 +3415,8 @@ def upkeep_status(value):
             or len(users) > 64 or not all(SSH_USER.match(name) and isinstance(word, str)
                                           and re.fullmatch(r"[a-z_]{1,24}", word) for name, word in users.items()):
         return None
-    return {"timer": value["timer"], "ran_at": ran, "off": value["off"], "lock": value["lock"], "agents": dict(users)}
+    return {"timer": value["timer"], "ran_at": ran, "off": value["off"], "lock": value["lock"], "agents": dict(users),
+            **({"lists": value["lists"]} if value.get("lists") in ("new", "old") else {})}
 
 
 def start_check_status(value):
