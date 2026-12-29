@@ -633,6 +633,69 @@ class Hook(unittest.TestCase):
         self.assertEqual((done.returncode, done.stderr), (0, b""))
         self.assertIs(json.loads(done.stdout)["continue"], False)
 
+    def test_a_command_that_held_its_session_in_a_fixed_sleep_reads_how_to_wait(self):
+        """Beside the result, and only there: a loop that ends when the thing is done, a short pause, a command that
+        only writes or names a sleep (by the time that it took), and a subagent's call say nothing."""
+        import hook_clean
+
+        def call(command, took, tool="Bash", event="PostToolUse", **given):
+            field, value = ("error", "Exit code 1") if event == "PostToolUseFailure" else ("tool_response", "ok")
+            return {"hook_event_name": event, "tool_name": tool, "tool_input": {"command": command, **given},
+                    field: value, "duration_ms": took}
+        for command, took, seconds in (
+                ("sleep 60; tail -3 run.log", 60_210, 60), ("cd /w/acme && sleep 15 && cat out.txt", 15_000, 15),
+                ("ssh box 'sleep 45; tail run.log'", 46_900, 45), ("sleep 2m\ncat out.txt", 120_080, 120),
+                ("sleep 20; ./a; sleep 40; ./a; sleep 20; ./a", 80_100, 40), ("sleep 0.5m; cat a", 30_050, 30),
+                ("sleep 20.5; cat a", 20_600, 20.5),
+                ("sleep 20; ./ready && sleep 60", 20_100, 20),      # The second sleep never began.
+                # A loop beside a sleep is no loop around it.
+                ("sleep 30; for f in a b; do tail -1 $f; done", 30_020, 30),
+                ("for f in a b\ndo\n  for g in c d; do cat $f$g; done\ndone\nsleep 25; cat e", 25_300, 25)):
+            for event in ("PostToolUse", "PostToolUseFailure"):
+                self.assertEqual(hook_clean.answer(call(command, took, event=event)), {"hookSpecificOutput": {
+                    "hookEventName": event, "additionalContext": hook_clean.SLEPT.format(n=seconds)}}, command)
+        for body in (call("until test -s done.txt; do sleep 30; done", 90_300),
+                     call("while ! ./ready\ndo\n  for f in a b; do cat $f; done\n  sleep 20\ndone", 60_000),
+                     call("for i in 1 2 3; do ./look && echo done && break; sleep 60; done", 180_000),
+                     # a name such as done= ends no loop, and a `done` without a loop is not the end of the next one
+                     call("n=0; while [ $n = 0 ]; do done=0; ./look && done=1; sleep 30; n=$done; done", 90_000),
+                     call("python3 - <<'E'\ndone = 1\nE\nuntil test -s out.txt; do sleep 30; done", 90_000),
+                     call("sleep 14; curl localhost:8080", 14_100), call("sleep 0.5; cat a", 30_000),
+                     call("cat > a.sh <<'E'\nsleep 20.5\nE", 20_100),
+                     call("cat > wait.sh <<'E'\nsleep 600\nE", 40), call("grep -rn 'sleep 60' .", 900),
+                     call("(sleep 60; ./stop) & ./start", 2_000), call("sleep 60", 45, run_in_background=True),
+                     call("sleep 60", None), call("sleep 60", "60000"), call(["sleep 60"], 60_000),
+                     call("sleep 60", 60_100, tool="Read"), call("sleep " + "9" * 5000, 10**9), call("", 60_000),
+                     dict(call("sleep 60; cat a", 60_100), agent_id="a1b2", agent_type="general-purpose"),
+                     dict(call("", 60_000), tool_input=None), dict(call("", 60_000), tool_input="sleep 60")):
+            self.assertIsNone(hook_clean.answer(body), body)
+        for word in ("run_in_background wakes you", "`&` does not", "with a timeout", "exit 1", "if you have it",
+                     "A pause that something asks for is right"):
+            self.assertIn(word, hook_clean.SLEPT)
+        t0 = time.perf_counter()                    # The turn ends when this program is not ready in time (fleet.py).
+        self.assertIsNone(hook_clean.answer(call("\n" * 30_000 + "cat a", 60_000)))
+        self.assertLess(time.perf_counter() - t0, 0.25)
+
+    def test_the_words_about_a_sleep_come_beside_the_other_words(self):
+        """The ones about lost memory, in a real session. And as Claude Code runs the program: the output is cleaned as
+        ever, and a failed call with hidden characters still ends the turn."""
+        import hook_clean
+        real = {"session_id": str(uuid.uuid4()), "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                "tool_input": {"command": "sleep 60; tail -1 run.log"}, "tool_response": "ok", "duration_ms": 60_120}
+        for more, words in ((True, [hook_clean.KILLED, hook_clean.SLEPT.format(n=60)]),
+                            (False, [hook_clean.SLEPT.format(n=60)])):
+            with patch.object(hook_clean, "killed_more", return_value=more):
+                self.assertEqual(hook_clean.answer(real)["hookSpecificOutput"]["additionalContext"], "\n".join(words))
+        body = dict(hook_input("Bash", {"stdout": "2 passed" + HIDDEN, "stderr": ""}), duration_ms=60_120,
+                    tool_input={"command": "sleep 60; tail -1 run.log", "description": "Wait and look"})
+        code, out, err = self.run_hook(body)
+        self.assertEqual((code, err), (0, b""))
+        self.assertEqual(json.loads(out)["hookSpecificOutput"], {
+            "hookEventName": "PostToolUse", "updatedToolOutput": {"stdout": "2 passed", "stderr": ""},
+            "additionalContext": hook_clean_line(len(HIDDEN), len(HIDDEN)) + "\n" + hook_clean.SLEPT.format(n=60)})
+        failed = dict(body, hook_event_name="PostToolUseFailure", error="Exit code 1" + HIDDEN)
+        self.assertIs(json.loads(self.run_hook(failed)[1])["continue"], False)
+
     def test_the_hook_program_imports_no_fleet_or_hub(self):
         source = "".join(Path(HERE, name).read_text() for name in ("hook_clean.py", "hidden.py"))
         imported = set(re.findall(r"^import (\w+)|^from (\w+)", source, re.M))

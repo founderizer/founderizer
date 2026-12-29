@@ -4,7 +4,10 @@ when the filter cannot check the input. The command in fleet.clean_hook also
 stops the turn if this program cannot start.
 
 It also says why a command is gone when the system ended it for lack of memory
-(KILLED). The runner of a Codex session says the same (screen_runner.py)."""
+(KILLED). The runner of a Codex session says the same (screen_runner.py).
+
+And it says how to wait beside the result of a command that held its session in
+a fixed sleep (SLEPT)."""
 import json
 import os
 import re
@@ -25,6 +28,23 @@ KILLED = ("Fleet: memory ran out, and the system ended one or more processes of 
           "other. If it needs little memory, something else on this server holds the rest: end what this session "
           "started and no longer needs (never by name: other sessions can run as the same user), wait a short time, "
           "and run it once more. If it is ended again, tell your requester.")
+# A session reads this beside the result of a command that held it in a fixed sleep (slept). Until the middle of
+# December 2026, Claude Code refused a command that began with a long sleep, and said how to wait. Since then it runs
+# it, and for the same number of commands, those with a fixed sleep take the sessions of a fleet ten times as many
+# hours. So these words come at the sleep itself. They refuse nothing, because some pauses are right.
+SLEPT = ("Fleet: this command held your session in a fixed sleep of {n:g} s. A command that you start with "
+         "run_in_background wakes you when it ends (one that the shell starts with `&` does not): until then do other "
+         "work, or end your turn, and never sleep and look. To wait for anything else, start one such command, with a "
+         "timeout, that ends when the thing is done: `until <it succeeded>; do if <it failed>; then exit 1; fi; "
+         "sleep 2; done`. For GitHub Actions, or for a time, use set_reminder if you have it. A pause that something "
+         "asks for is right as it is.")
+# This is in seconds. Shorter sleeps cost little, and many of them are right, as the one for a program that starts.
+SLEPT_FROM = 15
+# slept looks for this in a command: `do` and `done` where a shell takes them as the parts of a loop (so no name such as
+# done=), and each sleep. It parses no shell, so SLEPT can be wrong for a slow command that only names a sleep. No part
+# of it repeats over the end of a line, so a long command costs no time.
+SLEEPS = re.compile(r"(?:^|[;&\n])[ \t]*(do|done)\b(?![=./-])|\bsleep[ \t]+(\d+(?:\.\d+)?)([smh]?)\b")
+UNITS = {"": 1, "s": 1, "m": 60, "h": 3600}
 OWN_GROUP, GROUPS = "/proc/self/cgroup", "/sys/fs/cgroup"
 SESSION = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")    # as Claude Code names each session in session_id
 
@@ -80,6 +100,30 @@ def killed_more():
     return count > 0 and mark(window, count)
 
 
+def slept(data):
+    """The seconds of the longest fixed sleep with which a Bash call held its session, or 0. Such a sleep takes
+    SLEPT_FROM or more, is outside the body of a loop, and is no longer than the call took. The last leaves out most
+    sleeps in the background, and most of those that a command only writes or names. One on another machine counts too
+    (`ssh <host> 'sleep 60; ...'`).
+
+    A subagent (agent_id) reads nothing. When its turn ends while its parent waits for it, Claude Code ends what it runs
+    in the background, so SLEPT would be wrong for it."""
+    given, took = data.get("tool_input"), data.get("duration_ms")
+    command = given.get("command") if isinstance(given, dict) else None
+    if data["tool_name"] != "Bash" or data.get("agent_id") or not isinstance(command, str) \
+            or not isinstance(took, (int, float)):
+        return 0
+    loops = longest = 0
+    for part in SLEEPS.finditer(command):
+        if part[1]:
+            loops = max(0, loops + (1 if part[1] == "do" else -1))
+        elif not loops:
+            seconds = float(part[2]) * UNITS[part[3]]
+            if max(longest, SLEPT_FROM) <= seconds <= took / 1000:
+                longest = seconds
+    return longest
+
+
 def answer(data):
     if not isinstance(data, dict) or not isinstance(data.get("tool_name"), str):
         return STOP
@@ -99,6 +143,9 @@ def answer(data):
     # a test of this program in a session's window has no such name, and must not take the news from that session
     if SESSION.fullmatch(str(data.get("session_id"))) and killed_more():
         said.append(KILLED)
+    seconds = slept(data)
+    if seconds:
+        said.append(SLEPT.format(n=seconds))
     if not said:
         return None
     result = {"hookEventName": event, "additionalContext": "\n".join(said)}
