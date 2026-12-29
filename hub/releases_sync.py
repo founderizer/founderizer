@@ -47,6 +47,41 @@ LOGIN_TIMING_MAX = 3600000
 ACCOUNT_UNKNOWN = ("Its sign-out did not report back, so it is not known which account is signed in there now. Start "
                    "the sign-in again.")
 UNIT_MISMATCH = "The sign-in ran as another user of that server than the one it was started for. Start it again."
+# **A renewal** (signin_jobs.renew, start_renewal; the owner, 28 December 2026: "I just want to approve the sign-in and
+# have the agents keep working without interruptions"): the same account signs in again before its sign-in ends, which
+# Claude Code does while it is signed in. So nothing is signed out, stopped, started again or refused for running work,
+# and the owner's approval on the provider's page is his only step. "Signed in", a job that ended and an exit code prove
+# nothing here, because the old sign-in says all three: the hub takes `done` only with the same email and organization,
+# a later end and a fresh request that worked (renewal_unproven).
+RENEW_FEATURE = "signin_renew"          # of a helper that can renew a sign-in
+# The runtimes whose sign-in can be renewed. The helper's proof of a renewal, one fresh request on the new sign-in, runs
+# by the "renew" of this fact (fleet.claude_request_now), so a runtime without it cannot be renewed.
+RENEW_RUNTIMES = tuple(name for name in LOGIN_RUNTIMES if (runtime_fact(name, "keychain_sign_in") or {}).get("renew"))
+# How far a renewal is once its helper has the approval. Its `saving` is the point of no return: the helper sends it
+# before it gives the code to Claude Code and goes on only on a 200, so before it a cancel wins, and after it no cancel,
+# no second code and no way back to the owner's step.
+RENEW_PHASES = ("saving", "checking", "limited")
+RENEW_REASONS = ("canceled", "timed_out", "other_account", "not_later", "save_failed", "not_known", "refused")
+RENEW_WORDS = {"canceled": "The renewal was canceled.",
+               "timed_out": "The renewal was not approved in time. Start it again.",
+               "other_account": "The approval came from another account.",
+               "not_later": "The sign-in still ends on the same date.",
+               "save_failed": "Claude Code could not save the new sign-in.",
+               "not_known": "Its server did not confirm the new sign-in.",
+               "refused": "Claude did not take the approval. Start it again."}
+RENEW_CODE_SENT = "Your approval is on its way to the server. No second code is needed."
+RENEW_NO_CANCEL = "The approval went through already, so nothing is left to cancel. The renewal finishes by itself."
+# The rows of a server account that say which account is right on it (renewal_first), the newest of them first of all
+RENEW_SETTLES = "(state='done' OR held=1 OR reason IN ('other_account','not_known'))"
+RENEW_SILENT = 300                      # seconds without a report of `saving` or `checking` before the hub asks once
+RENEW_CHECK_LEAST = 300                 # a renewal at a usage limit is checked at least this many seconds from now,
+RENEW_CHECK_MOST = 8 * 86400            # and at most this many: no limit of a plan is longer than a week
+# The approval that the provider's page sends back to a listener on localhost (`via` "return"): it goes into an HTTP
+# request and no window types it, so each printable ASCII character is good, also a "-" first
+RETURN_CODE = re.compile(r"[\x21\x22\x24-\x7e]{1,2048}#[\x21\x22\x24-\x7e]{1,2048}")
+RETURN_CODE_WORDS = "The approval that came back is not complete. Paste the code from the sign-in page instead."
+RETURN_LINK = re.compile(r"http://localhost:([1-9][0-9]{3,4})/callback")
+ORG_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 def sign_in_code_ok(runtime, text):
@@ -59,10 +94,44 @@ def sign_in_code_ok(runtime, text):
         return False
     code, _, state = text.partition("#")
     return bool(code) and bool(state) and "#" not in state
-# The live part of every open sign-in, by its id: {"url", "show_code", "wants_code", "code", "at"}. In memory, on
-# purpose (see above). A hub restart drops it. The provider's window on the machine stays open, and its helper
-# (feature signin_relink) sends the link again when it next looks (`send_link`); a code that was in memory then is
-# gone, and the owner sends it again.
+
+
+def return_code_ok(runtime, text):
+    """Whether `text` is an approval that came back over the localhost link of a renewal (RETURN_CODE)."""
+    return runtime in RENEW_RUNTIMES and isinstance(text, str) and RETURN_CODE.fullmatch(text) is not None
+
+
+def link_values(link, name):
+    """The values that the query of a sign-in link gives under `name`; none for a text that is no address."""
+    try:
+        return urllib.parse.parse_qs(urllib.parse.urlsplit(link or "").query, keep_blank_values=True).get(name, [])
+    except ValueError:
+        return []
+
+
+def return_link_ok(runtime, link):
+    """Whether `link` is the provider's own page (LOGIN_URLS) that sends the approval back to one listener on localhost,
+    and nowhere else: one redirect_uri, exactly http://localhost:<port>/callback with a port that no system service
+    has, and one state."""
+    if not isinstance(link, str) or not LOGIN_URLS[runtime].fullmatch(link):
+        return False
+    back = link_values(link, "redirect_uri")
+    port = RETURN_LINK.fullmatch(back[0]) if len(back) == 1 else None
+    states = link_values(link, "state")
+    return port is not None and 1024 <= int(port.group(1)) <= 65535 and len(states) == 1 and bool(states[0])
+
+
+def code_of_link(code, link):
+    """False when the state beside this code is not the one of `link`: the code of another sign-in. True where the hub
+    has no link to compare, as after its restart: the helper compares it once more before it uses the code."""
+    states = link_values(link, "state")
+    return len(states) != 1 or code.partition("#")[2] == states[0]
+
+
+# The live part of every open sign-in, by its id: {"url", "show_code", "wants_code", "code", "at"}, for a renewal also
+# "return_url" and "via". In memory, on purpose (see above). A hub restart drops it. The provider's window on the
+# machine stays open, and its helper (feature signin_relink) sends the link again when it next looks (`send_link`); a
+# code that was in memory then is gone, and the owner sends it again.
 LIVE_LOGINS = {}
 
 
@@ -76,6 +145,10 @@ def login_view(row, live=True):
     if row is None:
         return None
     seen = (LIVE_LOGINS.get(row["id"]) or {}) if live else {}
+    # while a renewal's helper holds the work of the account (renewal_hold), each later attempt says so in every state,
+    # a switch too, so each agent that waits has the line with `expected`. A renewal names the found account too
+    hold = renewal_hold(row["agent"], row["runtime"])
+    named = hold if hold and row["renew"] and row["account_email"] is None else row
     return {"id": row["id"], "runtime": row["runtime"], "state": row["state"], "detail": row["detail"],
             "started_at": row["created"], "updated_at": row["updated"],
             "url": seen.get("url"), "shows_code": seen.get("show_code"), "wants_code": bool(seen.get("wants_code")),
@@ -83,8 +156,15 @@ def login_view(row, live=True):
             # the agents that this sign-in signs in (one server account, T-13014), and its account: the one that the
             # unit last named when it started, and the one that the runtime itself named at its end (null: unknown)
             "agents": login_agents(row),
-            "account": {"email": row["account_email"], "expected": row["expected"],
-                        "verified": bool(row["account_verified"])}}
+            "account": {"email": named["account_email"], "expected": row["expected"],
+                        "verified": bool(named["account_verified"])},
+            # a renewal (RENEW_PHASES): "approve" until its helper has the approval. reason and signed_in are what the
+            # helper said of a failed one
+            "renew": bool(row["renew"]), "return_url": seen.get("return_url"),
+            "phase": (row["phase"] or "approve") if row["renew"] and row["state"] in LOGIN_STATES else None,
+            "check_at": row["check_at"] if row["phase"] == "limited" else None,
+            "ends_before": row["ends_before"], "ends_after": row["ends_after"], "reason": row["reason"],
+            "signed_in": None if row["signed_in"] is None else bool(row["signed_in"]), "held": hold is not None}
 
 
 def login_agents(row):
@@ -130,15 +210,20 @@ def sign_in_job_failed(lid, detail, timed_out=False, t0=None):
 def expire_logins(t0=None):
     """Give up a sign-in that nobody finished, and forget its live part. Also drops a code that the machine never
     came for, and a sign-in whose link this hub no longer has. Each one that ends here ends the server job that waits
-    for it too (sign_in_job_failed)."""
+    for it too (sign_in_job_failed). A renewal that waits for the end of a usage limit has its own clock (check_at,
+    renewal_checks) and none here."""
     t0 = t0 or now()
-    for row in q(f"SELECT * FROM signin_jobs WHERE {LOGIN_OPEN} AND updated<?", (t0 - LOGIN_LIFE,)):
+    for row in q(f"SELECT * FROM signin_jobs WHERE {LOGIN_OPEN} AND phase IS NOT 'limited' AND updated<?",
+                 (t0 - LOGIN_LIFE,)):
+        if row["phase"]:            # a renewal with its approval, whose server went silent: nobody knows what it saved
+            end_renewal(row, "failed", "not_known", t0=t0)
+            continue
         # **One that waited for the owner and got nothing ended for no fault** (`timed_out`): the owner, 6 November
         # 2026, of "No code came back in 14 minutes." under the providers: "that orange message does not make sense
         # for the user! what is that?!". Starting again is the whole of what there is to do, and the provider is that.
         words = f"The sign-in was not finished in {LOGIN_LIFE // 60} minutes. Start it again."
-        q("UPDATE signin_jobs SET state='failed', detail=?, timed_out=?, updated=? WHERE id=?",
-          (words, 1 if row["state"] == "needs_owner" else None, t0, row["id"]))
+        q("UPDATE signin_jobs SET state='failed', detail=?, timed_out=?, reason=?, updated=? WHERE id=?",
+          (words, 1 if row["state"] == "needs_owner" else None, "timed_out" if row["renew"] else None, t0, row["id"]))
         LIVE_LOGINS.pop(row["id"], None)
         sign_in_job_failed(row["id"], words, row["state"] == "needs_owner", t0)
     # **A hub that restarted kept no link.** `needs_owner` is written with the link in the same breath, so a row in
@@ -151,7 +236,8 @@ def expire_logins(t0=None):
     for row in q("SELECT * FROM signin_jobs WHERE state='needs_owner'"):
         if row["id"] not in LIVE_LOGINS and "signin_relink" not in helper_features(row["agent"]):
             words = "The hub restarted while this sign-in waited. Start it again."
-            q("UPDATE signin_jobs SET state='failed', detail=?, updated=? WHERE id=?", (words, t0, row["id"]))
+            q("UPDATE signin_jobs SET state='failed', detail=?, reason=?, updated=? WHERE id=?",
+              (words, "timed_out" if row["renew"] else None, t0, row["id"]))
             sign_in_job_failed(row["id"], words, t0=t0)
     # **And a machine that restarted left no sign-in running.** A helper leaves `starting` within its own wait for
     # the provider's link, so a row that has stood there for twice as long is one whose helper went with it — an
@@ -159,7 +245,8 @@ def expire_logins(t0=None):
     # hour while a window nobody reads waits on that machine.
     for row in q("SELECT * FROM signin_jobs WHERE state='starting' AND updated<?", (t0 - LOGIN_START_LIFE,)):
         words = "Its server did not get as far as the provider's page. Start the sign-in again."
-        q("UPDATE signin_jobs SET state='failed', detail=?, updated=? WHERE id=?", (words, t0, row["id"]))
+        q("UPDATE signin_jobs SET state='failed', detail=?, reason=?, updated=? WHERE id=?",
+          (words, "timed_out" if row["renew"] else None, t0, row["id"]))
         LIVE_LOGINS.pop(row["id"], None)
         sign_in_job_failed(row["id"], words, t0=t0)
     # **A sign-out that went silent leaves the account unknown** (T-13014): the runtime may be signed out, or still in
@@ -187,12 +274,14 @@ def login_match(agent, *runtimes):
             (*units, agent, (agents().get(agent) or {}).get("machine") or ""))
 
 
-def open_login(agent):
+def open_login(agent, limited=False):
     """The open sign-in of this agent: its own, or the one of a server account that it keeps (T-13014), so that a
-    second start, a code and a cancel from any agent of that account reach the one job."""
+    second start, a code and a cancel from any agent of that account reach the one job. limited: also a renewal that
+    waits for the end of a usage limit. That can take days, so it holds no rename, move, removal or other sign-in."""
     expire_logins()
     match, values = login_match(agent)
-    return q1(f"SELECT * FROM signin_jobs WHERE {match} AND {LOGIN_OPEN} ORDER BY id DESC LIMIT 1", values)
+    return q1(f"SELECT * FROM signin_jobs WHERE {match} AND {LOGIN_OPEN}" + ("" if limited else
+              " AND phase IS NOT 'limited'") + " ORDER BY id DESC LIMIT 1", values)
 
 
 def last_login(agent):
@@ -218,10 +307,22 @@ def signed_in_now(agent, runtime, reads=None):
     reason on it. Unknown is the honest answer, and then the route refuses for the reason that is true or starts
     the sign-in."""
     said, read_at = machine_said(agent, runtime, reads)
-    done = finished_sign_in(agent, runtime, reads=reads)
-    if done and done > (read_at or 0) and now() - done <= MACHINE_STALE:
-        return True
+    done, out = finished_sign_in(agent, runtime, reads=reads) or 0, renewal_left_out(agent, runtime, reads) or 0
+    if max(done, out) > (read_at or 0) and now() - max(done, out) <= MACHINE_STALE:
+        return done >= out
     return said
+
+
+def renewal_left_out(agent, runtime, reads=None):
+    """When the newest renewal that left this agent's server account with nobody signed in ended, by its helper's own
+    report (`signed_in` false), or None. That report is newer than the machine's reading, which comes every few minutes:
+    so the agents wait, and the ordinary card opens, at once (renewal_signed_out)."""
+    if runtime not in RENEW_RUNTIMES:
+        return None
+    key = unit_key(sign_in_unit(agent, runtime, reads))
+    if reads is not None:
+        return reads.left_out.get(key)
+    return q1("SELECT MAX(updated) t FROM signin_jobs WHERE unit=? AND signed_in=0", (key,))["t"]
 
 
 # The code of a turn's error record when the provider refused it for want of a sign-in: Claude Code's own `error` of
@@ -242,10 +343,15 @@ def needs_sign_in(agent):
 
     Why (16 November 2026): an agent that a move left signed out on its new server was active for seven hours. The hub
     started a session for each of its tasks and typed each message into it, every turn ended at once with "Not logged
-    in", its tasks read "live session", and nobody was told: the manager heard it from the owner."""
+    in", its tasks read "live session", and nobody was told: the manager heard it from the owner.
+
+    Also while a renewal that ended with another account holds its sign-in (renewal_hold): its machine reads "signed
+    in" then, with an account that no work may run on."""
     a = agents().get(agent) or {}
     if not a or local_model(a, team_read().get("accounts")):
         return False
+    if renewal_hold(agent, a.get("runtime")):
+        return True
     said = signed_in_now(agent, a.get("runtime"))
     # its provider refuses the account that the machine holds (account_refused, 23 November 2026)
     return said is False or said is None and install_open(agent) or account_refused(agent) is not None
@@ -277,9 +383,45 @@ def conversation_runtime(agent, conversation):
 
 def runtime_signed_out(agent):
     """needs_sign_in for a worker or a lead: the hub starts no session of it and types nothing into one (the helper's
-    delivery), and its manager and the requesters of its tasks hear it (signed_out_sweep). The manager is never held:
-    its own warning goes to the owner (manager_flag_update), and it is the owner's chat."""
-    return role_of(agent) in ("worker", "lead") and needs_sign_in(agent)
+    delivery), and its manager and the requesters of its tasks hear it (signed_out_sweep). The manager is never held
+    for a sign-out: its own warning goes to the owner (manager_flag_update), and it is the owner's chat. It is held as
+    every agent while a renewal holds its sign-in (renewal_hold), because its session would work on another account."""
+    if role_of(agent) in ("worker", "lead"):
+        return needs_sign_in(agent)
+    return renewal_hold(agent, (agents().get(agent) or {}).get("runtime")) is not None
+
+
+def renewal_waits(agent):
+    """True while the helper's delivery starts no session of this agent and types nothing into one for a renewal of its
+    own sign-in: its helper holds the work of that account (renewal_hold), or it has the approval and did not read the
+    account yet, and keeps the sessions still for that moment, of which nobody hears. Not for a check of a sign-in that
+    was saved before (`check_only`, or the check at the end of a usage limit, which keeps its check_at): it only
+    reads."""
+    runtime = (agents().get(agent) or {}).get("runtime")
+    if renewal_hold(agent, runtime):
+        return True
+    if runtime not in RENEW_RUNTIMES or not read_row("SELECT 1 FROM signin_jobs WHERE renew=1 AND state='signing_in' "
+                                                     "AND phase IN ('saving','checking') LIMIT 1"):
+        return False
+    return read_row("SELECT 1 FROM signin_jobs WHERE unit=? AND renew=1 AND state='signing_in' AND phase IN "
+                    "('saving','checking') AND check_only IS NULL AND check_at IS NULL LIMIT 1",
+                    (unit_key(sign_in_unit(agent, runtime)),)) is not None
+
+
+START_WAITS_EVERY = 600     # seconds between two lines of the log for one window that waits (start_waits_told)
+START_WAITS = {}            # (agent, window): when the log said it last, in memory only
+
+
+def start_waits_told(agent, window):
+    """The word of this agent's helper that it did not take a start because a renewal of the sign-in holds its work
+    (helper_dialog, `waits`): a line of the log, and nothing else. It comes at each poll that hands the start out."""
+    t0 = now()
+    for key in [key for key, at in list(START_WAITS.items()) if not 0 <= t0 - at < START_WAITS_EVERY]:
+        START_WAITS.pop(key, None)
+    window = window if re.fullmatch(r"manager|owner-chat|[TC]-[1-9][0-9]{0,17}", window) else "a session"
+    if (agent, window) not in START_WAITS:
+        START_WAITS[(agent, window)] = t0
+        log("hub", f"the start of {window} on {agent} waits for the renewal of its sign-in")
 
 
 SIGN_IN_REFUSED = "sign_in_refused:"     # kv, with a task's id after it: sign_in_refusal's mark
@@ -355,6 +497,10 @@ def account_refusal_note(agent, records, t0):
 def account_refused_words(agent, runtime):
     """What the line reads of an agent that waits for its sign-in: why, in a few words. One that its machine says is
     signed out (a sign-in that failed after its sign-out) is signed out, whatever its account was."""
+    hold = renewal_hold(agent, runtime)
+    if hold:
+        return (f"the Claude sign-in of {agent} was renewed with another account" if hold["account_email"] else
+                f"nobody can read yet which account the renewed Claude sign-in of {agent} is of")
     if account_refused(agent) and signed_in_now(agent, runtime) is not False:
         return f"{runtime_label(runtime)} refuses the account that {agent} is signed in with"
     return f"{agent} is not signed in to {runtime_label(runtime)}"
@@ -446,12 +592,12 @@ def sign_in_waits(t):
     return waits_for_sign_in(t) or refusal_waits(t)
 
 
-def finished_sign_in(agent, runtime, installed=False, reads=None):
+def finished_sign_in(agent, runtime, installed=False, reads=None, renewals=True):
     """When the newest sign-in of that runtime on the agent's machine ended done, or None: a sign-in job, or an
     install or a preparation that ended done at its sign-in step, which the server service reaches only once the
     runtime is installed and signed in (server.py sign_in_step). An install whose sign-in was skipped (`none` on a
     model account or a runtime with no sign-in; `at_the_mac` during a new Mac's sitting) never counts. installed: only
-    those server jobs, which also installed it."""
+    those server jobs, which also installed it. renewals=False leaves out a renewal, which changes no account."""
     if runtime not in LOGIN_RUNTIMES:
         return None
     # a sign-in job is the sign-in of its whole server account (T-13014, login_match)
@@ -468,8 +614,8 @@ def finished_sign_in(agent, runtime, installed=False, reads=None):
     if installed:
         return job
     match, values = login_match(agent, runtime)
-    login = q1(f"SELECT MAX(updated) t FROM signin_jobs WHERE {match} AND runtime=? AND state='done'",
-               (*values, runtime))["t"]
+    login = q1(f"SELECT MAX(updated) t FROM signin_jobs WHERE {match} AND runtime=? AND state='done'"
+               + ("" if renewals else " AND renew IS NULL"), (*values, runtime))["t"]
     return max([t for t in (job, login) if t], default=None)
 
 
@@ -551,7 +697,10 @@ def end_signed_in_waits(agent, t0=None):
     nothing read the one thing that knew. The screen follows the machine now, and never a clock.
     """
     t0 = t0 or now()
-    for row in q(f"SELECT * FROM signin_jobs WHERE agent=? AND {LOGIN_OPEN}", (agent,)):
+    held_said(agent)
+    renewal_cards(t0, opens=False)
+    # a renewal begins and ends while the machine says "signed in", so that word ends none (renewal_report)
+    for row in q(f"SELECT * FROM signin_jobs WHERE agent=? AND renew IS NULL AND {LOGIN_OPEN}", (agent,)):
         # **A replace is not over because the machine still says what it said.** Its first half signs the runtime
         # out of the account the owner is leaving, so while that runs the machine goes on reporting "signed in"
         # about that very account — and the news this function waits for is about the next one. So a job that has
@@ -560,8 +709,14 @@ def end_signed_in_waits(agent, t0=None):
         # ever reached him.
         if row["state"] == "signing_out":
             continue
-        said, when = machine_said(agent, row["runtime"])
-        if said is not True or (when or 0) <= row["updated"]:
+        entry, when = machine_entry(agent, row["runtime"])
+        if not entry or entry.get("signed_in") is not True or (when or 0) <= row["updated"]:
+            continue
+        # **Nor while its helper still holds the work of that account** (`signin_held`, renewal_hold): the reading is of
+        # the wrong account, which the helper signs out first, or the helper stopped before it ended its hold. A done
+        # here would make the hub alone forget the hold, and the agents would wait with no line and no card. The
+        # helper's own done or a reading without that word ends the job; with neither it runs out, and the hold stays.
+        if entry.get("signin_held") is True:
             continue
         q("UPDATE signin_jobs SET state='done', detail=NULL, updated=? WHERE id=?", (t0, row["id"]))
         LIVE_LOGINS.pop(row["id"], None)        # the link and any code go, as on any other end of a sign-in
@@ -571,8 +726,9 @@ def end_signed_in_waits(agent, t0=None):
     # The sign-in is the last step of both an install and a preparation, so a job that waits there is finished when
     # the machine is signed in. Its words go with its prompt: the app says what a finished job of that kind did.
     for row in q("SELECT * FROM server_jobs WHERE agent=? AND state='needs_owner' AND step='sign_in'", (agent,)):
-        said, when = machine_said(agent, row["runtime"])
-        if said is not True or (when or 0) <= row["updated"]:
+        entry, when = machine_entry(agent, row["runtime"])
+        if not entry or entry.get("signed_in") is not True or (when or 0) <= row["updated"] or \
+                entry.get("signin_held") is True:       # its agents still wait, as above
             continue
         q("UPDATE server_jobs SET state='done', step='sign_in', detail=NULL, prompt=NULL, updated=? WHERE id=?",
           (t0, row["id"]))
@@ -625,8 +781,19 @@ def busy_words(busy):
     return ", ".join(parts) or "work open"
 
 
-def start_machine_login(agent, runtime, replace=False):
-    """POST /ui/machines/<agent>/signin: ask this machine to start its runtime's own sign-in. One at a time.
+def open_sign_in_words(row):
+    """Why another sign-in does not start beside open sign-in `row`: each kind waits for the other one's end."""
+    who = shown_role(row["agent"])
+    if not row["renew"]:
+        return (f"{who} has an open {runtime_label(row['runtime'])} sign-in. Finish that one or let it run out, then "
+                "try again.")
+    return f"The Claude sign-in of {who} is being renewed. " + (
+        "Wait until that has finished, then try again." if row["phase"] else "Finish or cancel that first.")
+
+
+def start_machine_login(agent, runtime, replace=False, renew=False):
+    """POST /ui/machines/<agent>/signin: ask this machine to start its runtime's own sign-in. One at a time. `renew` is
+    another action, with rules of its own: start_renewal.
 
     **`replace` is how an owner uses a DIFFERENT account of the same provider**, and it is the whole reason this
     route has a second half. No provider starts a second sign-in while one is live, so without it the answer was
@@ -644,10 +811,12 @@ def start_machine_login(agent, runtime, replace=False):
         raise Refusal(409, why)
     if runtime not in LOGIN_RUNTIMES:
         raise Refusal(400, "Choose Claude or ChatGPT.")
+    if renew:
+        return start_renewal(agent, runtime)
     open_one = open_login(agent)
-    if open_one and open_one["runtime"] != runtime:     # never another provider's link for the one asked for
-        raise Refusal(409, f"{shown_role(open_one['agent'])} has an open {runtime_label(open_one['runtime'])} sign-in. "
-                           f"Finish that one or let it run out, then try again.")
+    # never another provider's link for the one asked for, and never a renewal's for a sign-in or a switch
+    if open_one and (open_one["renew"] or open_one["runtime"] != runtime):
+        raise Refusal(409, open_sign_in_words(open_one))
     if open_one:
         return {"agent": agent, "login": login_view(open_one, live=False), "changed": False}
     said = signed_in_now(agent, runtime)
@@ -680,6 +849,10 @@ def start_machine_login(agent, runtime, replace=False):
     server, _, who = sign_in_unit(agent, runtime)
     uid = who if isinstance(who, int) else None
     expected = expected_account(agent, runtime)
+    # a renewal at a usage limit gives way: the owner's switch to another account is his way out of that limit
+    for row in q(f"SELECT * FROM signin_jobs WHERE unit=? AND renew=1 AND {LOGIN_OPEN}",
+                 (unit_key((server, runtime, who)),)):
+        end_renewal(row, "canceled", "canceled", t0=t0)
     lid = ins("INSERT INTO signin_jobs(agent,runtime,state,created,updated,server,uid,unit,expected) "
               "VALUES(?,?,?,?,?,?,?,?,?)",
               (agent, runtime, state, t0, t0, server or None, uid, unit_key((server, runtime, who)), expected))
@@ -699,22 +872,350 @@ def start_machine_login(agent, runtime, replace=False):
             "login": login_view(q1("SELECT * FROM signin_jobs WHERE id=?", (lid,)), live=False)}
 
 
-def give_login_code(agent, code):
+def start_renewal(agent, runtime):
+    """start_machine_login with `renew`: sign the same account in again while its agents work (RENEW_FEATURE). Nothing
+    is signed out, so no running work refuses it. One attempt for one server account (sign_in_unit): a second press, a
+    second device and another agent of that account get the open one, `changed` false. A sign-in or a switch is another
+    action and is never joined, either way.
+
+    The helper gets the account that must come back (`expect`), so the hub starts only when it knows its email and its
+    organization. After an approval that may have brought another account those are the ones of that attempt
+    (renewal_first), and so is the old end, as long as the machine reads another organization or its helper holds the
+    work (renewal_hold): a reading of now is the wrong account's. A helper that holds the work of an attempt which this
+    hub has no record of leaves nothing to go by, so the hub refuses in words (renewal_unknown)."""
+    if runtime not in RENEW_RUNTIMES:
+        raise Refusal(400, "Only a Claude sign-in can be renewed.")
+    open_one = open_login(agent)
+    server, _, uid = unit = sign_in_unit(agent, runtime)
+    mine = q1(f"SELECT * FROM signin_jobs WHERE unit=? AND renew=1 AND {LOGIN_OPEN}", (unit_key(unit),))
+    if mine:
+        return {"agent": agent, "login": login_view(mine, live=False), "changed": False}
+    if open_one:
+        raise Refusal(409, open_sign_in_words(open_one))
+    name = shown_role(agent)
+    if not q1("SELECT last_seen FROM agents WHERE name=? AND last_seen>?", (agent, now() - MACHINE_STALE)):
+        raise Refusal(409, f"{name} isn't responding. Check that its server is on.")
+    if RENEW_FEATURE not in helper_features(agent):
+        raise Refusal(409, f"Update Founderizer on {server} first. Then renew the sign-in.")
+    if signed_in_now(agent, runtime) is False or account_refused(agent, runtime):
+        raise Refusal(409, "Claude isn't signed in on this server. Sign in instead.")
+    expected, (org, ends) = expected_account(agent, runtime), renewal_facts(agent, runtime)
+    first = renewal_first(agent, runtime)
+    if first:
+        ends = first["ends_before"] if org != first["expected_org"] or renewal_hold(agent, runtime) else ends
+        org = first["expected_org"]
+    elif renewal_lost(agent, runtime):
+        raise renewal_unknown(agent, lost=True)
+    if not isinstance(uid, int) or not expected or not org:
+        status_now(agent)
+        raise renewal_unknown(agent)
+    t0 = now()
+    lid = ins("INSERT INTO signin_jobs(agent,runtime,state,created,updated,server,uid,unit,expected,expected_org,"
+              "ends_before,renew) VALUES(?,?,'starting',?,?,?,?,?,?,?,?,1)",
+              (agent, runtime, t0, t0, server or None, uid, unit_key(unit), expected, org, ends))
+    row = q1("SELECT * FROM signin_jobs WHERE id=?", (lid,))
+    emit(agent, "login", "Renew the Claude sign-in", extra=renewal_event(row))
+    log("owner", f"asked {agent} to renew its Claude sign-in (L-{lid})")      # never a code and never a link
+    return {"agent": agent, "changed": True, "login": login_view(row, live=False)}
+
+
+def renewal_event(row):
+    """What the `login` event of renewal `row` tells its helper: the server account and the account that must come back.
+    No replace and no another: nothing is signed out."""
+    return {"login": row["id"], "runtime": row["runtime"], "renew": True,
+            "unit": {"server": row["server"], "provider": row["runtime"], "uid": row["uid"],
+                     "os_user": os_user_name_own(row["agent"])},
+            "sent_at": int(time.time() * 1000), "expect": {"email": row["expected"], "org": row["expected_org"]}}
+
+
+def unit_said(agent, runtime, key):
+    """(value, read_at) of the newest reading of this agent's server account that says `key` of that runtime, from any
+    of its agents' helpers, which all read the one sign-in; (None, None) when none does."""
+    found = (None, None)
+    for name in unit_agents(sign_in_unit(agent, runtime)):
+        entry, read_at = machine_entry(name, runtime)
+        value = (entry or {}).get(key)
+        if value is not None and (found[1] is None or read_at > found[1]):
+            found = (value, read_at)
+    return found
+
+
+def renewal_facts(agent, runtime):
+    """(organization, end in seconds) of the sign-in that this server account has now, each None when unknown. A sign-in
+    that ended done after a reading was taken is newer than it: a renewal names both itself, and any other sign-in can
+    be another account's, so nothing is known until the next reading."""
+    match, values = login_match(agent, runtime)
+    done = q1(f"SELECT account_org, ends_after, updated FROM signin_jobs WHERE {match} AND runtime=? AND state='done' "
+              "ORDER BY updated DESC, id DESC LIMIT 1", (*values, runtime))
+    said = {key: unit_said(agent, runtime, key) for key in ("org", "signin_ends")}
+    return tuple(done[own] if done and done["updated"] >= (said[key][1] or 0) else said[key][0]
+                 for key, own in (("org", "account_org"), ("signin_ends", "ends_after")))
+
+
+def renewal_first(agent, runtime):
+    """The newest renewal of this agent's server account that may have left another account there, or None: it ended
+    with another account, nobody could read which one (RENEW_REASONS), or its helper holds the work (renewal_hold). Its
+    `expected` and `expected_org` stay the right account until a sign-in of any kind ended done, also when the hold is
+    over: whatever the machine and the runtime name until then can be the account that nobody wanted."""
+    row = read_row(f"SELECT * FROM signin_jobs WHERE unit=? AND {RENEW_SETTLES} ORDER BY id DESC LIMIT 1",
+                   (unit_key(sign_in_unit(agent, runtime)),))
+    return row if row and row["state"] != "done" else None
+
+
+def renewal_lost(agent, runtime):
+    """True when a helper of this server account says that it holds the work (`signin_held`), after the newest sign-in
+    that ended done, and this hub has no attempt that began the hold (renewal_first): the agent that ran it was removed
+    and made again, or the hub's records are older than the hold."""
+    held, read_at = unit_said(agent, runtime, "signin_held")
+    done = q1("SELECT MAX(updated) t FROM signin_jobs WHERE unit=? AND state='done'",
+              (unit_key(sign_in_unit(agent, runtime)),))
+    return held is True and read_at > (done["t"] or 0)
+
+
+def renewal_handed_on(agent):
+    """Inside a transaction, before the sign-ins of an agent that leaves the fleet or its server are deleted: the newest
+    row that says which account of a server account is right (renewal_first, or a sign-in that ended done after it) goes
+    to another agent of that account. Without it a renewal by one of those would expect the account of a wrong
+    approval. A renewal that runs, with the owner's approval on its way to Claude, ends here as not known: its helper
+    reports no more, and the reading of the other agent's helper says what came of it (held_said, renewal_checks). Only
+    where a renewal ran: every other sign-in goes with its agent, as before."""
+    in_transaction("renewal_handed_on")
+    for unit, runtime in DB.execute("SELECT DISTINCT unit, runtime FROM signin_jobs WHERE renew=1 AND unit IN "
+                                    "(SELECT unit FROM signin_jobs WHERE agent=?)", (agent,)).fetchall():
+        heir = next((name for name in agents() if name != agent and
+                     unit_key(sign_in_unit(name, runtime)) == unit), None)
+        if heir:
+            DB.execute("UPDATE signin_jobs SET state='failed', reason='not_known', detail=?, phase=NULL, "
+                       "check_at=NULL, updated=? WHERE agent=? AND unit=? AND renew=1 AND state='signing_in'",
+                       (RENEW_WORDS["not_known"], now(), agent, unit))
+            DB.execute("UPDATE signin_jobs SET agent=? WHERE agent=? AND id=(SELECT MAX(id) FROM signin_jobs "
+                       f"WHERE unit=? AND {RENEW_SETTLES})", (heir, agent, unit))
+
+
+def renewal_hold(agent, runtime):
+    """The newest renewal of this agent's server account after which its helper holds the account's work (`held`),
+    because Claude Code saved another account than the expected one or nobody could read which one, or None. No session
+    of any of its agents starts or gets a line then (needs_sign_in). Each renewal that starts during a hold takes the
+    account and the old end from it, so they stay those of the attempt that began it. The hold ends with a sign-in of
+    any kind that ended done, with a later word of that helper that it holds nothing (renewal_report, held_said), and
+    with the agent that ran it, when it leaves the fleet or that server account: then another agent of the account has
+    the row (renewal_handed_on), and the reading of its own helper says whether that one holds the work."""
+    if runtime not in RENEW_RUNTIMES or not read_row("SELECT 1 FROM signin_jobs WHERE held=1 LIMIT 1"):
+        return None
+    key = unit_key(sign_in_unit(agent, runtime))
+    row = read_row("SELECT * FROM signin_jobs WHERE unit=? AND (held IS NOT NULL OR state='done') "
+                   "ORDER BY id DESC LIMIT 1", (key,))
+    if not row or not row["held"] or row["agent"] != agent and (
+            row["agent"] not in agents() or unit_key(sign_in_unit(row["agent"], runtime)) != key):
+        return None
+    return row
+
+
+def held_said(agent):
+    """The machine's reading says whether this helper holds the work of its sign-in (`signin_held`), which can change
+    with no report of a renewal: it read the right account again, or somebody signed in on the server itself. Only a
+    reading that was taken after the renewal's own last word, and nothing while one runs, whose reports say it. Kept in
+    the row, so that a helper that goes silent later changes nothing."""
+    for runtime in RENEW_RUNTIMES:
+        entry, read_at = machine_entry(agent, runtime)
+        if entry is None:
+            continue
+        held = entry.get("signin_held") is True
+        row = renewal_hold(agent, runtime) or q1("SELECT * FROM signin_jobs WHERE unit=? ORDER BY id DESC LIMIT 1",
+                                                 (unit_key(sign_in_unit(agent, runtime)),))
+        if row and row["renew"] and row["agent"] == agent and row["state"] in ("failed", "canceled") and \
+                read_at > row["updated"] and held != bool(row["held"]):
+            q("UPDATE signin_jobs SET held=? WHERE id=?", (1 if held else 0, row["id"]))
+            log("hub", f"{agent}: its helper {'holds' if held else 'no longer holds'} the work of the sign-in of "
+                       f"renewal L-{row['id']}, as its reading says")
+
+
+def end_renewal(row, state, reason, detail=None, t0=None, update=None):
+    """Renewal `row` ended without a sign-in that the hub takes as new: failed or canceled, with its reason
+    (RENEW_REASONS). update: its helper's report, whose signed_in, held and account say what the machine is left with;
+    without a word of held, the last one of this renewal stays. A machine that is left with no sign-in gets the ordinary
+    sign-in card at once (renewal_signed_out)."""
+    update, t0 = update or {}, t0 or now()
+    account = update.get("account") or {}
+    if update.get("held") and not account.get("email") and reason in ("canceled", "timed_out", "refused"):
+        before = renewal_hold(row["agent"], row["runtime"])     # no approval came, so the account is the one of before
+        account = {"email": before["account_email"], "org": before["account_org"],
+                   "verified": before["account_verified"]} if before else account
+    words = detail or RENEW_WORDS[reason]
+    held = row["held"] if update.get("held") is None else update["held"]
+    q("UPDATE signin_jobs SET state=?, reason=?, detail=?, phase=NULL, check_at=NULL, timed_out=?, signed_in=?, "
+      "held=?, account_email=?, account_org=?, account_verified=?, updated=? WHERE id=?",
+      (state, reason, words, 1 if update.get("timed_out") else None, update.get("signed_in"), held,
+       account.get("email"), account.get("org"), 1 if account.get("email") and account.get("verified") else 0, t0,
+       row["id"]))
+    LIVE_LOGINS.pop(row["id"], None)
+    log("hub", f"{row['agent']}: renewal L-{row['id']} ({row['runtime']}) {state}: {reason}"
+               + ("" if update.get("signed_in") is None else f", signed in: {update['signed_in']}")
+               + (", its helper holds the work of that account" if held else ""))
+    if update.get("signed_in") is False:
+        renewal_signed_out(row["agent"], row["runtime"])
+    else:
+        renewal_cards(t0, opens=bool(held))     # a hold asks the owner at once, also when no reminder was due
+
+
+def renewal_unproven(row, update):
+    """Why a `done` of renewal `row` proves no new sign-in, in a few words with no address, or None: the account that
+    came back, verified, is the expected one, its end is later than the old one, and a fresh request worked on it. A
+    report that leaves one of them out proves nothing (L-103, 28 December 2026: done, and no email)."""
+    account, renewed = update["account"] or {}, update["renewed"] or {}
+    before = [end for end in (row["ends_before"], renewed.get("ends_before")) if end is not None]
+    after = renewed.get("ends_after")
+    if account.get("verified") is not True or not account.get("email") or not account.get("org"):
+        return "no verified account"
+    if account["email"].casefold() != (row["expected"] or "").casefold():
+        return "another email"
+    if account["org"] != row["expected_org"]:
+        return "another organization"
+    if not before or after is None or after <= max(before):
+        return "no later end"
+    return None if renewed.get("request_ok") is True else "no fresh request that worked"
+
+
+def renewal_report(row, update):
+    """login_report for renewal `row`. The same report twice gets the same answer twice, because the first answer can be
+    lost: the helper goes on with the approval only on a 200 to its `saving` (RENEW_PHASES)."""
+    agent, lid, state, phase, t0 = row["agent"], row["id"], update["state"], update["phase"], now()
+    unit = update["unit"]
+    if row["state"] not in LOGIN_STATES:
+        if state == row["state"] == "failed" and update["reason"]:
+            # the hub gave it up first (expire_logins), and only this report says what the machine is left with
+            end_renewal(row, "failed", update["reason"], update["detail"], row["updated"], update)
+        elif state != row["state"] and (state, row["state"]) != ("done", "failed"):
+            raise Refusal(409, f"this sign-in is {row['state']}")
+        return {"ok": True, "state": row["state"]}
+    if unit is not None and (unit.get("provider", row["runtime"]) != row["runtime"] or
+                             unit.get("uid", row["uid"]) != row["uid"]):
+        end_renewal(row, "failed", "not_known", UNIT_MISMATCH, t0)
+        if phase == "saving":       # any 200 to it is the word to go on
+            raise Refusal(409, "this sign-in is failed")
+        return {"ok": True, "state": "failed"}
+    if state in ("signing_out", "starting") or state == "needs_owner" and row["phase"]:
+        raise Refusal(409, f"this sign-in is {row['phase'] or row['state']}")
+    if state == "needs_owner":
+        url, back = update["url"], update["return_url"]
+        if not LOGIN_URLS[row["runtime"]].fullmatch(url) or \
+                back is not None and not return_link_ok(row["runtime"], back):
+            raise Refusal(400, f"the sign-in link must be {runtime_label(row['runtime'])}'s own address, and "
+                               "return_url must come back to http://localhost:<port>/callback")
+        live = LIVE_LOGINS.setdefault(lid, {})
+        live.update(url=url, return_url=back, show_code=None, wants_code=bool(update["wants_code"]), at=t0)
+        if live.get("code") and not code_of_link(live["code"], back if live["via"] == "return" else url):
+            del live["code"], live["code_at"]   # the machine began a new link: the code of the old one is worth nothing
+        state = "signing_in" if live.get("code") else state
+        q("UPDATE signin_jobs SET state=?, detail=?, updated=? WHERE id=?", (state, update["detail"], t0, lid))
+        return {"ok": True, "state": state}
+    if state == "signing_in":
+        if phase is None:
+            raise Refusal(400, "signing_in of a renewal carries its phase")
+        if phase == "saving" and row["phase"]:      # said before, and it may be further by now
+            return {"ok": True, "state": state}
+        LIVE_LOGINS.pop(lid, None)                  # the machine has the approval: the links and the code are over
+        # `limited` comes after the right account was read, so nothing is held then; a `checking` with no word of held
+        # ends what this renewal said before, and leaves an older hold (renewal_hold) as it is
+        held = 1 if update["held"] else 0 if phase == "limited" or row["held"] is not None or update["held"] is False \
+            else None
+        check_at = max(update["check_at"], int(t0) + RENEW_CHECK_LEAST) if phase == "limited" else row["check_at"]
+        q("UPDATE signin_jobs SET state=?, phase=?, check_at=?, detail=?, held=?, updated=? WHERE id=?",
+          (state, phase, check_at, update["detail"], held, t0, lid))
+        return {"ok": True, "state": state}
+    if state == "failed":
+        end_renewal(row, state, update["reason"] or ("timed_out" if update["timed_out"] else "not_known"),
+                    update["detail"], t0, update)
+        return {"ok": True, "state": state}
+    why = renewal_unproven(row, update)
+    if why:
+        log("hub", f"{agent}: renewal L-{lid} said done with {why}")
+        end_renewal(row, "failed", "not_known", None, t0, update)
+        return {"ok": True, "state": "failed"}
+    account, renewed = update["account"], update["renewed"]
+    q("UPDATE signin_jobs SET state='done', phase=NULL, check_at=NULL, held=NULL, detail=?, account_email=?, "
+      "account_org=?, account_verified=1, ends_before=?, ends_after=?, updated=? WHERE id=?",
+      (update["detail"], account["email"], account["org"],
+       max(end for end in (row["ends_before"], renewed.get("ends_before")) if end is not None), renewed["ends_after"],
+       t0, lid))
+    LIVE_LOGINS.pop(lid, None)
+    log("hub", f"{agent}: renewal L-{lid} ({row['runtime']}) done")
+    signed_in_beside(agent)         # and no sign_in_resumes: nothing stopped for it
+    renewal_cards(t0, opens=False)
+    return {"ok": True, "state": state}
+
+
+def renewal_checks(t0):
+    """Timer (signin_ends_sweep): ask a helper to check a renewal whose end it has not said, with the `check` event,
+    which only reads and makes one fresh request: (a) one at a usage limit, when that limit ends (check_at); (b) once,
+    one whose helper went silent after the approval (RENEW_SILENT), as after a restart of it, and expire_logins gives it
+    up when that brings nothing; (c) once, when the newest sign-in of a server account is a renewal that ended without
+    success, and the machine's own reading has a later end of that same organization all the same: a new attempt that
+    begins at that check. Not while the helper holds the account's work: that later end is the wrong account's.
+    Never to a helper without RENEW_FEATURE (its server went back to an older version): it takes every `login` event as
+    an ordinary sign-in. The check waits for its update."""
+    expire_logins(t0)
+    for row in q(f"SELECT * FROM signin_jobs WHERE renew=1 AND phase IS NOT NULL AND {LOGIN_OPEN} ORDER BY id"):
+        due = row["check_at"] <= t0 if row["phase"] == "limited" else \
+            row["updated"] < t0 - RENEW_SILENT and (row["checked"] or 0) < row["updated"]
+        if due and row["agent"] in agents() and helper_online(row["agent"], t0) and \
+                RENEW_FEATURE in helper_features(row["agent"]):
+            if row["phase"] == "limited":
+                q("UPDATE signin_jobs SET phase='checking', updated=? WHERE id=?", (t0, row["id"]))
+            renewal_check(row, t0)
+    for row in q("SELECT * FROM signin_jobs WHERE renew=1 AND state IN ('failed','canceled') AND check_only IS NULL "
+                 "AND ends_before IS NOT NULL "
+                 "AND id=(SELECT MAX(s.id) FROM signin_jobs s WHERE s.unit=signin_jobs.unit)"):
+        agent, runtime = row["agent"], row["runtime"]
+        if agent not in agents() or not helper_online(agent, t0) or RENEW_FEATURE not in helper_features(agent) or \
+                unit_key(sign_in_unit(agent, runtime)) != row["unit"] or renewal_hold(agent, runtime) or \
+                open_login(agent):
+            continue
+        org, ends = renewal_facts(agent, runtime)
+        if org == row["expected_org"] and (ends or 0) > row["ends_before"]:
+            lid = ins("INSERT INTO signin_jobs(agent,runtime,state,phase,created,updated,server,uid,unit,expected,"
+                      "expected_org,ends_before,renew,check_only) "
+                      "VALUES(?,?,'signing_in','checking',?,?,?,?,?,?,?,?,1,1)",
+                      (agent, runtime, t0, t0, row["server"], row["uid"], row["unit"], row["expected"],
+                       row["expected_org"], row["ends_before"]))
+            renewal_check(q1("SELECT * FROM signin_jobs WHERE id=?", (lid,)), t0)
+
+
+def renewal_check(row, t0):
+    """Ask the helper of renewal `row` for its check now (renewal_checks)."""
+    q("UPDATE signin_jobs SET checked=? WHERE id=?", (t0, row["id"]))
+    emit(row["agent"], "login", "Check the renewed Claude sign-in",
+         extra=dict(renewal_event(row), check=True, ends_before=row["ends_before"]))
+    log("hub", f"{row['agent']}: asked for the check of renewal L-{row['id']}")
+
+
+def give_login_code(agent, code, via=None):
     """POST /ui/machines/<agent>/signin/code: the code the owner got from the provider, on its way to the machine.
-    It is held in memory for one reader and is never written down."""
-    row = open_login(agent)
+    It is held in memory for one reader and is never written down. via: "return" for the approval of a renewal that came
+    back to the owner's app over the localhost link, whose exchange is another one than the pasted code's."""
+    row = open_login(agent, limited=True)
     if row is None:
         raise Refusal(409, "There's no sign-in in progress on this server. Start one in the app.")
     live = LIVE_LOGINS.get(row["id"]) or {}
+    if row["renew"] and row["state"] == "signing_in":       # one code for one attempt
+        raise Refusal(409, RENEW_CODE_SENT)
+    if via == "return" and (not row["renew"] or live.get("url") and not live.get("return_url")):
+        raise Refusal(409, RETURN_CODE_WORDS)
     # A hub that restarted has no live part until the machine sends its link again (send_link): a code the owner
     # sends in those seconds is taken all the same when the runtime is one that waits for a code back.
     wants = live.get("wants_code") if live.get("url") else \
         ((RUNTIMES.get(row["runtime"]) or {}).get("sign_in") or {}).get("wants_code")
     if row["state"] != "needs_owner" or not wants:
         raise Refusal(409, f"Sign-in status: {row['state']}. No code is needed right now.")
-    if not sign_in_code_ok(row["runtime"], code):
+    if via == "return" and not return_code_ok(row["runtime"], code):
+        raise Refusal(400, RETURN_CODE_WORDS)
+    if via != "return" and not sign_in_code_ok(row["runtime"], code):
         raise Refusal(400, SIGN_IN_CODE_WORDS)
+    if row["renew"] and not code_of_link(code, live.get("return_url" if via == "return" else "url")):
+        raise Refusal(400, "This code belongs to another sign-in. Use the page that this renewal opened.")
     live["code"], live["code_at"] = code, now()
+    if row["renew"]:
+        live["via"] = via or "paste"
     LIVE_LOGINS[row["id"]] = live
     q("UPDATE signin_jobs SET state='signing_in', detail=?, updated=? WHERE id=?",
       ("The code went to the server.", now(), row["id"]))
@@ -729,7 +1230,12 @@ def login_report(agent, lid, update):
     row = q1("SELECT * FROM signin_jobs WHERE id=? AND agent=?", (lid, agent))
     if not row:
         raise Refusal(404, "no such sign-in")
+    if row["renew"]:
+        return renewal_report(row, update)
     said, account = update["unit"], update["account"]
+    if any(update[key] is not None for key in ("return_url", "phase", "check_at", "renewed", "reason", "held")) or \
+            account is not None and (update["state"] != "done" or "org" in account):
+        raise Refusal(400, "return_url, phase, check_at, renewed, reason, held and an organization are of a renewal")
     other = said is not None and (said.get("provider", row["runtime"]) != row["runtime"] or
                                   row["uid"] is not None and said.get("uid", row["uid"]) != row["uid"])
     if row["state"] not in LOGIN_STATES:
@@ -838,10 +1344,15 @@ def os_user_name_own(agent):
 def expected_account(agent, runtime):
     """The email of the account that this agent's server account last named for that runtime, or None: the newest of
     its agents' usage readings (the runtime names its account there, at `collected_at`) and of the unit's sign-ins that
-    named one at their end. What the helper is told to expect (`expect`) and the app shows beside the account it got."""
+    named one at their end. What the helper is told to expect (`expect`) and the app shows beside the account it got.
+    The account of a renewal that did not end done is the wrong one, and never the expected; after it the expected one
+    is still the first (renewal_first)."""
+    first = renewal_first(agent, runtime)
+    if first:
+        return first["expected"]
     match, values = login_match(agent, runtime)
     row = q1(f"SELECT account_email, updated FROM signin_jobs WHERE {match} AND runtime=? AND account_email IS NOT NULL "
-             "ORDER BY updated DESC, id DESC LIMIT 1", (*values, runtime))
+             "AND (renew IS NULL OR state='done') ORDER BY updated DESC, id DESC LIMIT 1", (*values, runtime))
     newest, found = (row["updated"], row["account_email"]) if row else (-1, None)
     for name in [agent] + [n for n in unit_agents(sign_in_unit(agent, runtime)) if n != agent]:
         for _route, route_runtime, limits in usage_routes(name):
@@ -855,15 +1366,18 @@ def cancel_machine_login(agent):
     """POST /ui/machines/<agent>/signin/cancel: the owner ends the sign-in that runs for this agent's server account.
     Only an open one moves to `canceled`; the helper stops at its next look (login_for_machine answers stop), and a
     server job that waits for it ends with it. A second cancel, or one of a sign-in that finished, changes nothing and
-    says so."""
+    says so, and so does one of a renewal whose helper has the approval (RENEW_PHASES)."""
     if agent not in agents():
         raise Refusal(404, code="no_such_agent")
-    row = open_login(agent)
+    row = open_login(agent, limited=True)
     if row is None:
         return {"agent": agent, "changed": False, "login": login_view(last_login(agent), live=False),
                 "detail": "There is no sign-in running for it on this server, so nothing changed."}
-    t0, words = now(), "The sign-in was canceled."
-    q("UPDATE signin_jobs SET state='canceled', detail=?, updated=? WHERE id=?", (words, t0, row["id"]))
+    if row["phase"]:
+        return {"agent": agent, "changed": False, "login": login_view(row, live=False), "detail": RENEW_NO_CANCEL}
+    t0, words = now(), RENEW_WORDS["canceled"] if row["renew"] else "The sign-in was canceled."
+    q("UPDATE signin_jobs SET state='canceled', detail=?, reason=?, updated=? WHERE id=?",
+      (words, "canceled" if row["renew"] else None, t0, row["id"]))
     LIVE_LOGINS.pop(row["id"], None)            # the link and any code go, as on any other end of a sign-in
     log("owner", f"canceled the sign-in L-{row['id']} ({runtime_label(row['runtime'])}) of {row['agent']}")
     sign_in_job_failed(row["id"], words, t0=t0)
@@ -1057,12 +1571,17 @@ def login_input(data):
     signed = data.get("signed_in")              # failed: whether the runtime is signed in after it, where known
     if signed is not None and not (isinstance(signed, bool) and state == "failed"):
         raise ValueError("signed_in is true or false, and only with failed")
-    account = data.get("account")               # done: the account that the runtime itself named; email null: unknown
+    # done: the account that the runtime itself named; email null: unknown. A renewal also names its organization, and
+    # with failed the wrong account that it found
+    account = data.get("account")
     if account is not None and not (
-            state == "done" and isinstance(account, dict) and set(account) == {"email", "verified"} and
-            isinstance(account["verified"], bool) and
-            (account["email"] is None or isinstance(account["email"], str) and 0 < len(account["email"]) <= 320)):
-        raise ValueError("account is email (or null) and verified, and only with done")
+            state in ("done", "failed") and isinstance(account, dict) and
+            set(account) - {"org"} == {"email", "verified"} and isinstance(account["verified"], bool) and
+            (account["email"] is None or isinstance(account["email"], str) and 0 < len(account["email"]) <= 320) and
+            (account.get("org") is None or isinstance(account["org"], str))):
+        raise ValueError("account is email (or null) and verified, with org for a renewal, only with done or failed")
+    if account is not None and "org" in account:            # another form than a UUID is an unknown organization
+        account = dict(account, org=org_id(account["org"]))
     detail = data.get("detail")
     if detail is not None and not (isinstance(detail, str) and len(detail) <= 500):
         raise ValueError("detail is at most 500 characters")
@@ -1080,7 +1599,42 @@ def login_input(data):
         raise ValueError("timed_out is true or false, and true only with failed")
     return {"state": state, "detail": detail, "url": url, "shows_code": shown,
             "wants_code": data.get("wants_code", False), "timed_out": timed_out, "unit": unit, "timings": timings,
-            "signed_in": signed, "account": account}
+            "signed_in": signed, "account": account, **renewal_input(data, state)}
+
+
+def org_id(value):
+    """An organization of the provider as the hub keeps it: a UUID in small letters, or None for every other value."""
+    value = value.lower() if isinstance(value, str) else ""
+    return value if ORG_ID.fullmatch(value) else None
+
+
+def renewal_input(data, state):
+    """The fields of login_input that only a renewal has (login_report refuses them for another sign-in)."""
+    def seconds(value):
+        return isinstance(value, int) and not isinstance(value, bool) and 0 < value < 2 ** 40
+    back, phase, check_at = data.get("return_url"), data.get("phase"), data.get("check_at")
+    if back is not None and not (state == "needs_owner" and isinstance(back, str)):
+        raise ValueError("return_url is text, and only with needs_owner")
+    if phase is not None and not (state == "signing_in" and phase in RENEW_PHASES):
+        raise ValueError(f"phase is {', '.join(RENEW_PHASES)}, and only with signing_in")
+    if (phase == "limited") != (check_at is not None) or \
+            check_at is not None and not (seconds(check_at) and check_at <= now() + RENEW_CHECK_MOST):
+        raise ValueError("limited carries check_at, in seconds and at most 8 days away, and no other phase does")
+    renewed, reason, held = data.get("renewed"), data.get("reason"), data.get("held")
+    if renewed is not None and not (
+            state == "done" and isinstance(renewed, dict) and
+            set(renewed) <= {"ends_before", "ends_after", "request_ok"} and
+            all(renewed.get(k) is None or seconds(renewed[k]) for k in ("ends_before", "ends_after")) and
+            isinstance(renewed.get("request_ok", False), bool)):
+        raise ValueError("renewed is ends_before and ends_after in seconds and request_ok, and only with done")
+    if reason is not None and not (state == "failed" and reason in RENEW_REASONS):
+        raise ValueError(f"reason is one of {', '.join(RENEW_REASONS)}, and only with failed")
+    if held is not None and not (isinstance(held, bool) and (state == "failed" or phase == "checking")):
+        raise ValueError("held is true or false, and only with failed or checking")
+    if reason == "other_account" and held is not True:      # no work runs on an account that nobody expected
+        raise ValueError("other_account carries held, true")
+    return {"return_url": back, "phase": phase, "check_at": check_at, "renewed": renewed, "reason": reason,
+            "held": held}
 
 
 def login_for_machine(agent, lid):
@@ -1096,7 +1650,7 @@ def login_for_machine(agent, lid):
     code = live.pop("code", None)
     live.pop("code_at", None)
     state = row["state"]
-    if state == "signing_in" and code is None:
+    if state == "signing_in" and code is None and not row["phase"]:
         # **The machine asks for a code that it never got.** It asks only while it waits for one, so the owner's code
         # went with a restart of this hub, or with an answer that never reached the machine. The sign-in waits for
         # him again, and he sends the code again.
@@ -1106,7 +1660,8 @@ def login_for_machine(agent, lid):
     # send_link: a restart of this hub took the link of a sign-in that waits for the owner, and the machine that
     # still has its window open sends it again (helper feature signin_relink).
     return {"stop": False, "state": state, "runtime": row["runtime"], "code": code,
-            "send_link": state == "needs_owner" and not live.get("url")}
+            "send_link": state == "needs_owner" and not live.get("url"),
+            **({"renew": True, "via": live["via"] if code else None, "phase": row["phase"]} if row["renew"] else {})}
 
 
 def signed_in_view(agent, data):

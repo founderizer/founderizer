@@ -1918,6 +1918,8 @@ def signed_out_sweep(t0):
       machine that goes offline again is (offline_sweep).
     - At the sign-in, the tasks whose sessions its provider refused start again in new sessions (liveness,
       sign_in_restart_due), and the manager's quiet word names them.
+    - While a renewal holds its work (renewal_hold) the words say that, each of them quiet: the hub's own card asks the
+      owner (renewal_cards), so the manager has nothing to raise.
 
     Nothing is told while a sign-in of it is open or its install has not ended (its last step is the sign-in, which
     waits for the owner), for an agent in setup, or for one whose machine is silent (offline_sweep) or whose reading is
@@ -1956,24 +1958,33 @@ def signed_out_told(name, conf, t0):
     quiet = QUIET_SAY if last and not machine_news(name, float(last)) else None
     runtime = runtime_label(conf.get("runtime"))
     refused = account_refused(name) if signed_in_now(name, conf.get("runtime")) is not False else None
-    emit(mgr, "say", f"[hub] {who} " + (f"is signed in to {runtime} on {conf.get('machine')} with an account that "
-         f"{runtime} refuses at each turn ({refused['code']}): no session of it can work. " if refused else
-         f"is not signed in to {runtime} on {conf.get('machine')}: no session of it can work. ") +
-         f"The hub starts no session of it and keeps the messages for its tasks, its chat and the conversations that "
-         f"run on {runtime} until it is signed in. Its open tasks: {', '.join(tref(t['id']) for t in tasks) or 'none'}. "
+    hold = renewal_hold(name, conf.get("runtime"))
+    if hold:                            # the hub's own card asks the owner (renewal_cards): nothing to wake for
+        quiet = QUIET_SAY
+        why = f"waits on {conf.get('machine')}: {account_refused_words(name, conf.get('runtime'))}. "
+        ask = ("The hub's own Needs-you item asks the owner to approve it with the right account, so raise none for "
+               "it.")
+    else:
+        why = (f"is signed in to {runtime} on {conf.get('machine')} with an account that {runtime} refuses at each "
+               f"turn ({refused['code']}): no session of it can work. " if refused else
+               f"is not signed in to {runtime} on {conf.get('machine')}: no session of it can work. ")
+        ask = ("Only the owner can sign it in" + (" with another account, or with the same one once its organization "
+               "turned that access on again" if refused else "") + f": {SIGN_IN_ASK.format(agent=name)}")
+    emit(mgr, "say", f"[hub] {who} {why}The hub starts no session of it and keeps the messages for its tasks, its chat "
+         f"and the conversations that run on {runtime} until it is signed in. Its open tasks: "
+         f"{', '.join(tref(t['id']) for t in tasks) or 'none'}. "
          + (f"Waiting for its answer: {', '.join(waiting)}. " if waiting else "") +
-         f"Only the owner can sign it in" + (" with another account, or with the same one once its organization "
-         "turned that access on again" if refused else "") + f": {SIGN_IN_ASK.format(agent=name)} Give it no new work "
-         f"until the hub says that it is signed in again.", extra=quiet)
+         f"{ask} Give it no new work until the hub says that it is signed in again.", extra=quiet)
     for t in tasks:
         if t["requester"] not in (None, mgr, name) and own_runtime_task(conf, t["needs"]):
             emit(t["requester"], "say", f"[hub] {tref(t['id'])} ({t['title']}, owner {name}) waits: "
                  f"{account_refused_words(name, conf.get('runtime'))}, so no session of it can work until the owner "
-                 f"signs it in. The manager asks "
+                 f"signs it in. The {'hub' if hold else 'manager'} asks "
                  f"the owner for it, and the hub tells you here when the task goes on.", task=t["id"], extra=quiet)
     kv_set("signed_out_told:" + name, t0)
     kv_set("signed_out_last:" + name, t0)
-    log("hub", f"{name} is not signed in; its line was told" + (" quietly: nothing new since the last time" if quiet
+    log("hub", f"{name} is not signed in; its line was told" + (" quietly: the hub asks the owner itself" if hold else
+                                                                 " quietly: nothing new since the last time" if quiet
                                                                  else ""))
 
 
@@ -2009,7 +2020,7 @@ SIGNIN_ENDS_EVERY = 60          # seconds between two passes of signin_ends_swee
 SIGNIN_ENDS_SAME = 3600
 SIGNIN_ENDS_STEP = 2 * 86400
 SIGNIN_ENDS_TOLD = "signin_ends_told:"      # kv, with an agent's name after it (AGENT_KV): signin_ends_told
-# The names of the owner's step on the agent's page of the Mac app (signin_ends_words), in each language of the app
+# The names of the owner's step on the agent's page of the Mac app (renewal_card_words), in each language of the app
 # (app/Localization/shipped): the page's part, the button and its row.
 SIGNIN_ENDS_NAMES = {"en": ("Runs on", "Switch account", "Account"),
                      "es": ("Se ejecuta en", "Cambiar de cuenta", "Cuenta")}
@@ -2017,10 +2028,12 @@ SIGNIN_ENDS_NAMES = {"en": ("Runs on", "Switch account", "Account"),
 
 def signin_ends_sweep(t0):
     """The sign-in of an active agent, the manager too, ends at a date that its machine's reading gives
-    (signin_ends_said): the manager hears it once 7 days before that date and once 1 day before it (SIGNIN_ENDS_DAYS).
-    A date that is less than a day away at its first reading gets the last word alone, and from the date on
-    signed_out_sweep speaks. Until December 2026 the hub kept the date and told nobody, and eight agents stopped within
-    hours after theirs.
+    (signin_ends_said). The owner is asked to renew it on the hub's own card (renewal_cards), which each pass looks at,
+    after the renewals that wait for a check (renewal_checks). On another computer than a Mac no app of the owner's can
+    do that yet, so there the manager hears it, once 7 days before that date and once 1 day before it
+    (SIGNIN_ENDS_DAYS). A date that is less than a day away at its first reading gets the last word alone, and from the
+    date on signed_out_sweep speaks. Until December 2026 the hub kept the date and told nobody, and eight agents stopped
+    within hours after theirs.
 
     - One word for one sign-in: the agents of one OS user share it (sign_in_agents). The newest reading of them all
       gives its date, because after a new sign-in the others say the old date until their next report. The reading of
@@ -2036,9 +2049,12 @@ def signin_ends_sweep(t0):
     if 0 <= t0 - float(kv_get("signin_ends_sweep_at") or 0) < SIGNIN_ENDS_EVERY:
         return
     kv_set("signin_ends_sweep_at", t0)
+    renewal_checks(t0)
+    renewal_cards(t0)
+    carded = RENEW_RUNTIMES if owner_computer()["kind"] == "mac" else ()
     for name in agents():
         own = sign_in_runtimes(name)[0]     # none for an agent on a model server of the owner's
-        if not own or not agent_active(name):
+        if not own or own[0] in carded or not agent_active(name):
             continue
         # its own date and marks first, which end most looks: each reading is a whole report, read from its JSON
         runtime = own[0]
@@ -2110,25 +2126,11 @@ def signin_ends_next(marks, ends, signed, t0):
 
 
 def signin_ends_words(names, runtime, ends, days):
-    """signin_ends_sweep's word of the sign-in of these agents. Only the owner moves the date while the sign-in holds:
-    with Switch account on the agent's page in the Mac app, and the same account. The PC's app has no such step yet
-    (app/windows/PARITY.md, machine_signin). The hub's own card of a sign-in is for an agent that is signed out
-    (need_sign_in), so this item is the manager's own, and the step here is in words that the checks of a card take
-    (card_reason). The owner's Mac has a sentence of its own in it: beside it, card_route reads an agent's name such
-    as Release as work for that Mac. The page is the one of the first agent, whose machine reports now: the hub starts
-    no sign-in of an agent that is silent (start_machine_login)."""
-    who, any_of, role, computer = " and ".join(names), " or ".join(names), shown_role(names[0]), owner_computer()
-    part, button, row = SIGNIN_ENDS_NAMES.get(owner_app_language(), SIGNIN_ENDS_NAMES["en"])
-    ask = (f"Unless a Needs-you item for this is open, raise one in your own words, with reason person, that time and "
-           f"this step: \"Open Founderizer on your Mac. Open {role}, then {part}, and press {button} beside {row}. "
-           f"Sign in there with the same account.\" Say in it that the step needs a time when no turn of {any_of} "
-           f"runs: the switch signs out first, and no session works until the new sign-in is made. Leave sign_in out, "
-           f"write \"{runtime_label(runtime)} sign-in\" in the title and the text, and keep the step's own words: the "
-           f"hub refuses \"sign-in to {runtime_label(runtime)}\", \"log in to {runtime_label(runtime)}\", "
-           f"\"sign-in at a time\" and \"sign {role} in\"."
-           if computer["kind"] == "mac" else
-           f"The owner's computer is a {computer['label']}, and only Founderizer on a Mac can do that yet: raise no "
-           f"item for it, and tell the owner with message_owner.")
+    """signin_ends_sweep's word of the sign-in of these agents, for an owner with no Mac. Only the owner moves the date
+    while the sign-in holds, and the PC's app has no such step yet (app/windows/PARITY.md, machine_signin)."""
+    who, any_of = " and ".join(names), " or ".join(names)
+    ask = (f"The owner's computer is a {owner_computer()['label']}, and only Founderizer on a Mac can do that yet: "
+           f"raise no item for it, and tell the owner with message_owner.")
     if days != min(SIGNIN_ENDS_DAYS):
         ask += " The hub says this once more a day before that time, unless a new sign-in moved it."
     return (f"[hub] The {runtime_label(runtime)} sign-in of {' and '.join(agent_with_title(n) for n in names)} on "
@@ -2349,7 +2351,7 @@ def manager_flag_update(t0):
         mgr_runtime = (agents().get(mgr) or {}).get("runtime")
         match, values = login_match(mgr, mgr_runtime)
         if kind == "signed_out" and q1(f"SELECT 1 FROM signin_jobs WHERE {match} AND runtime=? AND {LOGIN_OPEN} AND "
-                                       "updated>=? LIMIT 1", (*values, mgr_runtime, t0 - LOGIN_LIFE)):
+                                       "renew IS NULL AND updated>=? LIMIT 1", (*values, mgr_runtime, t0 - LOGIN_LIFE)):
             held = True
         # Its runtime switch waits for the new session: no reader yet, so neither down nor silent. A usage limit of
         # the new session still shows. A switch stalls on a fact (plan C10): a question on the old session's screen,

@@ -689,6 +689,9 @@ FEATURES = ["trigger_check", "agent_setup", "trigger_code", "screen_model", "age
             # F3: an MCP server of auth "mint" gets a token for that one session through the vault (mint_tokens)
             "shell_box",
             "signin_relink",    # its sign-in waits out a hub that is away and sends its link again (send_link)
+            # it renews a Claude sign-in while its sessions work: no sign-out, no restart, and "done" only after the
+            # same account, a later end and a fresh request (fleet.Renewal)
+            "signin_renew",
             # owner-contact plan B3: the manager's helper says when its start of the standing session failed twice in a
             # row, and starts a session that left its line untaken fresh once (hub.MANAGER_START_FAILS)
             "manager_start_fails",
@@ -2916,6 +2919,11 @@ def claude_model_list(help_text):
 
 class Updating(Exception):
     """No session may start: this helper is updating Fleet. The event stays pending for the new process."""
+
+
+class SignInWaits(Updating):
+    """Nothing may use this machine's Claude sign-in: its account was not read yet, or it is another one than the
+    agents work on (fleet.held_sign_in). The event stays pending and starts when that ended."""
 
 
 def run_in_group(argv, timeout=20, cwd=None, env=None):
@@ -5197,6 +5205,37 @@ def signin_ends(value):
         return None
 
 
+# The line of `claude auth status --text` that names two days, the first one from which the sign-in can end:
+# "Sign-in ends: between 2026-11-20 and 2026-11-23 (2026-11-23T17:04:11.000Z)" (Claude Code 2.1.352 and its own page
+# on authentication). Its other forms ("any day now", "may have ended") name no first day.
+LOGIN_ENDS_BETWEEN = re.compile(r"(?m)^[ \t]*Sign-in ends: between (\d{4}-\d{2}-\d{2}) and \d{4}-\d{2}-\d{2} "
+                                r"\(([0-9TZ:.+-]{1,40})\)[ \t]*\r?$")
+# The facts of a stored Claude sign-in in a machine's reading, each only where the status command gives it
+SIGNIN_FIELDS = ("signin_ends", "signin_ends_early", "org")
+LOGIN_ENDS_EARLY_MOST = 31 * 86400      # seconds before the late date that a first day is believed: it was 3 days
+LOGIN_ENDS_AGAIN = 3600                 # seconds before a line that gave no first day is asked for again
+ORG_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def signin_ends_early(text, ends):
+    """The start (UTC, in seconds) of the first day on which a Claude sign-in can end, from the words of `claude auth
+    status --text`, or None. Only from a line whose own time is `ends`, the late date of the same sign-in
+    (signin_ends): a line of another sign-in, of another form or with days that do not fit gives nothing, and the
+    reminder then counts from the late date alone, as before."""
+    found = LOGIN_ENDS_BETWEEN.search(text) if isinstance(text, str) else None
+    if not found or not ends or signin_ends(found[2]) != ends:
+        return None
+    early = signin_ends(found[1] + "T00:00:00Z")
+    return early if early is not None and 0 <= ends - early <= LOGIN_ENDS_EARLY_MOST else None
+
+
+def org_id(value):
+    """The id of the organization of a Claude sign-in (`orgId` of the status command), a UUID in small letters, or
+    None: the hub compares it with the one that a renewal expects."""
+    text = value.strip().lower() if isinstance(value, str) else ""
+    return text if ORG_ID.fullmatch(text) else None
+
+
 # Where the helpers of one OS user leave the word of the newest account read of the screen runtime that gave an
 # answer (leave_screen_word), for the one reader that has no account read of its own: a Mac's server service,
 # whose reading says whether the ChatGPT app is signed in (Lifecycle.chatgpt). All agents of a Mac run as that
@@ -6520,7 +6559,7 @@ class Lifecycle:
     def __init__(self, kit, agent, conf, post, busy, restart=None, run=_run, clock=time.time,
                  platform_name=sys.platform, home=None, vault=None, probe=None, models=codex_model_list, legacy=None,
                  switch=None, which=None, monotonic=time.monotonic, runtimes_busy=None, say=print, slow_file=None,
-                 floor=None, read_key=None, ended=None, releases=None, places=None, hub=None, kit_lock=None,
+                 floor=None, read_key=None, ended=None, held=None, releases=None, places=None, hub=None, kit_lock=None,
                  locked_held=None, features=None):
         self.kit, self.agent, self.conf, self.post, self.busy = kit, agent, conf, post, busy
         self.features = features        # the features of its status (fleet.helper_features); None: each of FEATURES
@@ -6539,6 +6578,10 @@ class Lifecycle:
         # (runtime) -> True when that runtime's own account read said that its sign-in is over at the provider
         # (usage.Collector.sign_in_ended). None: nothing reads the account here, as for the server service's readings.
         self.ended = ended
+        # () -> whether the sessions of this OS user's Claude sign-in wait for the right account (SignInWaits): by the
+        # helper's record of it (fleet.held_sign_in), also for a reader that is no helper
+        self.held = held or (lambda: os.path.lexists(os.path.join(self.home, FLEET_DIR, "signin-renew", "hold")))
+        self.said_held = False          # what the last reading said of it (fleet.hold_watch)
         # () -> the key of the agent's model account from this machine's vault, or None (fleet.account_key): the
         # setup check proves the key with it, and a reading of the program's model list starts the program with it
         self.read_key = read_key
@@ -6702,7 +6745,8 @@ class Lifecycle:
         # such a Mac by a None `extension` beside a `browser` that is not None.
         hidden = extension is None and chrome_hidden(self.home)
         claude = self.exe("claude") if (extension or hidden) and self.runtime("claude")["signed_in"] else None
-        browser = browser_connected(claude) if claude else None
+        # not in a hold: this runs Claude Code itself, on an account that nobody chose
+        browser = browser_connected(claude) if claude and not self.held() else None
         return {"locked": console[1] if console else None, "setup": setup_screens(self.run), "chrome": code == 0,
                 "extension": extension, "browser": browser,
                 "claude_account": claude_account(self.run, claude) if claude else None,
@@ -6877,14 +6921,33 @@ class Lifecycle:
                 ends = signin_ends(said.get("loginExpiresAt")) if result["signed_in"] else None
                 if ends:
                     result["signin_ends"] = ends
+                    early = self.early_end(exe, ends)
+                    if early:
+                        result["signin_ends_early"] = early
+                org = org_id(said.get("orgId")) if result["signed_in"] else None
+                if org:
+                    result["org"] = org
         # A status command reads what the machine keeps, and Codex's keeps saying "Logged in" after the provider
         # ended the sign-in: the refresh token was revoked, has expired, or the account signed in again somewhere
         # else. Each turn fails then, and the owner's Sign in was refused with "is signed in on this machine" (the
         # owner's Mac Studio, 13 November 2026, for a day). The account read asks the provider, so its word decides.
         if result["signed_in"] and not stored and self.ended and self.ended(name):
             result["signed_in"] = False
-            result.pop("signin_ends", None)     # an ended sign-in has no date ahead of it
+            for field in SIGNIN_FIELDS:         # an ended sign-in has no date ahead of it, and no organization
+                result.pop(field, None)
         return result
+
+    def early_end(self, exe, ends):
+        """The first day on which the sign-in that ends at `ends` can end (signin_ends_early), from a second status
+        command. The day belongs to that one sign-in, so it is asked for once: again only for another late date, and
+        after LOGIN_ENDS_AGAIN seconds where the line named none."""
+        kept = self.__dict__.get("early_read")
+        if kept and kept[0] == ends and (kept[1] or self.monotonic() - kept[2] < LOGIN_ENDS_AGAIN):
+            return kept[1]
+        code, out, _ = self.run([exe, "auth", "status", "--text"])
+        early = signin_ends_early(out, ends) if code == 0 else None
+        self.early_read = (ends, early, self.monotonic())
+        return early
 
     def collect(self, fast=False):
         with self.lock:
@@ -6895,7 +6958,10 @@ class Lifecycle:
         self.remember_signed_in(runtimes)
         name = self.conf.get("runtime")
         said = {n: {"version": r["version"], "signed_in": r["signed_in"],
-                    **({"signin_ends": r["signin_ends"]} if r.get("signin_ends") else {})} for n, r in runtimes.items()}
+                    **{field: r[field] for field in SIGNIN_FIELDS if r.get(field)}} for n, r in runtimes.items()}
+        self.said_held = "claude" in said and self.held()
+        if self.said_held:                                      # its sessions wait for the right account
+            said["claude"]["signin_held"] = True
         outcomes = self.runtime_updates().get("runtimes") if self.runtimes_busy else None
         for n, outcome in outcomes.items() if isinstance(outcomes, dict) else ():
             if n in said and isinstance(outcome, dict):     # its last update, by any helper of this user
@@ -7109,7 +7175,7 @@ class Lifecycle:
         if self.platform == "darwin":
             tabs = RUNTIMES.get(name, {}).get("browser_tabs")
             exe = self.exe(name) if tabs else None
-            connected = browser_connected(exe) if exe else None
+            connected = browser_connected(exe) if exe and not self.held() else None     # not in a hold, as in desktop
             needed = claude_account(self.run, exe) if connected is False else None
             for item in desktop_items(self.run, self.home, user, tabs, connected, needed):
                 add(*item)

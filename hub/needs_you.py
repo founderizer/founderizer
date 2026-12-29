@@ -660,7 +660,8 @@ NEED_MONEY = re.compile(
 NEED_UNSPOKEN_KINDS = ("secret", "takeover", "join", "question", "work")     # "join" is JOIN_KIND, defined later
 # The columns of an item about access, a key or a sign-in, whose answer is never spoken either
 NEED_UNSPOKEN_COLUMNS = ("team_plan", "door_call", "door_host", "door_auto", "github_app", "github_key",
-                         "key_swap_server", "add_device", "sign_in_agent", "sign_in_runtime", "sign_in_server")
+                         "key_swap_server", "add_device", "sign_in_agent", "sign_in_runtime", "sign_in_server",
+                         "sign_in_renew")
 
 
 def need_voice(row):
@@ -735,9 +736,17 @@ def need_view(row, reads=None, *, talk_ids=False, pictured=None):
     # the lane "Give on a card": the grant that the item's first option makes, {agent, level, repos, resources}, else
     # null
     view["give"] = need_give_view(row)
+    # owner feature signin_renew: what the button of a renewal card starts (POST /ui/machines/<agent>/signin with
+    # renew), while it is open and an agent of that sign-in can. An app that draws the button gets the button's own
+    # step; every other one keeps the step on the agent's page (renewal_card_words)
+    renewal, view["renew"] = need_renewal(row), None
+    if renewal and renewal["ready"] and row["answer"] is None:
+        view["renew"] = {"agent": row["sign_in_agent"], "runtime": row["sign_in_runtime"], "ends": renewal["date"]}
+        if pictured is not None and NEED_RENEW in pictured:
+            view["todo"] = renewal["step"]
     # F6, piece 1: the sign-in that the hub's own step asks for is the hub's record, and no field of the apps
     for kept in ("give_agent", "give_level", "give_repos", "give_resource", "sign_in_agent", "sign_in_runtime",
-                 "sign_in_server"):
+                 "sign_in_server", "sign_in_renew"):
         view.pop(kept, None)
     # owner feature need_talk: the long part behind Details, whether the options combine, the indexes he ticked, and
     # his talk with the manager under the item: Discuss left the apps on 13 November 2026, and Needs clarification

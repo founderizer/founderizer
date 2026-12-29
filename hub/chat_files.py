@@ -3704,14 +3704,17 @@ def need_step_answer(need, steps, stepped=None, choice=None, words=None, phone=F
 # December 2026 one such app, an iPhone with an old build, took the pictures from every card.
 NEED_PICTURES = "need_pictures"         # the name in APP_DRAWS and in UI_FEATURES
 NEED_FILES = "need_files"               # the same for `files` of an item (B-72): pictures or one PDF, with no option
+NEED_RENEW = "signin_renew"             # the button of a renewal card (renewal_cards), whose step differs without it
 
 
 def pictures_for(app):
-    """What of an item's files `app` gets: NEED_PICTURES for its `pictures` and NEED_FILES for its `files`, each only
-    when this app itself said that it draws it (app_said). app: DRAWS_COMPUTER, device/<name>, or None for a caller
-    that is no app of the owner's (a connected app), which draws no card and reads what the item holds: None, which
-    is both (need_view). A read of the state asks it once, inside its state_moment(), as pages_for."""
-    return None if app is None else tuple(name for name in (NEED_PICTURES, NEED_FILES) if app_said(app, name))
+    """What of an item `app` gets: NEED_PICTURES for its `pictures`, NEED_FILES for its `files` and NEED_RENEW for the
+    step of the renewal button, each only when this app itself said that it draws it (app_said). app: DRAWS_COMPUTER,
+    device/<name>, or None for a caller that is no app of the owner's (a connected app), which draws no card and reads
+    what the item holds: None, which is the files of both kinds and the step of an app without the button (need_view).
+    A read of the state asks it once, inside its state_moment(), as pages_for."""
+    return None if app is None else tuple(name for name in (NEED_PICTURES, NEED_FILES, NEED_RENEW)
+                                          if app_said(app, name))
 
 
 def card_files_to_chat(agent, title, rows, t0):

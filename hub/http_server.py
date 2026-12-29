@@ -1670,6 +1670,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             # Read once for this call, and not at each round: its machine's word changes at a report, minutes apart, and
             # a sign-in that lands during the wait reaches the next call.
             signed_out = runtime_signed_out(agent)
+            paused = False      # a renewal of its sign-in keeps its sessions still: read at each round, as it is short
             waits = {}          # task id: its refused session waits for the machine's word or its fresh start
             # (task id, attempt): whether the start of that attempt left the hub (attempt_began). Nothing takes a start
             # back, so a yes stays for this call; a no lasts one round, as another request can hand that start out
@@ -1694,18 +1695,19 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 return worker or r["task"] in answers
 
             def sign_in_holds(r, t, conf):
-                """True when the sign-in holds this event (needs_sign_in): a session of the runtime that is signed out,
-                or of a task whose session waits for its sign-in or its fresh start after it."""
+                """True when the sign-in holds this event (needs_sign_in, renewal_waits): a session of the runtime that
+                is signed out, or of a task whose session waits for its sign-in or its fresh start after it."""
+                no_session = signed_out or paused
                 if r["kind"] in ("task", "say") and t is not None and is_conversation_task(t):
                     # its conversation's own session reads it (event_window), on that conversation's runtime
-                    return signed_out and runtime_of(t["source_conversation"]) == conf.get("runtime")
+                    return no_session and runtime_of(t["source_conversation"]) == conf.get("runtime")
                 if r["kind"] in ("task", "say") and t is not None and tasked(r):
-                    if signed_out and own_runtime_task(conf, t["needs"]):
+                    if no_session and own_runtime_task(conf, t["needs"]):
                         return True
                     if t["id"] not in waits:        # one read of its mark when its session was never refused
                         waits[t["id"]] = refusal_waits(t)
                     return waits[t["id"]]   # also once signed in: a line to the old session would race its fresh start
-                if not signed_out:
+                if not no_session:
                     return False
                 if r["kind"] == "chat":
                     return True         # the owner chat runs the agent's own runtime (owner_chat)
@@ -1748,6 +1750,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 began = {k: left for k, left in began.items() if left}
                 gone = set()        # own tasks whose started window the helper's list of this poll does not have
                 limited = active_limit(agent)          # the manager's own limit holds its signals too
+                paused = renewal_waits(agent)
                 # the hold of its screen route holds only its screen tasks' events (needs_limit)
                 screen_limited = active_limit(agent, "screen")
                 waits_alone = {r["task"] for r in q("SELECT task FROM agent_limits WHERE +agent=? AND ended IS NULL AND "
@@ -1916,7 +1919,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                     due = min(due, now() + heads_retry_in(agent))
                 # Owner feature chat_warm: whether this agent's owner chat should run now, before any message, and
                 # whether its session has its tools. A change ends the wait, so the chat starts as soon as it may.
-                chat = {"warm": chat_wanted(agent, limited or pending or holding or shared),
+                chat = {"warm": chat_wanted(agent, limited or pending or holding or shared or paused),
                         "ready": chat_session_ready(agent), "tools": chat_contract, "names": chat_names} \
                     if worker else None
                 fresh_rows = [r for r in rows if r["id"] not in seen] if seen else rows

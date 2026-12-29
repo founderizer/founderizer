@@ -2,7 +2,7 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds Give on a card; a
 # runtime's sign-in on a card; a second look at the owner's open cards; a hub line that nobody acts on.
 
-import datetime, hidden, json, re, refusal_words, threading, time, unicodedata
+import contextlib, datetime, hidden, json, re, refusal_words, threading, time, unicodedata
 
 
 # ---------------------------------------------------------------- Give on a card (the lane "Give on a card")
@@ -821,10 +821,11 @@ def sign_in_peers(name, runtime):
 
 def sign_in_asked(name, runtime, replaces=None):
     """The id of the open card that asks for that sign-in for any agent of it (sign_in_peers), but item `replaces`;
-    else None. One sign-in, one open card."""
+    else None. One sign-in, one open card. A card that asks to renew one (renewal_cards) is another request."""
     group = sign_in_peers(name, runtime)
     row = q1(f"SELECT id FROM needs WHERE answer IS NULL AND sign_in_runtime=? AND sign_in_agent IN "
-             f"({','.join('?' * len(group))}) AND id IS NOT ? ORDER BY id LIMIT 1", (runtime, *group, replaces))
+             f"({','.join('?' * len(group))}) AND id IS NOT ? AND sign_in_renew IS NULL ORDER BY id LIMIT 1",
+             (runtime, *group, replaces))
     return row["id"] if row else None
 
 
@@ -951,7 +952,7 @@ def need_sign_in(a):
     # ended well there, else the first agent (the app's ScreenSignIn and MachineSignInSection's button)
     lasts = [(n, row) for n in sign_in_peers(name, runtime) for row in [last_login(n)]
              if row is not None and row["runtime"] == runtime]
-    if any(row["state"] in LOGIN_STATES for _, row in lasts):
+    if any(row["state"] in LOGIN_STATES and row["phase"] != "limited" for _, row in lasts):
         raise ToolError(f"Not raised: a sign-in of {label} runs on {server} now. One that nobody finishes ends by "
                         f"itself within {LOGIN_LIFE // 60} minutes: raise the item after that if the hub still reads "
                         f"it signed out.")
@@ -979,11 +980,12 @@ def need_sign_in_closes(r):
     refuse (sign_in_reading); its agent left the fleet (a rename moves the row's
     agent: AGENT_COLUMNS); the agent has no such sign-in now (a switch of its runtime, its screen taken away:
     sign_in_runtimes); or it runs on another server than the one that the step names (a move, the server's rename).
-    Else None. Give's card closes in the same way when Give has nobody to give to (need_give_gone): the area's reader
+    Else None, also for a card that asks to renew one that holds (renewal_cards closes it). Give's card closes in the
+    same way when Give has nobody to give to (need_give_gone): the area's reader
     of piece 1, finding 5, found a card whose step named a row that the page no longer draws."""
     keys = r.keys() if hasattr(r, "keys") else ()
     agent = r["sign_in_agent"] if "sign_in_agent" in keys else None
-    if not agent:
+    if not agent or need_renewal(r):
         return None
     if agent not in agents():
         return f"Closed by the hub: {shown_role(agent)} left the fleet."
@@ -996,6 +998,320 @@ def need_sign_in_closes(r):
     if sign_in_reading(agent, runtime) is not True:      # not while its provider refuses the account (account_refused)
         return None
     return f"Closed by the hub: {role} is signed in to {runtime_label(runtime)} now."
+
+
+# ---------------------------------------------------------------- The renewal of a Claude sign-in: the hub's own card
+#
+# The owner, 28 December 2026: "I just want to approve the sign-in and have the agents keep working without
+# interruptions". A Claude sign-in ends about a month after it was made, and until then the hub told the manager, who
+# wrote a card of its own with a step that signs out first (Switch account). Now the card is the hub's: one for each
+# server account (sign_in_unit), at 7 days and again at 1 day before the date from which the sign-in can end, with the
+# button that renews it while its agents work (start_renewal). It closes by itself, and only for a proof: a renewal that
+# ended done and a later date in the machine's own reading, or a later date that a sign-in on another way brought.
+# While the helper holds the work of the account after a wrong approval (renewal_hold), the card says that, at once.
+#
+# The words are the owner's own language (sign_in_words' rule). Each app gets its own step (need_view): the button's
+# where the app draws it (NEED_RENEW), else "before", the step on the agent's page, whose names are SIGNIN_ENDS_NAMES.
+# (one agent, more than one) where the words differ.
+RENEWAL_WORDS = {
+    "en": {"and": " and ", "date": "{day} {month}", "account": " with {email}",
+           "months": ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+                      "November", "December"),
+           "title": "Renew the Claude sign-in of {names}", "ends": "It ends on {date}.",
+           "step": ("Approve it on Claude's page{account}. {names} keeps working.",
+                    "Approve it on Claude's page{account}. {names} keep working."),
+           "before": ("In Founderizer on your Mac, open {page}, then {part}. When {names} has no work running, press "
+                      "{button} beside {row} and sign in{account} again.",
+                      "In Founderizer on your Mac, open {page}, then {part}. When {names} have no work running, press "
+                      "{button} beside {row} and sign in{account} again."),
+           "other": ("You approved with {found}. {names} waits until you approve with {expected}.",
+                     "You approved with {found}. {names} wait until you approve with {expected}."),
+           "org": ("You approved with another organization of {found}. {names} waits until you approve with the one "
+                   "from before.",
+                   "You approved with another organization of {found}. {names} wait until you approve with the one "
+                   "from before."),
+           "unread": ("{names} waits. Founderizer could not read yet which account is signed in. It tries again by "
+                      "itself.",
+                      "{names} wait. Founderizer could not read yet which account is signed in. It tries again by "
+                      "itself."),
+           "held": "Approve with {expected} in Founderizer on your Mac, where you renewed it.",
+           "out": ("The renewal did not finish, and Claude is signed out on {server} now. {names} waits until you sign "
+                   "in.",
+                   "The renewal did not finish, and Claude is signed out on {server} now. {names} wait until you sign "
+                   "in.")},
+    "es": {"and": " y ", "date": "{day} de {month}", "account": " con {email}",
+           "months": ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre",
+                      "noviembre", "diciembre"),
+           "title": "Renueva la sesión de Claude de {names}", "ends": "Termina el {date}.",
+           "step": ("Apruébala en la página de Claude{account}. {names} sigue trabajando.",
+                    "Apruébala en la página de Claude{account}. {names} siguen trabajando."),
+           "before": ("En Founderizer en tu Mac, abre {page} y luego {part}. Cuando {names} no tenga trabajo en curso, "
+                      "pulsa {button} junto a {row} y vuelve a iniciar sesión{account}.",
+                      "En Founderizer en tu Mac, abre {page} y luego {part}. Cuando {names} no tengan trabajo en "
+                      "curso, pulsa {button} junto a {row} y vuelve a iniciar sesión{account}."),
+           "other": ("Aprobaste con {found}. {names} espera hasta que apruebes con {expected}.",
+                     "Aprobaste con {found}. {names} esperan hasta que apruebes con {expected}."),
+           "org": ("Aprobaste con otra organización de {found}. {names} espera hasta que apruebes con la de antes.",
+                   "Aprobaste con otra organización de {found}. {names} esperan hasta que apruebes con la de antes."),
+           "unread": ("{names} espera. Founderizer aún no pudo leer qué cuenta tiene la sesión. Lo vuelve a intentar "
+                      "solo.",
+                      "{names} esperan. Founderizer aún no pudo leer qué cuenta tiene la sesión. Lo vuelve a intentar "
+                      "solo."),
+           "held": "Aprueba con {expected} en Founderizer en tu Mac, donde la renovaste.",
+           "out": ("La renovación no terminó y ahora no hay sesión de Claude en {server}. {names} espera hasta que "
+                   "inicies sesión.",
+                   "La renovación no terminó y ahora no hay sesión de Claude en {server}. {names} esperan hasta que "
+                   "inicies sesión.")}}
+RENEWAL_ANSWERED = 30 * 86400       # seconds that a renewal card which the owner or the manager closed is looked at
+RENEWAL_HOLD_AGAIN = 86400          # seconds until a card of a hold that they closed comes back, while the hold lasts
+
+
+def renewal_words():
+    """RENEWAL_WORDS in the language that the owner's app shows (owner_app_language), else English."""
+    return RENEWAL_WORDS.get(owner_app_language(), RENEWAL_WORDS["en"])
+
+
+def renewal_names(names):
+    """(these agents as the owner reads them, the place of their form in RENEWAL_WORDS: 0 for one agent, 1 for more)."""
+    shown = [shown_role(name) for name in names]
+    return shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + renewal_words()["and"] + shown[-1], \
+        min(len(shown) - 1, 1)
+
+
+def renewal_card_words(names, page, hold, date):
+    """(title, why, step, before) of the card of these agents' sign-in: `step` for an app that draws the button, None
+    where the button says it all, and `before` for every other one. page: the agent whose page `before` opens. hold:
+    renewal_hold. date: the day that the card names, in seconds."""
+    words, (who, form) = renewal_words(), renewal_names(names)
+    expected = expected_account(names[0], RENEW_RUNTIMES[0])
+    title = words["title"].format(names=who)
+    if hold:
+        found = hold["account_email"]
+        why = words["unread" if not found else "other" if found != expected else "org"][form]
+        return (title, why.format(names=who, found=found, expected=expected), None,
+                words["held"].format(expected=expected))
+    day = datetime.datetime.fromtimestamp(date, goal_settings()[2])
+    account = words["account"].format(email=expected) if expected else ""
+    part, button, row = SIGNIN_ENDS_NAMES.get(owner_app_language(), SIGNIN_ENDS_NAMES["en"])
+    return (title, words["ends"].format(date=words["date"].format(day=day.day, month=words["months"][day.month - 1])),
+            words["step"][form].format(names=who, account=account),
+            words["before"][form].format(names=who, account=account, page=shown_role(page), part=part, button=button,
+                                         row=row))
+
+
+def need_renewal(row):
+    """The hub's record of a renewal card (needs.sign_in_renew), or None for every other item: `unit`, the server
+    account; `ends`, the end of its sign-in when the card was last written, and `first`, the date from which it can end;
+    `date`, the one of the two that the card names; `days`, the last word of SIGNIN_ENDS_DAYS that rang; `held` while
+    the card is about a hold; `ready` when an agent of it can renew now; `step`, for an app that draws the button."""
+    keys = row.keys() if hasattr(row, "keys") else ()
+    return json.loads(row["sign_in_renew"]) if "sign_in_renew" in keys and row["sign_in_renew"] else None
+
+
+def renewal_dates(unit, reads):
+    """(the end of this server account's sign-in, the date from which it can end, when that was read) from the newest
+    reading of its agents that gives a date, or None. Claude Code can refresh a sign-in for the last time some days
+    before its end, so the first date is the helper's `signin_ends_early` where it knows one, else the end."""
+    found = None
+    for name in unit_agents(unit, reads):
+        entry, read_at = machine_entry(name, unit[1], reads)
+        ends = (entry or {}).get("signin_ends")
+        if ends is not None and (found is None or read_at > found[2]):
+            found = (ends, entry.get("signin_ends_early") or ends, read_at)
+    return found
+
+
+def renewal_card_unit(card, units):
+    """The server account of `units` that renewal card `card` is about: by its record, else the one of its agent (a
+    server's new name), or None."""
+    kept = need_renewal(card)["unit"]
+    return next((unit for unit in units if unit_key(unit) == kept), None) or \
+        next((unit for unit, names in units.items() if card["sign_in_agent"] in names), None)
+
+
+def renewal_cards(t0, opens=True):
+    """The hub's own cards of the Claude sign-ins that end soon, from signin_ends_sweep: one for each server account
+    (sign_in_unit) that an active agent works on, the manager's too. It opens, rings again at the last day, says a hold,
+    and closes by itself (renewal_card_look). opens=False only looks at the open ones: from a machine's report and from
+    a renewal that ended done, so that a card closes at once."""
+    if not opens and not read_row("SELECT 1 FROM needs WHERE answer IS NULL AND sign_in_renew IS NOT NULL LIMIT 1"):
+        return
+    runtime, reads, units, cards = RENEW_RUNTIMES[0], agent_reads(), {}, {}
+    for name in agents():
+        if agent_active(name) and sign_in_runtimes(name)[0] == [runtime]:
+            units.setdefault(sign_in_unit(name, runtime, reads), []).append(name)
+    with LOCK:              # the look and the write of a card are one step: a report closes one while the timer opens
+        for card in q("SELECT * FROM needs WHERE answer IS NULL AND sign_in_renew IS NOT NULL ORDER BY id"):
+            unit = renewal_card_unit(card, units)
+            if unit is None or unit in cards:
+                renewal_card_close(card, "no active agent uses that Claude sign-in now." if unit is None else
+                                   f"N-{cards[unit]['id']} asks for the same sign-in.", t0)
+            else:
+                cards[unit] = card
+        for unit, names in units.items():
+            if opens or unit in cards:
+                renewal_card_look(unit, names, cards.get(unit), reads, t0, opens)
+
+
+def renewal_card_look(unit, names, card, reads, t0, opens):
+    """One server account's look (renewal_cards): `names`, its active agents; `card`, its open card or None.
+
+    - While a renewal or another sign-in of it runs, one at a usage limit too, the card stays as it is.
+    - An account that is signed out or refused has another card (need_sign_in), so this one closes.
+    - It closes by itself when renewal_card_over says so; else its words follow the newest reading.
+    - It rings at each word of SIGNIN_ENDS_DAYS once, and when a hold begins, also after the owner set it aside."""
+    runtime = unit[1]
+    if open_login(names[0], limited=True):
+        return
+    hold = renewal_hold(names[0], runtime)
+    if signed_in_now(names[0], runtime) is False or not hold and any(needs_sign_in(name) for name in names):
+        if card:
+            renewal_card_close(card, "that Claude sign-in ended, so there is nothing to renew.", t0)
+        return
+    said, kept = renewal_dates(unit, reads), need_renewal(card) if card else None
+    if hold:            # a reading of now is the wrong account's: the end is the one of before the approval
+        ends = first = hold["ends_before"]
+    elif said is None:
+        return
+    else:
+        ends, first, read_at = said
+        if card:
+            over, failed = renewal_card_over(unit, card, kept, said, t0)
+            if over:
+                return renewal_card_close(card, over, t0)
+            if failed:          # its new end is not proven, so the card keeps the one that it named
+                ends, first = kept["ends"], kept["first"]
+    days = min((d for d in SIGNIN_ENDS_DAYS if first - d * 86400 <= t0 < ends), default=None) if ends else None
+    if card is None:
+        signed = newest_sign_in(names[0], runtime)
+        signed = signed if signed <= now() else 0       # one ahead of the clock, which was set back, proves nothing
+        if not opens or owner_computer()["kind"] != "mac" or not hold and (days is None or read_at < signed) or \
+                renewal_card_answered(unit, names, hold, ends, days, signed, t0):
+            return
+    online = [name for name in names if helper_online(name, t0)]
+    ready = next((name for name in online if RENEW_FEATURE in helper_features(name)), None)
+    page = ready or next(iter(online), names[0])
+    date = first if first and first > t0 else ends
+    title, why, step, before = renewal_card_words(names, page, hold, date)
+    told = kept["days"] if card else None
+    rings = card is None or hold and not kept["held"] or days is not None and (told is None or days < told)
+    if days is None or told is not None and days > told and ends - kept["ends"] < SIGNIN_ENDS_SAME:
+        days = told             # not a word that is said already, and none back for a date that moved by a moment
+    record = json.dumps({"unit": unit_key(unit), "ends": ends, "first": first, "date": date, "held": bool(hold),
+                         "days": days, "ready": ready is not None, "step": step}, ensure_ascii=False)
+    row = (title, why, before, page, runtime, unit[0], record)
+    if card and row == tuple(card[k] for k in ("title", "why", "todo", "sign_in_agent", "sign_in_runtime",
+                                               "sign_in_server", "sign_in_renew")):
+        return
+    with transaction():
+        if card:
+            nid = card["id"]
+            DB.execute("UPDATE needs SET title=?, why=?, todo=?, sign_in_agent=?, sign_in_runtime=?, sign_in_server=?, "
+                       "sign_in_renew=? WHERE id=? AND answer IS NULL", (*row, nid))
+            if rings:
+                DB.execute("UPDATE needs SET later_until=NULL, later_by=NULL WHERE id=?", (nid,))
+        else:
+            nid = DB.execute("INSERT INTO needs(id,raised,by,title,why,todo,sign_in_agent,sign_in_runtime,"
+                             "sign_in_server,sign_in_renew) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                             (unused_id("needs"), t0, manager_name(), *row)).lastrowid
+            log_row("hub", f"asked the owner to renew the Claude sign-in of {', '.join(names)}: N-{nid}")
+            # in a hold signed_out_told says this of each worker and lead, so only the manager's own is said here
+            if not hold or names == [manager_name()]:
+                emit(manager_name(), "say", f"[hub] N-{nid} asks the owner to renew the Claude sign-in of "
+                     f"{' and '.join(agent_with_title(name) for name in names)} on {unit[0]}: the hub's own Needs-you "
+                     f"item, which closes by itself. Raise none for it, and withdraw one of yours that asks for the "
+                     f"same.", extra=QUIET_SAY)
+        if rings:
+            emit("owner", "notify", f"Needs you: {title}")
+            ping_need(nid)
+
+
+def renewal_unknown(agent, lost=False):
+    """The refusal of a renewal whose right account the hub cannot name (start_renewal): the agent's server has not said
+    yet which one it uses. lost: its helper holds the work of an attempt that this hub has no record of (renewal_lost),
+    so only a switch of the account can say which one is right."""
+    name = shown_role(agent)
+    if lost:
+        return Refusal(409, f"{name} waits for the Claude account from before, and Founderizer no longer knows which "
+                            f"one that was. Press Switch account and sign in with the right one.")
+    return Refusal(409, f"The server hasn't said yet which Claude account {name} uses. Try again in a minute.")
+
+
+def renewal_card_over(unit, card, kept, said, t0):
+    """(why open renewal card `card` closes by itself, or None; True when its newest renewal ended without success, so
+    that no later date counts as the new sign-in's). kept: need_renewal; said: renewal_dates. Not in a hold.
+
+    - A renewal that ended done says itself which date it moved, and the machine's own reading must have a later one: a
+      reading that still has the old one keeps the card, and brings it back when it comes after the close.
+    - A sign-in or a switch, and a sign-in on the server itself, close it at a later date too. With no attempt at all,
+      a date that moved by less than SIGNIN_ENDS_SAME, or that is still near, is the same sign-in's: the card follows.
+    - After a renewal that ended without success the machine's later date proves nothing yet (renewal_checks asks the
+      helper), so only the old date's own end closes the card, while the agents still work.
+    - A card that only a hold opened closes with the hold, when its date is not near."""
+    ends, first, _ = said
+    newest = q1("SELECT state, renew, ends_before FROM signin_jobs WHERE unit=? AND created>=? "
+                "ORDER BY id DESC LIMIT 1", (unit_key(unit), card["raised"]))
+    later = f"the Claude sign-in of {renewal_names([card['sign_in_agent']])[0]} ends on a later date now."
+    failed = newest is not None and newest["state"] != "done"
+    near = kept["first"] is not None and t0 >= kept["first"] - max(SIGNIN_ENDS_DAYS) * 86400
+    if kept["held"] and not near:
+        return "the agents of that Claude sign-in work again.", failed
+    if kept["ends"] is None:
+        return None, failed
+    if newest is None:
+        far = t0 < first - max(SIGNIN_ENDS_DAYS) * 86400
+        return (later if far and ends - kept["ends"] >= SIGNIN_ENDS_SAME else None), False
+    if failed:
+        return (later if t0 > kept["ends"] and ends > kept["ends"] else None), True
+    old = newest["ends_before"] if newest["renew"] and newest["ends_before"] else kept["ends"]
+    return (later if ends > old else None), False
+
+
+def renewal_card_answered(unit, names, hold, ends, days, signed, t0):
+    """True while the newest renewal card of this server account, which the owner answered or the manager withdrew,
+    holds a new one: one for the same sign-in and the same word of SIGNIN_ENDS_DAYS, so that the last day still asks
+    once; in a hold for a day (RENEWAL_HOLD_AGAIN), because its agents stand still. One that the hub closed holds
+    none."""
+    for card in q("SELECT * FROM needs WHERE answered>? AND sign_in_renew IS NOT NULL ORDER BY id DESC",
+                  (t0 - RENEWAL_ANSWERED,)):
+        if renewal_card_unit(card, {unit: names}) is None:
+            continue
+        kept = need_renewal(card)
+        if card["answered_by"] == NEED_CLOSED_BY:
+            return False
+        if hold:
+            return kept["held"] and t0 - card["answered"] < RENEWAL_HOLD_AGAIN
+        return not kept["held"] and (kept["days"] or days + 1) <= days and \
+            abs(ends - kept["ends"]) < SIGNIN_ENDS_STEP and signed <= card["raised"]
+    return False
+
+
+def renewal_card_close(card, words, t0):
+    """The hub closes open renewal card `card`, with no notification: `words` say why (need_give_close_rows)."""
+    with transaction():
+        need_give_close_rows(card, f"Closed by the hub: {words}", t0)
+
+
+def renewal_signed_out(agent, runtime):
+    """A renewal left its server account with nobody signed in (end_renewal): the ordinary card of a sign-in opens at
+    once, in need_sign_in's own words, and the renewal card closes. Nothing opens where need_sign_in refuses: a card
+    asks for that sign-in already, or the owner's computer is no Mac, which signed_out_sweep tells the manager."""
+    t0 = now()
+    with LOCK:
+        with contextlib.suppress(ToolError):
+            card = need_sign_in({"sign_in": agent})
+            who, form = renewal_names([n for n in sign_in_peers(agent, runtime)
+                                       if n == agent or runtime in sign_in_runtimes(n)[0]])
+            with transaction():
+                nid = DB.execute("INSERT INTO needs(id,raised,by,title,why,todo,sign_in_agent,sign_in_runtime,"
+                                 "sign_in_server) VALUES(?,?,?,?,?,?,?,?,?)",
+                                 (unused_id("needs"), t0, manager_name(), card["title"],
+                                  renewal_words()["out"][form].format(names=who, server=card["server"]), card["todo"],
+                                  card["agent"], card["runtime"], card["server"])).lastrowid
+                emit("owner", "notify", f"Needs you: {card['title']}")
+                ping_need(nid)
+            log("hub", f"asked the owner to sign {agent} in again: N-{nid}")
+    renewal_cards(t0, opens=False)
 
 
 def door_auto_given(a):
@@ -2732,7 +3048,8 @@ def need_look_sweep(t0):
     been open and what the hub knows of it. A card is due a day after its raise, then two, four and at most seven days
     after its last look (need_looks in kv: {id: [last look, looks]}). A card of a conversation is the person's: the
     owner answers it, and nobody else closes it, so it is not named; nor is a card that only the hub or the owner's
-    phone closes (a GitHub App key's renewal, a key swap, a phone to add), where the manager has nothing to do."""
+    phone closes (the renewal of a Claude sign-in or of a GitHub App key, a key swap, a phone to add), where the
+    manager has nothing to do."""
     since = t0 - float(kv_get("need_look_sweep_at") or 0)
     if 0 <= since < NEED_LOOK_EVERY:        # a clock that was set back runs the sweep at once, not hours later
         return
@@ -2745,7 +3062,8 @@ def need_look_sweep(t0):
         seen = {}
     seen, held = seen if isinstance(seen, dict) else {}, {}
     for r in q("SELECT * FROM needs WHERE answer IS NULL AND conversation IS NULL AND github_key IS NULL AND "
-               "key_swap_server IS NULL AND COALESCE(add_device, 0)=0 AND kind IS NOT ? ORDER BY id", (JOIN_KIND,)):
+               "key_swap_server IS NULL AND sign_in_renew IS NULL AND COALESCE(add_device, 0)=0 AND kind IS NOT ? "
+               "ORDER BY id", (JOIN_KIND,)):
         if need_marked(r):      # B5's way up: its answer session's card, which only the owner's answer closes
             continue
         # F6, piece 1: a card of a runtime's sign-in closes at once when the hub reads that runtime signed in: the

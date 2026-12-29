@@ -396,6 +396,59 @@ class Cancel(RunnerTest):
                        if r["msg"].get("type") == "control_request" and r["msg"]["request"].get("subtype") == "mcp_status"]
         self.assertGreaterEqual(len(status_reqs), 2, "respawn skipped mcp_status readiness check")
 
+    def test_a_program_that_ended_at_a_cancel_does_not_start_again_while_the_sign_in_is_held(self):
+        """fleet.hold_file: another Claude account can be signed in now. The lines wait in their order, and go to the
+        session once the hold ended."""
+        runner = self.runner("DEAF job", env={"STAND_SIGINT": "exit"})
+        until(lambda: self.state().get("state") == "running" and self.stand.notes("stdin"))
+        hold = os.path.join(runner_io.fleet_home(), "signin-renew", "hold")
+        os.makedirs(os.path.dirname(hold), exist_ok=True)
+        with open(hold, "w"):
+            pass
+        self.addCleanup(lambda: os.path.exists(hold) and os.unlink(hold))
+        runner_io.post(self.stand.folder, "cancel")
+        until(lambda: self.state().get("cancels") == 1 and self.state().get("state") == "idle")
+        for line in ("go on", "and on"):
+            runner_io.post(self.stand.folder, "line", line)
+        until(lambda: self.state().get("taken", 0) >= 3 and self.state().get("state") == "starting")
+        time.sleep(0.5)
+        self.assertEqual(len(self.stand.notes("argv")), 1, "it started on an account that nobody read")
+        os.unlink(hold)
+        until(lambda: self.stand.prompts()[-1:] == ["go on\nand on"])
+        argv = self.stand.notes("argv")
+        self.assertEqual((len(argv), argv[1]["argv"][argv[1]["argv"].index("--resume") + 1]), (2, runner.session))
+
+    def test_the_first_program_waits_for_the_end_of_a_hold_too(self):
+        """The hold began after the helper's gate and before the runner's start. The first prompt waits with it."""
+        hold = os.path.join(runner_io.fleet_home(), "signin-renew", "hold")
+        os.makedirs(os.path.dirname(hold), exist_ok=True)
+        with open(hold, "w"):
+            pass
+        self.addCleanup(lambda: os.path.exists(hold) and os.unlink(hold))
+        runner = self.runner("first job")
+        until(lambda: self.state().get("state") == "starting")
+        time.sleep(0.5)
+        self.assertEqual(self.stand.notes("argv"), [], "it started on an account that nobody read")
+        self.assertIs(self.state()["starts"], False)            # so a pause does not wait for it
+        os.unlink(hold)
+        until(lambda: self.stand.prompts() == ["first job"])
+        self.assertIn(runner.session, self.stand.notes("argv")[0]["argv"])
+        self.assertEqual(len(self.stand.notes("argv")), 1)
+
+    def test_a_start_is_said_before_the_last_look_at_the_hold(self):
+        """A pause writes its hold first and then reads who starts (fleet.runner_rests). Here it comes between the
+        runner's two looks, and ends at the sixth one."""
+        seen = []
+
+        def held():
+            seen.append((self.state().get("starts"), len(self.stand.notes("argv"))))
+            return 1 < len(seen) < 6
+        with mock.patch.object(claude_runner, "sign_in_held", held):
+            self.runner("first job")
+            until(lambda: self.stand.prompts() == ["first job"])
+            until(lambda: self.state().get("starts") is False)
+        self.assertEqual(seen, [(False, 0), (True, 0), (False, 0), (False, 0), (False, 0), (False, 0), (True, 0)])
+
     def test_aud12b_cancel_sigkill_eof_flush_and_dropped_steer(self):
         """AUD-12b: cancel_step escalates SIGINT -> SIGTERM -> SIGKILL (and repeats SIGKILL on pace); respawn sets
         state='starting' and listed=None while waiting for mcp_status; EOF flushes partial JSON without clobbering

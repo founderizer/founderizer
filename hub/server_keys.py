@@ -1028,6 +1028,7 @@ def move_agent(agent, body, by="owner"):
             for (check,) in DB.execute("SELECT id FROM machine_checks WHERE agent=?", (agent,)).fetchall():
                 DB.execute(f"DELETE FROM kv WHERE k IN ({','.join('?' * len(CHECK_MARKS))})",
                            tuple(mark + str(check) for mark in CHECK_MARKS))
+            renewal_handed_on(agent)
             for table in ("machine_status", "machine_updates", "signin_jobs"):
                 DB.execute(f"DELETE FROM {table} WHERE agent=?", (agent,))
             # Completed/failed checks belonged to the old machine and go; an open requested check fails as replaced so
@@ -1371,6 +1372,7 @@ def remove_rows(agent, t0, machine=None, above=None):
     report or standing item, went into no history."""
     in_transaction("remove_rows")
     revoke_sessions(agent, t0)
+    renewal_handed_on(agent)
     os_user_drop(agent, machine, os_user_uid(agent, machine))   # one OS user for each agent: it leaves every kept group
     for table in ("chat_out", "attachments"):
         DB.execute(f"UPDATE {table} SET report=NULL WHERE report IN (SELECT id FROM owner_reports WHERE agent=?)",

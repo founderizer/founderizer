@@ -2177,8 +2177,10 @@ class BrowserStep(unittest.TestCase):
 
         def no_hub(*args, **kwargs):
             raise OSError("the hub did not answer")
+        # A generation of its own: a second attempt ends the processes of the first one, wherever they run on this
+        # machine, and test_runtime runs a real program for T-7 in "g".
         start = {"id": 9, "kind": "task", "task": "T-7", "text": "Read the page",
-                 "extra": {"generation": "g", "attempt": 2, "needs": "none", "browser_step": True,
+                 "extra": {"generation": "step-browser", "attempt": 2, "needs": "none", "browser_step": True,
                            "shell_off": {"locked": True, "built_ins": [], "servers": [], "step": True}}}
         with patch.object(fleet.Helper, "step_browser_start", lambda self, task, attempt: {"tools": []}), \
                 patch.object(fleet.Helper, "step_browser_end",

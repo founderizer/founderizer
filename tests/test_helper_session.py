@@ -904,8 +904,10 @@ class ChatDelivery(unittest.TestCase):
         a person's question waits for ever at a holder whose every start is refused, or leaves a healthy one after 15
         seconds."""
         self.helper.report_start.side_effect = lambda *told: fleet.Helper.report_start(self.helper, *told)
+        # A generation of its own: a second attempt ends the processes of the first one, wherever they run on this
+        # machine. Those of T-5 in "g1" can be the stand-ins of test_older_attempts, which runs at the same time.
         event = lambda n, **more: {"id": n, "kind": "task", "task": f"T-{n}", "text": "",          # noqa: E731
-                                   "extra": dict({"generation": "g1", "attempt": 2}, **more)}
+                                   "extra": dict({"generation": "failed-starts", "attempt": 2}, **more)}
         answer, other = event(5, shell_off={"answer": True, "locked": True}), event(6)
         steps = {"start_refusal": None, "programs_wait": None, "closed_start": None, "session_credential": "credential",
                  "session_env": {}, "mint_tokens": {}, "session_command": "claude", "mac_task_box": "claude"}

@@ -186,6 +186,8 @@ class Profile(unittest.TestCase):
                    self.at(*support, "Founderizer-Dev", "app.sock"), self.at(*support, "AgentFleet", "vault.sock"),
                    self.at(".founderizer-dev", "a.sock"), self.at(*support, "Fleet Vault", "a.sock")]
         secrets = [self.at(".founderizer", "owner-keys", "192.0.2.1_8765"), self.at(".fleet", "keys", "canary"),
+                   self.at(".fleet", "signin-renew"), self.at(".fleet", "signin-renew", "7", "link"),
+                   self.at(".fleet", "signin-renew", "hold.lock"), self.at(".fleet", "signin-renew", "7", "hold"),
                    self.at(".fleet", "age.key"), self.at(".fleet", "bws-token"), self.at(".fleet", "server.key"),
                    self.at("fleet-chats", "7", "notes.md"), self.at("Library", "Keychains", "canary"),
                    self.at("Library", "Keychains", "login.keychain-db"),
@@ -208,6 +210,14 @@ class Profile(unittest.TestCase):
                                    "file-link", "file-clone")], ["deny"] * 6, (confined, path))
             for path in sockets:
                 self.assertEqual(decides(rules, "network-outbound", path), "deny", (confined, path))
+            # whether a hold of the Claude sign-in stands is all that is seen of its folder: the runner in the box asks
+            # it before it starts Claude Code again (claude_runner.sign_in_held)
+            self.assertEqual({operation: decides(rules, operation, self.at(".fleet", "signin-renew", "hold"))
+                              for operation in ("file-read-metadata", "file-read-data", "file-write-data",
+                                                "file-write-create", "file-write-unlink", "file-link", "file-clone")},
+                             {"file-read-metadata": "allow", "file-read-data": "deny", "file-write-data": "deny",
+                              "file-write-create": "deny", "file-write-unlink": "deny", "file-link": "deny",
+                              "file-clone": "deny"}, confined)
         for path in (os.path.join(self.work, "repo", "README.md"), self.at(".fleet", "agent-agent.key"),
                      self.at(".fleet", "screen-x.jsonl"), "/usr/bin/git", self.at(*support, "Code", "User", "a.json")):
             self.assertEqual((reads(rules, path), writes(rules, path)), ("allow", "allow"), path)

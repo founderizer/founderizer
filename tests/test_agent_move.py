@@ -168,6 +168,19 @@ class Move(Servers):
         _, view = self.servers()
         self.assertEqual((view["box"]["agents"], view["spare"]["agents"]), ([], ["scout"]))
 
+    def test_a_move_leaves_the_right_account_of_a_renewal_to_the_agents_that_stay(self):
+        """The renewal of a shared sign-in ended with another account. The mover's other sign-ins go with it."""
+        unit = ("box", "claude", 1001)
+        for reason in ("other_account", "canceled"):
+            hub.q("INSERT INTO signin_jobs(agent,runtime,state,reason,renew,unit,expected,created,updated) "
+                  "VALUES('scout','claude','failed',?,1,?,'2@example.com',?,?)",
+                  (reason, hub.unit_key(unit), hub.now(), hub.now()))
+        with patch.object(hub, "sign_in_unit", lambda agent, runtime, reads=None: unit):
+            status, receipt = self.move()
+            self.assertEqual(status, 200, receipt)
+            self.assertEqual([(r["agent"], r["reason"]) for r in hub.q("SELECT * FROM signin_jobs")],
+                             [("manager", "other_account")])
+
     def test_the_old_machine_hears_moved_and_the_new_one_is_scout(self):
         status, receipt = self.move()
         self.assertEqual(status, 200, receipt)

@@ -37,6 +37,7 @@ import contextlib
 import datetime
 import errno
 import fcntl
+import functools
 import glob
 import plistlib
 import hashlib
@@ -69,7 +70,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
-from http.client import HTTPException       # only the name: `http` is this module's own call to the hub
+from http.client import HTTPConnection, HTTPException       # only the names: `http` is this module's own call to the hub
 from http.server import BaseHTTPRequestHandler, HTTPServer      # the stand-in of a Mac sign-in's renewal
 
 # The one folder of the compiled files of the helper and of each program that it starts (lifecycle.PYCACHE_DIR in
@@ -133,10 +134,10 @@ except ModuleNotFoundError as e:
         raise
 import lifecycle
 from lifecycle import (APP_SERVER_RUNTIME, CHECK_FILE, CHECK_STORE, FLOOR_FILE, GITHUB_TOKEN, MCP_PROGRAM, REPO_ACCESS,
-                       REPO_NAME, RUNTIMES, TOOL_CATALOG, Lifecycle, Updating, app_server_task, check_stores, exe,
-                       facts_now, follow_config_ref, key_env, mcp_variable, no_sign_in, reuse_settings, runtime_fact,
-                       runtimes_with, screen_codex, screen_program, session_reuse, skills_text, start_form, tool_catalog,
-                       tool_needs)
+                       REPO_NAME, RUNTIMES, TOOL_CATALOG, Lifecycle, SignInWaits, Updating, app_server_task,
+                       check_stores, exe, facts_now, follow_config_ref, key_env, mcp_variable, no_sign_in,
+                       reuse_settings, runtime_fact, runtimes_with, screen_codex, screen_program, session_reuse,
+                       skills_text, start_form, tool_catalog, tool_needs)
 from desktop import MAX_FRAME, Publisher
 import onboard
 from onboard import CLAUDE_UPDATES_OFF
@@ -9051,6 +9052,7 @@ MAC_BOX = sys.platform == "darwin"
 # whose start renews the token here again. A Codex session keeps its sign-in in CODEX_HOME/auth.json
 # (cli_auth_credentials_store "file", Codex's default).
 MAC_SECRET_FOLDERS = (".founderizer", ".founderizer-dev", ".fleet/keys", "fleet-chats", "Library/Keychains",
+                      ".fleet/signin-renew",        # the link of a sign-in that is renewed, and its hold (Renewal)
                       "Library/Cookies", "Library/Application Support/Founderizer",
                       "Library/Application Support/Founderizer-Dev", "Library/Application Support/Fleet Vault",
                       "Library/Application Support/Fleet Vault-Dev", "Library/Application Support/AgentFleet",
@@ -9315,7 +9317,9 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
        writes its own folder and its own log ring (`agent` and `window`), also in a confined box, whose runner takes
        each line from its inbox once and says its state there.
     4. What no task session reads, writes, links, clones or reaches by a socket, after every rule that allows, so that
-       no rule above opens it again: MAC_SECRET_FOLDERS, MAC_SECRET_FILES and MAC_SECRET_STARTS of `home`.
+       no rule above opens it again: MAC_SECRET_FOLDERS, MAC_SECRET_FILES and MAC_SECRET_STARTS of `home`. One thing of
+       them is seen: whether ~/.fleet/signin-renew/hold is there (its metadata, never its data), because the runner in
+       the box starts Claude Code again only while no hold stands (claude_runner.sign_in_held).
     5. What a program outside every box runs or reaches later, which no session writes, links or moves: first the
        repositories in `work` (WORK) outside its tasks' folders (task_work), where the helper runs git outside every
        box (shared_repo_folder): there a session writes only git's data in its agent's own shared clones
@@ -9482,6 +9486,8 @@ def mac_task_sandbox_profile(window, session, workspace=None, records=False, hom
         rule("deny file-read* file-write* file-link file-clone",
              subpaths_ci(folders + ssh_dirs) + literals_ci(files) + prefixes_ci(starts)),
         rule("allow file-read-metadata", literals_ci(ssh_dirs)),
+        rule("allow file-read-metadata", [f"(literal {sbpl_text(path)})" for path in
+                                          spelled([os.path.join(fleet_home, "signin-renew", "hold")])]),
         rule("allow file-read*", literals_ci(ssh_known_hosts) + ssh_pubs),
         rule("deny network-outbound",
              [f"(remote unix-socket {filt})" for filt in subpaths_ci(folders + ssh_dirs + tmux)]),
@@ -11408,6 +11414,28 @@ def output_folder_held(kit, ref):
     return names != [OUTPUT_CAPTURES]
 
 
+def runs_claude(command, conf):
+    """Whether the session that a window's command starts runs Claude Code. A closed session runs the runtime that the
+    hub's start names, also for an agent on another one (closed_start). A command that is made within its start says its
+    runtime (`_runs`), the words of a runner show it, and any other one runs the agent's own."""
+    runtime = getattr(command, "_runs", None)
+    if runtime is None and not callable(command):
+        with contextlib.suppress(ValueError):
+            words = launch_words(command)
+            if runner_start(words):
+                return os.path.basename(words[1]) == "claude_runner.py"
+    return (runtime or conf.get("runtime")) == "claude"
+
+
+def behind_sign_in(start):
+    """Helper.start inside sign_in_gate."""
+    @functools.wraps(start)
+    def gated(self, name, command, *args, **kwargs):
+        with sign_in_gate(runs_claude(command, getattr(self, "conf", None) or {})):
+            return start(self, name, command, *args, **kwargs)
+    return gated
+
+
 class Helper:
     def __init__(self, agent, conf):
         self.agent, self.conf, self.session = agent, conf, f"fleet-{agent}"
@@ -13011,7 +13039,7 @@ class Helper:
         self.report_start(ev.get("task"), str(error)[:200] if isinstance(error, Refused) else type(error).__name__,
                           *([extra.get("attempt", 1)] if tried else []))
 
-    def report_start(self, task, reason, tried=None, final=None):
+    def report_start(self, task, reason, tried=None, final=None, waits=None):
         """Why the start of a task's session failed (plan C6), told to the hub once for each distinct reason: the hub
         keeps it for the loss it causes and tells the requester once. The reason is the class of an error, the
         helper's own words of a refusal (a Refused, cut at 200 characters), or for a conversation what its locked
@@ -13020,20 +13048,22 @@ class Helper:
         A conversation's window (C-<id>) says so with its own kind, conversation_failed (Chat and files' SHOULD 2 on the
         flip): a start that the helper refused before any window, or a window that ended before its read twice for one
         message. A hub of before that kind answers 400 and is not asked again, where start_failed would make it read
-        C-<id> as the task <id> (its parse_task). final: the attempt whose start can never come, told at each try."""
+        C-<id> as the task <id> (its parse_task). final: the attempt whose start can never come, told at each try.
+        waits: what a start waits for that did not fail ("sign_in", sign_in_waits, which tells it once)."""
         conversation = CONVERSATION_WINDOW.fullmatch(str(task))
         if not (re.fullmatch(r"T-\d+", str(task)) or conversation) or \
-                (tried is None and final is None and self.start_reports.get(task) == reason):
+                (tried is None and final is None and waits is None and self.start_reports.get(task) == reason):
             return
         try:
             code, _ = http("POST", f"/helper/dialog/{self.agent}/{task}",
                            dict({"kind": "conversation_failed" if conversation else "start_failed", "reason": reason},
                                 **({"tried": True, "attempt": tried} if tried is not None else
-                                   {"final": True, "attempt": final} if final is not None else {})),
+                                   {"final": True, "attempt": final} if final is not None else
+                                   {"waits": waits} if waits else {})),
                            timeout=10)
         except (urllib.error.URLError, OSError, ValueError):
             return
-        if code == 200 or (conversation and code == 400):
+        if waits is None and (code == 200 or (conversation and code == 400)):
             self.start_reports[task] = reason
 
     def keep_session(self):
@@ -13663,6 +13693,7 @@ class Helper:
                             self.keep_started(*pending, again=True)
                     return False
                 self.manager_pending = None         # it did not start: a new start
+                self.sign_in_waits("manager")
                 generation = manager_generation(self.agent)
                 token = manager_credential(self.agent, generation)
                 command, session, record, note = manager_start(self.agent, self.run_conf(), generation, token,
@@ -13690,7 +13721,7 @@ class Helper:
                 # the machine user's ~/.claude.json refuses each start alike: the hub hears it at once
                 self.manager_start_failed(str(e), at_once=isinstance(e, ClaudeJsonRefused))
             return True
-        except Updating:                # a Fleet update runs now: this helper or the restarted one starts it
+        except Updating:                # a Fleet update runs now, or the sign-in is held: a later round starts it
             return True
         except subprocess.CalledProcessError as e:  # tmux refused or did not answer, or its program ended at once
             # tmux's own words go with it when it gave some: on 16 November 2026 they were "command too long", which
@@ -13757,6 +13788,26 @@ class Helper:
             self.manager_problem = (text, time.monotonic())
             self.say(text)
 
+    def sign_in_waits(self, window, runtime=None):
+        """Raises SignInWaits while this machine's Claude sign-in is paused or held, before a start of `window` costs
+        anything: no credential, no token and no count of its start. The hub hears once why the window waits, when that
+        lasts longer than a renewal's own pause. runtime: what its session will run, where that is not the agent's own
+        (a closed session, closed_start)."""
+        hold = held_sign_in()
+        if hold is None:
+            self.__dict__.pop("waits_told", None)
+            self.__dict__.pop("conversation_runs", None)
+            return
+        if (runtime or (getattr(self, "conf", None) or {}).get("runtime")) != "claude":
+            return
+        told = self.__dict__.setdefault("waits_told", set())
+        if window not in told and time.time() - (hold.get("since") or 0) >= RENEW_SAVE_WAIT:
+            told.add(window)
+            self.say(f"{window}: waits for the Claude sign-in of this machine")
+            self.report_start(window, "It waits for the Claude sign-in of this machine.", waits="sign_in")
+        raise SignInWaits()
+
+    @behind_sign_in
     def start(self, name, command, attempt=0, generation="", session="", needs=None, config_head=None, options=None):
         """Start the session of a window. T-15840: the record reader hears of each session of a task or a conversation
         that started, also when tmux took none of its options (started_sessions, task_windows)."""
@@ -14381,6 +14432,8 @@ class Helper:
             self.handle(ev)
             with self.window_lock:
                 self.start_waits.pop(ev["id"], None)
+        except SignInWaits:             # said once (sign_in_waits)
+            return
         except Exception as e:
             if ev.get("kind") == "task" and not isinstance(e, Updating):
                 wait = min(300, wait * 2 or 15)
@@ -14568,6 +14621,9 @@ class Helper:
         messages of a task window that came up to its untaken report (hub.line_untaken), and a later one comes alone:
         its ids are not the line's, so it gets a line of its own."""
         target = f"={self.session}:={window}"
+        if held_sign_in() is not None and self.window_runtime(window) in ("claude", "", None):
+            return                  # its program stands still until the account was read; one that a cancel ended would
+                                    # start again for this line (claude_runner.send)
         if not self.first_line_due(window):
             return
         r = tmux("display-message", "-p", "-t", target, "#{window_id}")
@@ -14836,6 +14892,8 @@ class Helper:
                 self.handle(ev)
                 with lock if lock is not None else contextlib.nullcontext():
                     self.start_waits.pop(ev["id"], None)
+            except SignInWaits:         # said once (sign_in_waits)
+                continue
             except Exception as e:
                 # an update that holds the session gate, or waits for its turn (Updating), fails no start: the event
                 # stays pending, and this helper or the restarted one starts it at a later round
@@ -15129,6 +15187,7 @@ class Helper:
                 # another agent's message, which can carry a stranger's words, and the hub's word of a task give no
                 # start of their own (the validator's read of round 7, MUST 1)
                 owners = not any(extra.get(k) is not None for k in NOT_OWNERS_CHAT)
+                self.sign_in_waits(window)
                 self.start_chat(extra["generation"], event=ev["id"] if owners else None)
             else:
                 self.want(window, ev["id"])
@@ -15146,6 +15205,8 @@ class Helper:
                 if existing != expected or self.conversation_switched(window):
                     tmux("kill-window", "-t", f"={self.session}:={window}", check=True)
             if window not in self.look_sure():
+                # what it runs says the hub's start only: known from the first try of a hold, so the hub is asked once
+                self.sign_in_waits(window, self.__dict__.get("conversation_runs", {}).get(window))
                 slot_lock = getattr(self, "conversation_slot_lock", None)
                 wlock = getattr(self, "window_lock", None)
                 newest_ev = ev.get("_newest", self.newest.get(window, ev["id"]))
@@ -15177,6 +15238,16 @@ class Helper:
                                           f"{data.get('error', '')}")
                         self.conversation_refused(window, refused, newest_ev, hub=True)
                         raise refused
+                    named = data.get("shell_off") if isinstance(data.get("shell_off"), dict) else data
+                    runs = named.get("runtime") or (getattr(self, "conf", None) or {}).get("runtime")
+                    self.__dict__.setdefault("conversation_runs", {})[window] = runs
+                    try:            # a closed conversation of an agent on another runtime can run Claude Code
+                        self.sign_in_waits(window, runs)
+                    except SignInWaits:     # no window started, so the start guard counts no start
+                        with wlock if wlock is not None else contextlib.nullcontext():
+                            last, count, tried = self.conversation_starts[window]
+                            self.conversation_starts[window] = (last, count - 1, tried)
+                        raise
                     conv_opts = {"@fleet_conversation": data["mode"]} if data.get("mode") else None
                     locked = self.locked_codex_version(data)
                     # the account read says that the provider ended the sign-in that Codex's file still holds: the one
@@ -15217,10 +15288,11 @@ class Helper:
                                     opening=data.get("opening"), rules=data.get("rules"),
                                     closed=data.get("shell_off"))     # support plan F1
 
-                        conv_cmd._syncs_kit = True
+                        conv_cmd._syncs_kit, conv_cmd._runs = True, runs
                         try:
                             self.start(window, conv_cmd, cid, extra["generation"], session, needs="none", options=conv_opts)
-                        except Installing as e:     # an MCP program installs: no window started, the guard counts none
+                        except (Installing, SignInWaits) as e:  # an MCP program installs, or a pause of the sign-in
+                            # began after the look above: no window started, the guard counts none
                             with wlock if wlock is not None else contextlib.nullcontext():
                                 last, count, tried = self.conversation_starts[window]
                                 self.conversation_starts[window] = (last, count - 1, tried)
@@ -15253,7 +15325,13 @@ class Helper:
                         except Refused as e:
                             self.conversation_refused(window, e, newest_ev, locked)
                             raise
-                        self.start(window, command, cid, extra["generation"], options=conv_opts)
+                        try:
+                            self.start(window, command, cid, extra["generation"], options=conv_opts)
+                        except SignInWaits:     # a pause that began after the look above: the guard counts no start
+                            with wlock if wlock is not None else contextlib.nullcontext():
+                                last, count, tried = self.conversation_starts[window]
+                                self.conversation_starts[window] = (last, count - 1, tried)
+                            raise
                     if data.get("mode"):        # how it started, which Helper.retire_conversations holds to the hub's
                         tmux("set-option", "-w", "-t", f"={self.session}:={window}", "@fleet_conversation", data["mode"])
                 with wlock if wlock is not None else contextlib.nullcontext():
@@ -15293,11 +15371,14 @@ class Helper:
                 self.report_start(task, "its window ended before its session read the task" +
                                   (f" (its runner said: {seen})" if seen else ""))
             elif task not in self.look_sure():
-                self.end_older(task, extra.get("generation"), event_attempt(extra.get("attempt", 1)))
-                session = str(uuid.uuid4())     # a new id for every start, so a repeated start never reuses one
                 # an app-server task's runner reads the account's list itself at its start (screen_runner
                 # default_model), which is fresher than this helper's reading of up to six hours
-                runner = app_server_task(self.conf, needs)
+                runner, sealed = app_server_task(self.conf, needs), extra.get("shell_off")
+                sealed = closed_start(self.conf, sealed) if isinstance(sealed, dict) or shell_off(self.conf) else None
+                runs = sealed[0] if sealed else APP_SERVER_RUNTIME if runner else self.conf.get("runtime")
+                self.sign_in_waits(task, runs)
+                self.end_older(task, extra.get("generation"), event_attempt(extra.get("attempt", 1)))
+                session = str(uuid.uuid4())     # a new id for every start, so a repeated start never reuses one
 
                 def command():          # sync_checkout takes KIT_LOCK itself; team.json reads need none (F4)
                     klock = getattr(self, "kit_lock", None)
@@ -15365,7 +15446,7 @@ class Helper:
                         elif browser and self.__dict__.get("browser_kept") != task:
                             self.browser_close()
                         raise
-                command._syncs_kit = True
+                command._syncs_kit, command._runs = True, runs
                 btlock = getattr(self, "browser_task_lock", None) if linux_browser(needs) else None
                 with btlock if btlock is not None else contextlib.nullcontext():
                     self.start(task, command, extra.get("attempt",1), extra.get("generation",""), session, needs=needs,
@@ -15691,12 +15772,17 @@ class Helper:
                 return report("failed", detail=str(e))
             label = LOGIN_LABELS.get(runtime, runtime)
 
-            def done():
+            def done(made=True):
+                if made and runtime == "claude":            # the owner chose this account, so the sessions that waited
+                    self.end_hold()                         # for another one go on (Renewal.other_account)
                 self.account_changed()
                 if runtime == self.conf.get("runtime"):     # a session of another provider sits at no sign-in screen
                     self.restart_after_login()
+                account = self.login_account(runtime, program)
                 self.send_status()          # the machine's status first, then the end of the sign-in
-                report("done", detail=f"{label} is signed in on this machine.")
+                named = not account or account["verified"]
+                report("done", detail=f"{label} is signed in on this machine." + (
+                    "" if named else " It did not say with which account."), **({"account": account} if account else {}))
                 with contextlib.suppress(Exception):        # the model options follow the account, in a second
                     self.lifecycle.read_models(force=True)  # report that nothing waits for
                     self.lifecycle.report_soon()
@@ -15708,14 +15794,22 @@ class Helper:
             # provider's step a second time. The account is asked once before anything starts (sign_in_works). The
             # owner's "Use another account" is not asked (`replace`, and `another` where the hub's reading said
             # signed out): a new sign-in is what that asks for, also while the one that the machine keeps works.
-            if not (extra.get("replace") or extra.get("another")) and self.sign_in_works(runtime):
+            # **While sessions wait for the right account, the one that works is the wrong one** (waits_for_account):
+            # "signed in already" would leave them waiting. The owner signs in again, and its end ends the hold.
+            held = runtime == "claude" and waits_for_account(self)
+            if not (extra.get("replace") or extra.get("another") or held) and self.sign_in_works(runtime):
                 self.say(f"sign-in L-{lid}: {label} is signed in already, so nothing started")
-                return done()
+                return done(made=False)
+
+            def signed_out():       # in a hold only by the runtime's clear word: no answer can hide the wrong account
+                return self.signed_in_reading(runtime) is False if held else not self.signed_in(runtime)
+
             # **The first half of a different account.** No provider starts a second sign-in while one is live, so
             # the owner's "Use another account" signs this runtime out first, in the same job and the same window
             # session. Nothing of the old credential is read here: the runtime's own sign-out removes it, and this
-            # only waits for the runtime to say it is gone.
-            if extra.get("replace") and self.signed_in(runtime):
+            # only waits for the runtime to say it is gone. In a hold too: with the wrong account still signed in, each
+            # look below would say "signed in" before the owner did anything, and the sessions would go on with it.
+            if (extra.get("replace") or held) and not signed_out():
                 try:
                     out_command = runtime_logout_command(runtime, program)
                 except Refused as e:
@@ -15724,16 +15818,20 @@ class Helper:
                 ensure_session(session)
                 start_window(session, "logout", out_command)
                 deadline = time.monotonic() + LOGOUT_WAIT
-                while time.monotonic() < deadline and self.signed_in(runtime):
+                while time.monotonic() < deadline and not signed_out():
                     time.sleep(3)
                 tmux("kill-session", "-t", f"={session}:")
-                if self.signed_in(runtime):
+                if not signed_out():
                     return report("failed", detail=f"{label} did not sign out on this machine, so its account was "
                                                    f"not changed. Sign out there yourself, then sign in.")
+                if held:    # the account that appears from here on is the owner's choice, also when this helper dies
+                    with contextlib.suppress(OSError):          # before done(): the next one ends the hold (hold_look)
+                        hold_change(chosen=True)
                 # The reading that says it is signed out goes first: one taken during the sign-out, still signed in,
                 # can then never arrive after `starting` and close the new sign-in (end_signed_in_waits).
                 self.send_status()
-                report("starting", detail=f"{label} is signed out. The sign-in starts now.")
+                if extra.get("replace"):        # the hub takes this word only from a job that it sent as `replace`
+                    report("starting", detail=f"{label} is signed out. The sign-in starts now.")
             # **The runtime's own first screen, and after the sign-out, not before it.** Signing Claude Code out
             # does not leave it signed out and ready: it puts its whole first run back, so the answers written
             # before the sign-out go with the account and the sign-in opens behind a theme picker. This call is
@@ -16336,6 +16434,34 @@ class Helper:
         collector = getattr(self, "collector", None)
         return collector is not None and collector.sign_in_ended(runtime) is True
 
+    def login_account(self, runtime, program):
+        """The account of an ordinary sign-in that ended, for its report: {"email", "verified"}, or None for a runtime
+        whose status command names none (Codex). L-103, 28 December 2026: a sign-in ended "done" with no account, and
+        the hub kept an empty one. An answer without a valid email is asked for again, and then said as it is."""
+        if runtime != "claude":
+            return None
+        for left in range(LOGIN_ACCOUNT_READS - 1, -1, -1):
+            with contextlib.suppress(Exception):
+                account = lifecycle.claude_account(self.lifecycle.run, program)
+                if account:
+                    return {"email": account["email"], "verified": True}
+            if left:
+                time.sleep(2)
+        return {"email": None, "verified": False}
+
+    def end_hold(self):
+        """After an ordinary sign-in of Claude that ended done: a hold ends on the account that the owner chose, read
+        first. Without an answer the hold stands, and its watch reads on (hold_look)."""
+        hold = held_sign_in()
+        if hold is None:
+            return
+        try:
+            hold_change(chosen=True)
+            if not hold.get("open") and claude_account_now()["email"] and release_hold() is not None:
+                self.say("sign-in: the held sessions go on with the account of this sign-in")
+        except Exception as e:
+            self.say(f"sign-in: the hold did not end yet ({type(e).__name__})")
+
     def login_program(self, runtime):
         """The program that the owner's sign-in and sign-out of this runtime run on this machine, or None when it
         has none: for Codex of an agent on another provider with a screen runtime here, the ChatGPT app's own copy,
@@ -16461,7 +16587,7 @@ class Helper:
 
     def signin_thread(self, extra):
         try:
-            self.runtime_login(extra)
+            Renewal(self, extra).run() if extra.get("renew") else self.runtime_login(extra)
         finally:
             with self.outside_lock:
                 self.logins.discard(extra.get("login"))
@@ -21435,6 +21561,7 @@ def cmd_run(args):
                           screen_command=screen_program(conf), local=local_model(conf, TEAM.get("accounts")),
                           previous=next(iter(conf.get("runtime_policies") or {}), None))   # owner feature runtime_switch
     h.collector = collector         # a sign-in on this machine makes it read the account again (account_changed)
+    collector.sign_in = sign_in_gate            # its reading of Claude's limits
     threading.Thread(target=collector.run, name="usage-collector", daemon=True).start()
     h.lifecycle = Lifecycle(KIT, agent, conf, h.post_status, locked_held=h.locked_held, features=helper_features(),
                             busy=h.update_busy,     # plan P0: running turns, not open task windows
@@ -21446,6 +21573,7 @@ def cmd_run(args):
                             read_key=lambda: account_key(agent, conf),    # the key of a model account, for its check
                             places=lambda: h.browser_places,    # D6: its server's browser places, by the hub
                             ended=collector.sign_in_ended,      # a sign-in that the provider ended is none
+                            held=lambda: held_sign_in() is not None,    # its sessions wait for the right account
                             restart=h.start_again,
                             hub=HUB, kit_lock=h.kit_lock)       # serialize checkout take() with send_outputs
     collector.over_changed = h.lifecycle.report_soon    # and the account read's new word on it is reported at once
@@ -21457,6 +21585,7 @@ def cmd_run(args):
         # and the branches of origin that their worktrees track, which moved past them (Helper.upstream_round)
         threading.Thread(target=h.watch_upstream, name="github-upstream", daemon=True).start()
     h.keep_mints_running()  # the minted tokens of its task windows, on every helper that mints (Helper.renew_mints)
+    keep_sign_in(h)         # the sessions that wait for the right account, and a renewal that the last run had open
     h.start_workers()
     while True:
         try:
@@ -21561,7 +21690,7 @@ def cmd_start(args):
         die("only the manager has a standing session; worker sessions start with their tasks")
     session = f"fleet-{agent}"
     try:
-        with manager_start_lock(agent):
+        with sign_in_gate(conf.get("runtime") == "claude"), manager_start_lock(agent):
             ensure_session(session)
             if "manager" in windows(session, checked=True):
                 print("the manager session is already running")
@@ -21592,6 +21721,9 @@ def cmd_start(args):
                 die(f"tmux did not start the manager window ({(e.stderr or '').strip() or e.returncode}). Look with: "
                     f"tmux list-windows -t {session}; then run this command again")
             print(f"started the manager session{f' ({note})' if note else ''}. Watch it with: tmux attach -t {session}")
+    except SignInWaits:
+        die("the Claude sign-in of this machine waits for the right account, so nothing was started; the helper starts "
+            "the session when it is signed in")
     except Refused as e:
         die(str(e))
 
@@ -22389,6 +22521,7 @@ LOGIN_DONE_WAIT = 900                       # seconds for the runtime to report 
                                             # as the hub keeps the sign-in open (hub.LOGIN_LIFE), because the
                                             # owner is in a browser and three minutes called a real sign-in
                                             # failed. The hub ends it the moment this machine reports it.
+LOGIN_ACCOUNT_READS = 3                     # readings of the account that an ordinary sign-in made (login_account)
 LOGIN_LIFE = 900                            # seconds the hub keeps a sign-in open after its last step
                                             # (hub.LOGIN_LIFE): a report it did not answer goes again for so long
 # The sign-in a runtime's entry describes (lifecycle.RUNTIMES "sign_in"): the provider's own link as it is read
@@ -22951,6 +23084,1148 @@ def cmd_leakcheck(args):
     if not hits and not hub_hits:
         print("  0 places hold the login. PASS")
     sys.exit(1 if hits or hub_hits else 0)
+
+
+# ---------------------------------------------------------------- a Claude sign-in is renewed during work (signin_renew)
+#
+# Claude Code's own renewal is a new sign-in while it is signed in (code.claude.com/docs/en/authentication). The owner
+# approves it on Claude's page and no session ends: no sign-out, no restart, and no wait for agents that work. The
+# order of this job is the point of it: who is signed in, can it save, the owner's approval, the pause, the code, who
+# is signed in now, the sessions go on, a later end, a fresh request (Renewal.give, Renewal.prove). Fleet reads no
+# token: it reads what `claude auth status` says. The link is in one file of this folder only while the job waits for
+# the approval, so that a restarted helper goes on with it, and the code and its state are in memory only.
+RENEW_LINK_GAP = 10         # seconds for the link with the localhost return, once the other link is on the screen
+RENEW_LOCK_WAIT = 45        # seconds for another renewal, or one reading of a hold (hold_look), to end
+RENEW_START_WAIT = 60       # seconds for what began before the pause: a session's start, a reading of the limits
+RENEW_STOP_WAIT = 2         # seconds for each running Claude Code to stand still
+RENEW_SAVE_WAIT = 10        # seconds for Claude Code to exchange the code, to save and to end: 0.3 s as a rule
+RENEW_READ_GAPS = (1, 5, 10)            # seconds between the first readings of who is signed in
+RENEW_PAUSE_READ = 10       # seconds between two readings while the sessions wait for an answer
+RENEW_UNREAD_MOST = 1800    # seconds without an answer after which the renewal ends; the hold goes on reading
+RENEW_TELL = 200            # seconds: the hub hears again that the account cannot be read (it asks after 300)
+RENEW_REQUEST_GAP = 10      # seconds before the fresh request is tried once more
+RENEW_STATUS_WAIT = 30      # seconds for one `claude auth status`
+RENEW_REQUEST_WAIT = 120    # seconds for the one fresh request
+RENEW_LIMIT_ELSE = 3600     # seconds to the next check at a usage limit that names no reset
+RENEW_LIMIT_MOST = 7 * 86400 + 3600     # the hub takes a check at most 8 days ahead
+RENEW_ROOM = 256 * 1024     # bytes that the config folder must take before a renewal starts
+RENEW_HOLD_LOOK = 3         # seconds between two looks at a hold (hold_watch)
+RENEW_HOLD_READ = 60        # seconds between two readings while another account is known to be signed in
+RENEW_PATHS = ("/cai/oauth/authorize", "/oauth/authorize")      # the pages of Claude Code's own sign-in link
+RENEW_RETURN = re.compile(r"http://localhost:([1-9][0-9]{3,4})/callback")
+RENEW_PART = re.compile(r"[!\"$-~]{1,2048}")        # a code or a state: printable ASCII, no space and no `#`
+# the first word of a running Claude Code: its own name, a version of its installer, and the kept program of a closed
+# session (closed_program: ~/.fleet/runtimes/claude-<version>), by name and in any home
+CLAUDE_PROGRAM = re.compile(r"(?:^|/)claude(?:-[0-9][^/]*)?$|/claude/versions/[^/]+$")
+# Python that runs the runner's file ("Python" on a Mac), also with a space in a path, and the shell of a new window whose
+# command does: a session that shows no Claude Code yet
+CLAUDE_RUNNER = re.compile(r"[Pp]ython[0-9.]*['\"]?(?: -\S+)* ['\"]?(?:\S.*/)?claude_runner\.py['\"]?(?:\s|$)")
+# the same for each runner, with Python's own words before it (locked_runner_command) and, after its file, the folder of
+# its window (runner_words), which each start of a helper gives it: an editor or a script that gets the file is none
+FLEET_RUNNER = re.compile(r"[Pp]ython[\w.-]*['\"]?(?: -\S+)* ['\"]?(?:\S.*/)?(?:" +
+                          "|".join(map(re.escape, RUNNER_SCRIPTS)) + r")['\"]?\s(?:[\s\S]*\s)?--runner-dir\s")
+UNKNOWN_STATE = "?"         # the state of a process that the machine did not name just now (process_marks)
+
+
+class RenewalFailed(Exception):
+    """A renewal ended without its proof. reason: the hub's word for it; the text is for the owner."""
+
+    def __init__(self, reason, words, **fields):
+        super().__init__(words)
+        self.reason, self.fields = reason, fields
+
+
+class RenewalOver(Exception):
+    """The hub ended this renewal, or it was away until its end: there is nobody to report to."""
+
+
+def renew_folder():
+    """Where the renewals of this OS user work: closed to a session in a Mac's box (MAC_SECRET_FOLDERS)."""
+    return os.path.join(HOME, "signin-renew")
+
+
+def renew_write(path, text):
+    """Replace a file of a renewal as a whole, readable by this user only."""
+    part = f"{path}.{os.getpid()}.{threading.get_ident()}"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(part)
+    write_private(part, text)
+    os.replace(part, path)
+
+
+def renew_sync(fd):
+    """A file's bytes on the disk itself. On a Mac fsync stops at the drive's cache: F_FULLFSYNC there, and fsync
+    where the file system does not take that."""
+    full = getattr(fcntl, "F_FULLFSYNC", None)
+    if full is not None:
+        try:
+            fcntl.fcntl(fd, full)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
+
+
+def on_the_disk(path):
+    """Wait until a new file and its name are on the disk: they are there also after a power cut."""
+    for name in (path, os.path.dirname(path)):
+        fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            renew_sync(fd)
+        finally:
+            os.close(fd)
+
+
+def renew_read(path):
+    """The map in a file of a renewal, or None."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            kept = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return kept if isinstance(kept, dict) else None
+
+
+@contextlib.contextmanager
+def renew_lock(name, wait, shared=False):
+    """One lock of this OS user for all its helpers. Raises TimeoutError when another one keeps it for `wait`."""
+    os.makedirs(renew_folder(), mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(renew_folder(), name), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        until = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    raise TimeoutError(name) from None
+            time.sleep(0.1)
+        yield
+    finally:
+        os.close(fd)
+
+
+def same_account(one, other):
+    """Whether two accounts have the same email and organization. An unknown one is never the same."""
+    return bool(one and other and one.get("email") and one.get("org") and
+                str(one["email"]).casefold() == str(other.get("email") or "").casefold() and
+                str(one["org"]).lower() == str(other.get("org") or "").lower())
+
+
+# **No Claude Code of Fleet goes on under an account that was not read** (the manager, 28 December 2026). The link names
+# the organization to Claude's page and nothing else checks it: Claude Code 2.1.352 saved an answer for another
+# organization and said "Login successful" (probe of 28 December 2026, forceLoginOrgUUID in --settings). So the running
+# sessions of this OS user are paused (SIGSTOP) before the code goes in, and go on when a reading found the right
+# account: one to two seconds as a rule. With another account, with none and without an answer they stay paused and no
+# session starts, until the right account is back or the owner chooses the new one with an ordinary sign-in. No clock
+# ends it. The pause is a file, written first, so the helper that starts next goes on with it, and each helper of this OS
+# user keeps it (hold_watch), whatever its agent's runtime is: a closed session runs Claude Code also for an agent on
+# another one (closed_start). Only Claude Code below a runner of Fleet is paused: a person's own terminal is theirs.
+def hold_file():
+    return os.path.join(renew_folder(), "hold")
+
+
+def left_file():
+    """{"programs": [[pid, start], ...]}: the paused programs that the end of a hold did not see going on
+    (continue_all)."""
+    return os.path.join(renew_folder(), "left")
+
+
+def held_sign_in():
+    """The pause or hold of this OS user's Claude sign-in, or None: {"login", "agent", "expect", "ends_before", "since",
+    "programs": [[pid, start], ...], "open": the tmux session of a sign-in program that can still save, "found": the
+    other account that was read, "chosen": an ordinary sign-in ended since, or it signed the wrong account out}. A file
+    that cannot be read still holds."""
+    if not os.path.lexists(hold_file()):
+        return None
+    return renew_read(hold_file()) or {}
+
+
+@contextlib.contextmanager
+def sign_in_gate(claude=True):
+    """What uses this OS user's Claude sign-in begins inside this: a session's start with all that it reads for it (on a
+    Mac also the token of its box, mac_sign_in), and the reading of the account's limits. Raises SignInWaits while a
+    pause or a hold stands. A renewal writes its record first and then waits for what began before (Renewal.pause), so
+    nothing begins unseen. claude: False for a start that runs no Claude Code (runs_claude): nothing here stops it."""
+    if not claude:
+        yield
+        return
+    with renew_lock("starts", RENEW_LOCK_WAIT, shared=True):
+        if held_sign_in() is not None:
+            raise SignInWaits()
+        yield
+
+
+def runner_rests(pid, args):
+    """Whether this runner of Claude Code says that no start of it is under way (Runner.start_again: "starts" in its
+    state). It then looks at the hold before the next one. A runner of an older version does not say it."""
+    found = re.search(r" --runner-dir " + re.escape(os.path.join(HOME, "runners")) + r"/([^/\s]+)/([^/\s]+)", args)
+    state = found and runner_io.read_state(runner_folder(*found.groups())) or {}
+    return state.get("pid") == pid and state.get("starts") is False
+
+
+def every_process():
+    """The rows of process_table, only when none can be missing from them (Rows.unsure), else Silent: a program that is
+    not seen is not paused. With those whose environment this user may not read (Rows.hidden)."""
+    rows = process_table("", "")
+    if getattr(rows, "unsure", None):
+        raise Silent(rows.unsure)
+    return [*rows, *getattr(rows, "hidden", ())]
+
+
+def claude_programs():
+    """(the PIDs of each Claude Code below a runner of Fleet, whether a runner that can start one shows none yet).
+    (None, True) when the machine did not list them all. Below each kind of runner: a session on another runtime
+    can start Claude Code as its own command. A command of a session that names the runner's file is no runner, and an
+    editor that has it open starts no session."""
+    def look():
+        rows = every_process()
+        claude = {pid for pid, _, args, _ in rows if CLAUDE_PROGRAM.search((args.split() or [""])[0])}
+        inside = set().union(*(descendants(rows, pid) for pid in claude))
+        return claude, {pid: (args, descendants(rows, pid)) for pid, _, args, _ in rows
+                        if FLEET_RUNNER.search(args) and pid not in inside}
+    try:
+        claude, below = look()
+        rest = {pid for pid, (args, kids) in below.items() if not kids and runner_rests(pid, args)}
+        if rest:                # listed again after their word: a program that started just before it is there now
+            claude, below = look()
+    except Silent:
+        return None, True
+    return (sorted(set().union(*(kids for _, kids in below.values())) & claude),
+            any(CLAUDE_RUNNER.search(args) and not kids & claude and (kids or pid not in rest)
+                and not kids & below.keys()     # the shell of a window whose runner is there: that one says it
+                for pid, (args, kids) in below.items()))
+
+
+def process_marks(pids):
+    """{pid: (the letter of its state, its start)}: the start tells a process from a later one with the same PID. One
+    that is not in it has ended. One that the machine did not name just now is (UNKNOWN_STATE, None): it may run, and
+    it may stand still."""
+    marks = {}
+    if os.path.isdir(PROC):
+        for pid in pids:
+            try:
+                with open(os.path.join(PROC, str(pid), "stat"), "rb") as f:
+                    fields = f.read().decode("utf-8", "replace").rsplit(")", 1)[1].split()
+                marks[pid] = (fields[0], fields[19])
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+            except (OSError, IndexError):
+                marks[pid] = (UNKNOWN_STATE, None)
+    elif pids:
+        me, said = os.getpid(), ""      # an answer names this process too; UTC: `lstart` is in the machine's time zone
+        for _ in range(3):
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                said = subprocess.run(["ps", "-o", "pid=,stat=,lstart=", "-p", ",".join(map(str, {*pids, me}))],
+                                      capture_output=True, text=True, timeout=PS_TIMEOUT,
+                                      env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout
+            for pid, stat, *start in map(str.split, said.splitlines()):
+                marks[int(pid)] = (stat[:1], " ".join(start))
+            if me in marks:
+                break
+            time.sleep(0.1)
+        else:
+            marks = dict.fromkeys(pids, (UNKNOWN_STATE, None))
+        marks = {pid: marks[pid] for pid in pids if pid in marks}
+    return {pid: mark for pid, mark in marks.items() if mark[0] != "Z"}
+
+
+def as_programs(marks):
+    """The processes of process_marks as [[pid, start], ...], without those that it could not read."""
+    return [[pid, start] for pid, (_, start) in marks.items() if start]
+
+
+def signal_marked(programs, sign):
+    """Signal each of [[pid, start], ...] that is still that process. Those that got it."""
+    marks, got = process_marks([pid for pid, _ in programs]), []
+    for pid, start in programs:
+        if start and marks.get(pid, ("", None))[1] == start:
+            with contextlib.suppress(OSError):
+                os.kill(pid, sign)
+                got.append([pid, start])
+    return got
+
+
+def continue_all(programs, wait):
+    """SIGCONT to each of [[pid, start], ...], until it got one and does not stand still after it, or has ended. Those
+    of which neither was seen in `wait` seconds, after one try at least."""
+    until, got, tried = time.monotonic() + wait, [], False
+    while True:
+        marks = process_marks([pid for pid, _ in programs])
+        programs = [[pid, start] for pid, start in programs if marks.get(pid, ("", ""))[1] in (start, None)
+                    and ([pid, start] not in got or marks[pid][0] in ("T", UNKNOWN_STATE))]
+        if not programs or tried and time.monotonic() >= until:
+            return programs
+        got, tried = got + signal_marked(programs, signal.SIGCONT), True
+        time.sleep(0.02)
+
+
+def marked(hold):
+    """The programs in a record, as [[pid, start], ...]."""
+    kept = hold.get("programs") if isinstance(hold.get("programs"), list) else []
+    return [p for p in kept if isinstance(p, list) and len(p) == 2 and isinstance(p[0], int) and p[0] > 1]
+
+
+def hold_change(begin=False, **fields):
+    """Change fields of the record that stands. begin: write one when none stands, and have it on the disk, because the
+    new sign-in is saved next: a machine that lost its power then still knows that nobody read the account."""
+    with renew_lock("hold.lock", RENEW_LOCK_WAIT):
+        kept = held_sign_in()
+        if kept is not None or begin:
+            renew_write(hold_file(), json.dumps(dict(kept or {}, **fields)))
+        if begin:
+            on_the_disk(hold_file())
+
+
+def hold_round():
+    """Pause each running Claude Code of Fleet while a record stands, each one written down first. (how many did not
+    stand still at this look, whether a runner shows no Claude Code yet)."""
+    with renew_lock("hold.lock", RENEW_LOCK_WAIT):
+        kept = held_sign_in()
+        if kept is None:
+            return 0, False
+        pids, starting = claude_programs()
+        if pids is None:
+            return 1, True
+        marks, known = process_marks(pids), marked(kept)
+        moving = [[pid, start] for pid, (state, start) in marks.items() if state != "T"]
+        new = [p for p in as_programs(marks) if p not in known]
+        if new:
+            renew_write(hold_file(), json.dumps(dict(kept, programs=known + new)))
+        signal_marked(moving, signal.SIGSTOP)
+        return len(moving), starting
+
+
+def release_hold():
+    """End the pause or hold, after a reading of the account: each paused program goes on where it was. How many; None
+    when no hold ended (yet). The file goes last, so a helper that stops in between leaves a hold that the next one
+    ends. **No program is left standing:** one that was not seen going on is written down first, and each helper's watch
+    tries it again (let_rest_go). It holds nobody else: the account is the right one."""
+    if held_sign_in() is None:
+        return None
+    with renew_lock("hold.lock", RENEW_LOCK_WAIT):
+        kept = held_sign_in()
+        if kept is None:
+            return None
+        programs = marked(kept)
+        if not programs:                # none was paused, or a record that could not be read
+            pids = claude_programs()[0]
+            marks = process_marks(pids or [])
+            programs = as_programs(marks)
+            if pids is None or len(programs) < len(marks):      # nobody knows now whom to let go: the hold stays, and
+                if not kept.get("expect"):      # its watch ends it. Without a name in it, the account of now is right
+                    renew_write(hold_file(), json.dumps(dict(kept, chosen=True)))
+                return None
+        left = continue_all(programs, RENEW_STOP_WAIT)
+        if left:
+            before = [p for p in marked(renew_read(left_file()) or {}) if p not in left]
+            renew_write(left_file(), json.dumps({"programs": before + left}))
+        os.unlink(hold_file())
+    return len(programs)
+
+
+def let_rest_go():
+    """The programs that the end of a hold did not see going on, once more. A new hold comes first: it paused them too,
+    and wrote them down. One helper at a time, and none waits for another."""
+    if not os.path.lexists(left_file()):
+        return
+    with contextlib.suppress(TimeoutError), renew_lock("hold.lock", 0):
+        if held_sign_in() is None and os.path.lexists(left_file()):
+            left = continue_all(marked(renew_read(left_file()) or {}), 0)
+            if left:
+                renew_write(left_file(), json.dumps({"programs": left}))
+            else:
+                os.unlink(left_file())
+
+
+def hold_look(helper, read=None):
+    """One reading for a hold that stands, when it is due, and its end when the right account is signed in, or after an
+    ordinary sign-in any account that was read. read: when the account was read last (time.monotonic()); returned
+    again. A renewal that runs reads by itself: its lock is free only without one. A sign-in program that its helper left
+    behind is ended first, so that nothing is saved after the reading."""
+    hold = held_sign_in()
+    if hold is None:
+        return None
+    gap = RENEW_HOLD_READ if hold.get("found") and not hold.get("chosen") else RENEW_PAUSE_READ
+    if read is not None and time.monotonic() - read < gap:
+        return read
+    try:
+        with renew_lock("lock", 0):
+            hold = held_sign_in()
+            if hold is None:
+                return None
+            if hold.get("open"):
+                if 0 <= time.time() - (hold.get("since") or 0) < RENEW_SAVE_WAIT:
+                    return read
+                end_sign_in_window(hold["open"])
+                hold_change(open=None)
+            now = claude_account_now()
+            if hold.get("chosen") and now["email"] or same_account(now, hold.get("expect")) and now["verified"]:
+                if release_hold() is not None:
+                    helper.say("sign-in: the held sessions go on, on the account " + (
+                        "that the owner chose" if hold.get("chosen") else "that they had"))
+            elif now["verified"]:
+                hold_change(found={"email": now["email"], "org": now["org"]})
+    except TimeoutError:
+        return read
+    return time.monotonic()
+
+
+def waits_for_account(helper):
+    """For an ordinary sign-in of Claude: whether sessions wait for the right account, after a reading. A renewal that
+    pauses them at this moment ends first."""
+    if held_sign_in() is None:
+        return False
+    with contextlib.suppress(TimeoutError), renew_lock("lock", RENEW_LOCK_WAIT):
+        pass
+    hold_look(helper)                   # the right account can be back: then the hold ends here
+    return held_sign_in() is not None
+
+
+def hold_watch(helper):
+    """Each helper keeps the pause and the hold of its OS user, also one that another helper made, and says in its
+    machine's reading when that begins to last and when it ends (signin_held). It goes by what the last reading said
+    (Lifecycle.said_held): the first one of a new helper can leave before the first look here, and any one can fall into
+    a pause of a second."""
+    read, told = None, False
+    while True:
+        gap = RENEW_HOLD_LOOK
+        try:
+            let_rest_go()
+            hold = held_sign_in()
+            age = abs(time.time() - (hold.get("since") or 0)) if hold else RENEW_SAVE_WAIT
+            if hold is not None and any(hold_round()) and age < 60:
+                gap = 0.2               # one that was starting shows its Claude Code any moment now
+            read = hold_look(helper, read)
+            stands = held_sign_in() is not None
+            said = getattr(getattr(helper, "lifecycle", None), "said_held", told)
+            if stands != said and (not stands or age >= RENEW_SAVE_WAIT):
+                told = stands
+                helper.send_status()
+        except Exception as e:          # the next look tries again: a hold is never left without its watch
+            helper.say(f"sign-in: the hold was not looked at ({type(e).__name__})")
+        time.sleep(gap)
+
+
+def end_sign_in_window(session, known=()):
+    """Take a sign-in window down, and be sure that its programs ended: one that stays could still save. known: programs
+    [[pid, start], ...] that belong to it. **One that stands still is killed first, and never let go on:** the owner's
+    browser can have returned to its listener meanwhile, and the end of a window sends SIGCONT to its programs."""
+    pane, programs = login_pane_pid(session), {pid: start for pid, start in known}
+    if pane:
+        with contextlib.suppress(Silent):
+            programs.update(as_programs(process_marks(sorted(descendants(process_table("", ""), pane) | {pane}))))
+    marks = process_marks(list(programs))
+    ours = [[pid, start] for pid, start in programs.items() if marks.get(pid, ("", None))[1] == start]
+    ours.sort(key=lambda p: p[0] == pane)       # the shell of the window last: its end lets the others go on
+    if any(marks[pid][0] == "T" for pid, _ in ours):
+        signal_marked(ours, signal.SIGKILL)
+    tmux("kill-session", "-t", f"={session}:")
+    end, killed = time.monotonic() + 3, False
+    while not all(process_gone(pid) for pid, _ in ours):
+        if time.monotonic() >= end:
+            if killed:
+                break
+            signal_marked(ours, signal.SIGKILL)
+            end, killed = time.monotonic() + 3, True
+        time.sleep(0.1)
+
+
+def listener_reached(port, run=subprocess.run):
+    """Whether a browser of this machine has reached the listener of a sign-in: a connection to 127.0.0.1:<port> stands,
+    or waits there to be taken. Read from the kernel; nothing connects."""
+    if sys.platform == "darwin":
+        r = run(["/usr/sbin/netstat", "-an", "-p", "tcp"], capture_output=True, text=True, timeout=10)
+        return any(len(w) > 5 and w[3] == f"127.0.0.1.{port}" and w[5] in ("ESTABLISHED", "CLOSE_WAIT")
+                   for w in map(str.split, r.stdout.splitlines()))
+    try:
+        with open(os.path.join(PROC, "net", "tcp"), encoding="ascii") as f:
+            rows = [line.split() for line in f.readlines()[1:]]
+    except OSError:
+        return False
+    return any(row[1] == f"0100007F:{port:04X}" and row[3] in ("01", "08") for row in rows)
+
+
+def renew_surroundings(browser=None, quiet=False):
+    """(environment, `env` of the settings) for a Claude Code program that a renewal runs outside every box. A session
+    can write an `env` map into ~/.claude.json, which steers that program (measured at 2.1.352: a BROWSER in it takes
+    the link), and the program's own --settings win over it. So the settings name each variable of that map again as
+    empty, with the variables that would take the place of the stored sign-in (an API key, a token, another provider or
+    address) and the protections of mac_renew_sign_in. The environment itself is a short list and never this process's
+    own. quiet: the fact's own variables for one request without other traffic."""
+    renew = runtime_fact("claude", "keychain_sign_in")["renew"]
+    try:
+        who = pwd.getpwuid(os.getuid())
+        home, user = who.pw_dir, who.pw_name
+    except KeyError:
+        home, user = "", ""
+    given = {name: os.environ.get(name, "") for name in MAC_RENEW_NETWORK}
+    given.update(HOME=os.environ.get("HOME") or home, SHELL=os.environ.get("SHELL") or "/bin/sh",
+                 USER=os.environ.get("USER") or user, PATH=os.environ.get("PATH") or os.defpath,
+                 CLAUDE_CONFIG_DIR=os.environ.get("CLAUDE_CONFIG_DIR", ""), DISABLE_AUTOUPDATER="1")
+    given.update(renew["env"] if quiet else {})
+    if browser:
+        given["BROWSER"] = browser
+    env = dict({name: value for name, value in given.items() if value}, LANG=os.environ.get("LANG") or "C.UTF-8")
+    blank = (renew["base_env"], *renew["unset"], *MAC_RENEW_UNSET,
+             *_claude_json_env_keys(given["HOME"], given["CLAUDE_CONFIG_DIR"],
+                                    config_dir=given["CLAUDE_CONFIG_DIR"] or os.path.join(given["HOME"], ".claude")))
+    for name in blank:
+        given.setdefault(name, "")
+    return env, given
+
+
+def claude_config_folder():
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+
+
+def claude_run(words, wait, settings=None, quiet=False):
+    """One run of this machine's Claude Code outside every box, in an empty folder, with no settings but ours:
+    (exit code, output). (None, "") when it did not run or did not end."""
+    program = lifecycle.exe("claude")
+    if not program:
+        return None, ""
+    env, given = renew_surroundings(quiet=quiet)
+    with tempfile.TemporaryDirectory(prefix="fleet-renew-") as empty:
+        try:
+            r = subprocess.run([program, "--setting-sources", "", "--settings",
+                                json.dumps(dict(settings or {}, env=given)), *words], cwd=empty, env=env,
+                               capture_output=True, text=True, errors="replace", timeout=wait,
+                               stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return None, ""
+    return r.returncode, r.stdout
+
+
+def claude_account_now():
+    """Who is signed in to Claude Code on this machine, by its own status command, no model turn: {"signed_in" (None:
+    no answer), "email", "org", "ends", "verified"}. verified: a stored Claude sign-in that names both its email and
+    its organization; an API key or a token of the environment is none."""
+    from usage import safe_email        # usage imports lifecycle; as lifecycle.claude_account does
+    _, out = claude_run(["auth", "status"], RENEW_STATUS_WAIT)
+    try:
+        said = json.loads(out)
+    except ValueError:
+        said = None
+    now = {"signed_in": None, "email": None, "org": None, "ends": None, "verified": False}
+    if not isinstance(said, dict) or not isinstance(said.get("loggedIn"), bool):
+        return now
+    now["signed_in"] = said["loggedIn"]
+    if now["signed_in"]:
+        now.update(email=safe_email(said.get("email")), org=lifecycle.org_id(said.get("orgId")),
+                   ends=lifecycle.signin_ends(said.get("loginExpiresAt")))
+        now["verified"] = said.get("authMethod") == "claude.ai" and bool(now["email"] and now["org"])
+    return now
+
+
+def claude_request_now(org):
+    """One fresh request of a new Claude Code process on the stored sign-in only: ("ok", None), ("limited", the time of
+    the reset or None) or ("failed", None). No tool, no record, one turn of the smallest model. An answer that an API
+    key gave is none (`apiKeySource`)."""
+    renew = runtime_fact("claude", "keychain_sign_in")["renew"]
+    code, out = claude_run(["--model", "haiku", "--output-format", "stream-json", "--verbose",
+                            *(w for i, w in enumerate(renew["words"]) if i > 1)], RENEW_REQUEST_WAIT,
+                           {"forceLoginMethod": "claudeai", "forceLoginOrgUUID": org}, quiet=True)
+    source, reset, limited, result = "none", None, False, {}
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            source = event.get("apiKeySource") or "none"
+        elif event.get("type") == "rate_limit_event" and isinstance(event.get("rate_limit_info"), dict):
+            info = event["rate_limit_info"]
+            if info.get("status") == "rejected":
+                limited, at = True, info.get("resetsAt")
+                reset = int(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else reset
+        elif event.get("type") == "result":
+            result = event
+    if source != "none":
+        return "failed", None
+    if code == 0 and result.get("subtype") == "success" and result.get("is_error") is False:
+        return "ok", None
+    return ("limited", reset) if limited or result.get("api_error_status") == 429 else ("failed", None)
+
+
+def renew_link(url, org, back):
+    """What a renewal reads from one of the two links of Claude Code: {"url", "state", "port"}, or None for a link of
+    another form. Host and page are Claude's own, the link is bound to the organization `org`, and it returns to one
+    place only: with back, Claude Code's own listener on this machine (its port), else a page of Claude that shows the
+    code."""
+    if not sign_in_link_ok("claude", url):
+        return None
+    parts = urllib.parse.urlsplit(url)
+    try:
+        asked = urllib.parse.parse_qs(parts.query, keep_blank_values=True, max_num_fields=40)
+    except ValueError:
+        return None
+    one = {name: values[0] for name, values in asked.items() if len(values) == 1}
+    to, state, port = one.get("redirect_uri", ""), one.get("state", ""), None
+    if parts.path not in RENEW_PATHS or parts.fragment or not RENEW_PART.fullmatch(state) or \
+            one.get("orgUUID", "").lower() != org:
+        return None
+    if back:
+        found = RENEW_RETURN.fullmatch(to)
+        port = int(found[1]) if found else 0
+        if not 1024 <= port <= 65535:
+            return None
+    elif not sign_in_link_ok("claude", to):
+        return None
+    return {"url": url, "state": state, "port": port}
+
+
+class Renewal:
+    """One renewal of this OS user's Claude sign-in, for the hub's login event with `renew` (Helper.signin_thread). Its
+    record is a file, so a restarted helper goes on with the same window and the same link (resume_renewals)."""
+
+    def __init__(self, helper, extra):
+        self.helper, self.lid = helper, extra.get("login")
+        expect = extra.get("expect") if isinstance(extra.get("expect"), dict) else {}
+        self.expect = {"email": expect.get("email"), "org": lifecycle.org_id(expect.get("org"))}
+        self.asked = extra
+        self.session = LOGIN_SESSION % helper.agent
+        self.folder = os.path.join(renew_folder(), str(int(self.lid)))
+        self.record = renew_read(self.file("record")) or {}
+        self.gave = self.record.get("phase") == "saving"        # a code of this renewal can have reached Claude Code
+        self.paused, self.waited = None, False  # waited: the hub heard that the sessions wait for a reading (account)
+        self.opened = self.let_go = False       # let_go: this process let Claude Code's sign-in go on with the approval
+
+    def file(self, name):
+        return os.path.join(self.folder, name)
+
+    def say(self, text):
+        self.helper.say(f"sign-in L-{self.lid}: {text}")
+
+    # ---- the hub
+
+    def report(self, state, wait=LOGIN_LIFE, **fields):
+        """One report; the same one goes again while the hub is away, for `wait` seconds. True when the hub took it."""
+        code, data = self.helper.login_call(self.lid, "POST", f"/helper/login/{self.helper.agent}/{self.lid}",
+                                            dict({"state": state}, **fields), until=time.monotonic() + wait)
+        if code != 200:
+            self.say(f"the hub did not take \"{state}\" ({code})")
+        return code == 200
+
+    def run(self):
+        self.say("a renewal of the Claude sign-in, while its sessions work")
+        try:
+            with renew_lock("lock", RENEW_LOCK_WAIT):
+                failed = over = None
+                try:
+                    self.renew()
+                except RenewalFailed as e:
+                    failed = e
+                except RenewalOver as e:
+                    over = e
+                except Refused as e:        # ~/.claude.json could not be read safely (_claude_json_env_keys)
+                    failed = RenewalFailed("not_known" if self.gave else "refused", str(e))
+                except Exception as e:      # never pass the detail on: it could hold the link or the code
+                    self.say(f"the helper hit an error ({type(e).__name__})")
+                    failed = RenewalFailed("not_known", "This machine hit an error during the renewal.")
+                self.close()                # first of all: no approval reaches a renewal that ended
+                shutil.rmtree(self.folder, ignore_errors=True)
+                self.settle()
+                if over:
+                    self.say(f"it ended: {over}")
+                    self.helper.send_status()
+                if failed:
+                    self.fail(failed)
+        except TimeoutError:
+            self.fail(RenewalFailed("refused", "Another renewal of this sign-in runs on this machine now. Nothing "
+                                               "changed. Try again in a minute."))
+
+    def settle(self):
+        """However it ended: a pause that still stands ends here when the right account is signed in. Else hold_watch
+        reads on, also where a sign-in program of another agent can still save: it ends that first."""
+        hold = held_sign_in()
+        if hold is None or hold.get("open") not in (None, self.session):
+            return
+        try:
+            hold_change(open=None)
+            now = claude_account_now()
+            if now["verified"] and same_account(now, hold.get("expect")) and release_hold() is not None:
+                self.say("the paused sessions go on")
+        except OSError as e:
+            self.say(f"the pause did not end yet ({type(e).__name__})")
+
+    def fail(self, e):
+        """Say how it ended, with what is true now: is anybody signed in, and is the work held. While it is held, the
+        hub hears that first and reads the machine after it (signin_held)."""
+        signed_in, held = e.fields.pop("signed_in", None), held_sign_in() is not None
+        if signed_in is None:
+            signed_in = claude_account_now()["signed_in"]
+        self.say(f"it ended: {e.reason}" + ("; the sessions of this sign-in wait" if held else ""))
+        if not held:
+            self.helper.send_status()
+        more = " The agents of this sign-in wait for the right account." if held and e.reason == "refused" else ""
+        self.report("failed", detail=str(e)[:440] + more, reason=e.reason, held=held, timed_out=e.reason == "timed_out",
+                    **({} if signed_in is None else {"signed_in": signed_in}), **e.fields)
+        if held:
+            self.helper.send_status()
+
+    # ---- the steps
+
+    def only_ours(self, reason="refused"):
+        """Sessions that wait for one account go on with that one, or with one that the owner chooses in an ordinary
+        sign-in. A renewal of another account must not change for whom they wait, and must not let them go on."""
+        hold = held_sign_in()
+        if hold is None or hold.get("chosen") or same_account(hold.get("expect"), self.expect):
+            return
+        who = (hold.get("expect") or {}).get("email") or "the account that the agents wait for"
+        raise RenewalFailed(reason, f"Only {who} can be renewed on this machine now, not {self.expect['email']}. To use "
+                                    f"another account, sign in with it.")
+
+    def renew(self):
+        if not self.expect["email"] or not self.expect["org"]:
+            raise RenewalFailed("refused", "This machine does not know which account to renew. Nothing changed.")
+        if self.asked.get("runtime", "claude") != "claude":
+            raise RenewalFailed("refused", "Only a Claude sign-in is renewed in this way. Nothing changed.")
+        if self.asked.get("check"):
+            return self.prove(self.asked.get("ends_before"))
+        if self.gave:                   # started again after the approval
+            return self.prove(self.record.get("ends_before"), self.saved())
+        if self.record and os.path.exists(self.file("exit")):   # its program ended while no helper ran
+            return self.prove(self.record.get("ends_before"), self.gone())
+        if not self.record:
+            self.begin()
+        elif not login_pane_ready(self.session, self.record.get("pane")) and self.moved():
+            return self.prove(self.record["ends_before"], self.gone())
+        elif self.left() <= 0:
+            raise self.late()
+        links = self.links()
+        self.stand_still()
+        code, via = self.approval(links)
+        if via == "gone":
+            return self.prove(self.record["ends_before"], self.gone())
+        self.give(code, via, links)
+        self.prove(self.record["ends_before"], self.saved())
+
+    def moved(self):
+        """Started again, and the window of this renewal is gone: whether another sign-in than the one of its start is
+        there. With one, nobody saw how it came (gone)."""
+        now, hold = self.who(), held_sign_in()
+        if hold and same_account(now, hold.get("found")):       # the wrong one that this renewal began with
+            return False
+        return not same_account(now, self.expect) or now["ends"] != self.record["ends_before"]
+
+    def begin(self):
+        """Steps 1 and 2: the expected account is signed in, its end is known, and a new sign-in can be saved."""
+        self.only_ours()
+        now, hold = self.who(), held_sign_in()
+        ends = now["ends"]
+        if hold and same_account(hold.get("expect"), self.expect):      # after a wrong approval: back to this account
+            ends = hold.get("ends_before") or now["ends"]
+        elif not now["signed_in"]:
+            raise RenewalFailed("refused", "Claude Code is not signed in on this machine, so there is nothing to renew. "
+                                           "Sign in instead." if now["signed_in"] is False else
+                                "Claude Code did not say who is signed in on this machine. Nothing changed. Try again.")
+        elif not same_account(now, self.expect):
+            raise self.not_ours(now)
+        if not ends:
+            raise RenewalFailed("refused", "Claude Code names no end of this sign-in, so there is nothing to renew.")
+        self.can_save()
+        shutil.rmtree(self.folder, ignore_errors=True)
+        os.makedirs(self.folder, mode=0o700)
+        self.note(login=self.lid, agent=self.helper.agent, unit=self.asked.get("unit"), expect=self.expect,
+                  ends_before=int(ends), started=int(time.time()), phase="approve",
+                  found={"signed_in": now["signed_in"], "email": now["email"], "org": now["org"]})
+
+    def not_ours(self, now):
+        other = f"with {now['email']}" if now["email"] else "in another way"
+        return RenewalFailed("refused", f"This machine is signed in {other}, not with {self.expect['email']}. Nothing "
+                                        f"changed.")
+
+    def still_so(self):
+        """Right before the approval is used, up to 14 minutes after the start: the account that this renewal found
+        (the expected one, or in a hold the wrong one or none) is still what Claude Code reads. Someone can have
+        signed in with another one meanwhile, and a Mac with a locked keychain cannot read its sign-in, so it could not
+        replace it either."""
+        now, found = self.who(), self.record.get("found") or {}
+        if same_account(now, self.expect) or same_account(now, found) or \
+                now["signed_in"] is False and found.get("signed_in") is False:
+            return
+        if now["verified"]:
+            raise self.not_ours(now)
+        raise RenewalFailed("refused", "Claude Code does not read its sign-in on this machine now, so the approval was "
+                                       "not used. Nothing changed. " +
+                            ("Is the keychain of this Mac locked? Unlock it and try again."
+                             if sys.platform == "darwin" else "Try again."))
+
+    def left(self):
+        """Seconds that the owner still has for the approval, counted from the first start."""
+        return LOGIN_CODE_WAIT - max(0, time.time() - self.record["started"])
+
+    def late(self):
+        return RenewalFailed("timed_out", f"No approval came in {LOGIN_CODE_WAIT // 60} minutes. Nothing changed. Start "
+                                          f"the renewal again.")
+
+    def note(self, **fields):
+        self.record = dict(self.record, **fields)
+        renew_write(self.file("record"), json.dumps(self.record))
+
+    def who(self):
+        """The account now. A command that did not answer, or that named no account, is asked once more."""
+        now = claude_account_now()
+        if now["verified"] or now["signed_in"] is False:
+            return now
+        time.sleep(1)
+        return claude_account_now()
+
+    def cannot_save(self):
+        """Why this machine cannot keep a new sign-in now, or None. Asked before a renewal starts and again right before
+        the code goes in, because Claude takes a code once."""
+        try:
+            fd, path = tempfile.mkstemp(prefix=".fleet-renew-", dir=claude_config_folder())
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(b"\0" * RENEW_ROOM)
+                    f.flush()
+                    os.fsync(f.fileno())
+            finally:
+                os.unlink(path)
+        except OSError as e:
+            return ("its disk is full" if e.errno in (errno.ENOSPC, errno.EDQUOT) else
+                    "Claude Code's folder is closed for writing")
+        return None
+
+    def can_save(self):
+        why = self.cannot_save()
+        if why:
+            raise RenewalFailed("refused", f"This machine cannot save a new sign-in now: {why}. Nothing changed, and "
+                                           f"the agents go on working.")
+
+    def open(self):
+        """Start Claude Code's own sign-in in a window of its own, which outlives a restart of this helper. Its first
+        program is a small script: it gives Claude Code the short environment and keeps its exit code."""
+        self.close()
+        program = lifecycle.exe("claude")
+        if not program:
+            raise RenewalFailed("refused", "Claude Code is not installed on this machine.")
+        for name in ("link", "exit"):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.file(name))
+        quote = shlex.quote
+        renew_write(self.file("browser"), "#!/bin/sh\numask 077\n"      # Claude Code gives it the link
+                    f"printf '%s' \"$1\" > {quote(self.file('link.new'))} && "
+                    f"mv {quote(self.file('link.new'))} {quote(self.file('link'))}\n")
+        os.chmod(self.file("browser"), 0o700)
+        env, given = renew_surroundings(browser=self.file("browser"))
+        renew_write(self.file("settings"), json.dumps(
+            {"forceLoginMethod": "claudeai", "forceLoginOrgUUID": self.expect["org"], "env": given}))
+        os.makedirs(self.file("empty"), mode=0o700, exist_ok=True)
+        words = [program, "--setting-sources", "", "--settings", self.file("settings"),
+                 "auth", "login", "--claudeai", "--email", self.expect["email"]]
+        renew_write(self.file("run"), "umask 077\n" + "".join(f"export {n}={quote(v)}\n" for n, v in env.items()) +
+                    f"cd {quote(self.file('empty'))} || exit 1\n{shlex.join(words)}\n"
+                    f"echo $? > {quote(self.file('exit.new'))} && "
+                    f"mv {quote(self.file('exit.new'))} {quote(self.file('exit'))}\n")
+        ensure_session(self.session)
+        start_window(self.session, "login", f"exec env -i TERM=\"$TERM\" /bin/sh {quote(self.file('run'))}")
+        self.note(pane=login_pane_pid(self.session))
+        self.opened = True
+
+    def close(self):
+        end_sign_in_window(self.session, marked(self.record))
+
+    def stand_still(self):
+        """Hold Claude Code's sign-in program still while it waits for the approval. The owner can approve in a browser
+        of this same machine, which returns to its listener by itself: the return waits there, and Claude Code takes
+        it only after the hub's yes and the pause (give), as it takes a code of the hub."""
+        pane = self.record["pane"]
+        until = time.monotonic() + RENEW_STOP_WAIT
+        while True:
+            with contextlib.suppress(Silent):       # no whole list just now: it is asked for again
+                marks = process_marks(sorted(descendants(every_process(), pane)))
+                programs = as_programs(marks)
+                if programs != self.record.get("programs"):
+                    self.note(programs=programs)
+                if programs and all(state == "T" for state, _ in marks.values()):
+                    return
+                signal_marked(programs, signal.SIGSTOP)
+            if time.monotonic() >= until:
+                raise RenewalFailed("refused", "Claude Code's sign-in did not wait on this machine. Nothing changed. Try "
+                                               "again.")
+            time.sleep(0.05)
+
+    def ended(self):
+        return os.path.exists(self.file("exit")) or login_window_gone(self.session)
+
+    def links(self):
+        """Steps 3 and 4: {"paste": link, "back": link or None}, from the window that runs, else from a new one."""
+        if not login_pane_ready(self.session, self.record.get("pane")):
+            self.open()
+        until, shown, unknown = time.monotonic() + LOGIN_URL_WAIT, None, None
+        while time.monotonic() < until:
+            screen = whole_link(login_screen(self.session), LOGIN_URLS["claude"])
+            try:
+                with open(self.file("link"), encoding="utf-8") as f:
+                    back = f.read(8192)
+            except (OSError, ValueError):
+                back = None
+            paste = renew_link(screen, self.expect["org"], back=False)
+            shown = shown or (time.monotonic() if paste else None)
+            if back is not None or (paste and time.monotonic() - shown >= RENEW_LINK_GAP):
+                back = renew_link(back, self.expect["org"], back=True) if back is not None else False
+                unknown = back is None
+                if unknown or paste:
+                    break
+            if self.ended():
+                raise RenewalFailed("refused", "Claude Code's sign-in stopped before it showed a link. Nothing changed. "
+                                               "Try again.")
+            time.sleep(0.25)
+        else:
+            unknown = bool(screen or back)
+            if not unknown:
+                raise RenewalFailed("refused", f"Claude Code showed no sign-in link in {LOGIN_URL_WAIT} seconds. "
+                                               f"Nothing changed. Try again.")
+        if unknown:
+            raise RenewalFailed("refused", "Claude Code showed its sign-in link in a form that Founderizer does not "
+                                           "know, so it was not passed on. Nothing changed.")
+        return {"paste": paste, "back": back or None}
+
+    def approval(self, links):
+        """Wait for the owner's approval: (code, "return" or "paste") from the hub, (None, "here") when a browser of
+        this machine returned to the listener, or (None, "gone") when the sign-in window ended by itself."""
+        link = {"url": links["paste"]["url"], "shows_code": None, "wants_code": True,
+                "return_url": links["back"]["url"] if links["back"] else None}
+        until, told = time.monotonic() + self.left(), False
+        while time.monotonic() < until:
+            status, data = self.helper.login_look(self.lid, link, until)
+            if status is None:
+                break
+            if status != 200 or data.get("stop"):
+                raise RenewalOver(f"the hub: {data.get('why', status)}")
+            if data.get("code"):
+                return data["code"], data.get("via") or "paste"
+            if not told and (self.opened or data.get("state") == "starting"):
+                told = self.report("needs_owner", **link)
+                if not told:
+                    raise RenewalOver("the hub did not take the link")
+            if links["back"] and listener_reached(links["back"]["port"]):
+                return None, "here"
+            if self.ended():
+                return None, "gone"
+            time.sleep(1)
+        raise self.late()
+
+    def give(self, code, via, links):
+        """Step 5. The approval goes to Claude Code only after the hub took `saving`, before which a cancel still wins,
+        and only while every session of this sign-in stands still."""
+        link = links["paste"] if via == "paste" else links["back"]
+        part, _, state = (code or "").partition("#")
+        good = via == "here" or link and state == link["state"] and \
+            (RENEW_PART.fullmatch(part) if via == "return" else sign_in_code_ok("claude", code))
+        if not good:
+            raise RenewalFailed("refused", "That code does not belong to this renewal, so it was not used. Nothing "
+                                           "changed. Try again.")
+        self.can_save()
+        self.still_so()
+        self.note(phase="saving")
+        self.gave = True
+        if not self.report("signing_in", phase="saving"):
+            self.gave = False
+            raise RenewalOver("it was canceled before the approval was used")
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.file("link"))
+        self.pause()
+        self.still_so()         # once more: the hub's answer and the pause can last long, and nothing runs now
+        self.let_go = True
+        signal_marked(marked(self.record), signal.SIGCONT)
+        if via == "return":
+            threading.Thread(target=self.bring_back, args=(link["port"], part, state), daemon=True).start()
+        elif via == "paste":
+            try:
+                type_login_code(self.session, code, "claude", self.record.get("pane"))
+            except Refused:
+                self.say("its window did not take the code")
+
+    def pause(self):
+        """Every Claude Code of this OS user's sessions stands still, and none starts, before the approval goes in. The
+        record is first: from then on nothing new begins (sign_in_gate), and what began before is waited for while the
+        sessions still work. Raises RenewalFailed when one does not stand still, or when a start is still under way: its
+        Claude Code would begin after the approval, on an account that nobody read. Then no approval goes in."""
+        self.only_ours()        # another renewal can have left its hold while no helper ran this one (resume_renewals)
+        hold_change(begin=True, login=self.lid, agent=self.helper.agent, expect=self.expect, since=int(time.time()),
+                    ends_before=self.record.get("ends_before"), open=self.session, found=None, chosen=False)
+        until = time.monotonic() + RENEW_START_WAIT
+        begins = RenewalFailed("refused", "A session was starting on this machine all that time, so the approval was "
+                                          "not used. Nothing changed. Try again.")
+        try:
+            with renew_lock("starts", RENEW_START_WAIT):
+                pass
+        except TimeoutError:
+            raise begins from None
+        while claude_programs()[1] and time.monotonic() < until:
+            time.sleep(0.1)
+        self.paused = time.monotonic()
+        while any(found := hold_round()):       # one look that finds none that moves and no start
+            if time.monotonic() - self.paused >= RENEW_STOP_WAIT:
+                if not found[0]:
+                    raise begins
+                raise RenewalFailed("refused", "A running session could not be paused on this machine, so the approval was "
+                                               "not used. Nothing changed. Try again.")
+            time.sleep(0.05)
+
+    def gone(self):
+        """The sign-in window ended and nobody saw how: what is signed in now is read behind the same pause."""
+        self.gave = True
+        try:
+            self.pause()
+        except RenewalFailed as e:
+            self.say(f"{e}")
+        return self.saved()
+
+    def bring_back(self, port, code, state):
+        """The owner's browser returns to localhost, which is Claude Code's own listener here: the same one request. By
+        address, because Claude Code listens on 127.0.0.1 only, and never through a proxy. Its answer is not read: what
+        `claude auth status` says decides."""
+        try:
+            call = HTTPConnection("127.0.0.1", port, timeout=RENEW_SAVE_WAIT)
+            try:
+                call.request("GET", "/callback?" + urllib.parse.urlencode({"code": code, "state": state},
+                                                                         quote_via=urllib.parse.quote))
+                call.getresponse()
+            finally:
+                call.close()
+        except (OSError, HTTPException) as e:
+            self.say(f"Claude Code's listener did not answer ({type(e).__name__})")
+
+    def saved(self):
+        """Step 6: wait for the end of Claude Code's sign-in, at most RENEW_SAVE_WAIT, and end what is left of it, so that
+        nothing is saved after the reading that comes next. Its exit code, or None. After a restart of the helper, a
+        program that still stands still got no approval, and gets none; one that is gone is not waited for."""
+        until = time.monotonic() + RENEW_SAVE_WAIT
+        while time.monotonic() < until and not self.ended():
+            if not self.let_go and all(m[0] == "T" for m in process_marks([p for p, _ in marked(self.record)]).values()):
+                break
+            hold_round()
+            time.sleep(0.1)
+        try:
+            with open(self.file("exit"), encoding="utf-8") as f:
+                code = int(f.read(8))
+        except (OSError, ValueError):
+            code = None
+        self.close()
+        if (held_sign_in() or {}).get("open") == self.session:      # not another agent's program: that can still save
+            hold_change(open=None)
+        return code
+
+    def account(self):
+        """Step 7: who is signed in now. Without an answer it is asked again, and while sessions are paused for it they
+        stay paused and the hub hears that they wait."""
+        now, gaps = self.who(), iter(RENEW_READ_GAPS)
+        until, told = time.monotonic() + RENEW_UNREAD_MOST, None        # told: when the hub heard last that they wait
+        while not now["verified"] and now["signed_in"] is not False:
+            held = held_sign_in() is not None
+            gap = next(gaps, RENEW_PAUSE_READ if held else None)
+            if gap is None or time.monotonic() >= until:
+                raise RenewalFailed("not_known", "Claude Code did not say who is signed in after the approval." + (
+                    " The agents of this sign-in wait until it does." if held else ""))
+            if held:
+                if told is None or time.monotonic() - told >= RENEW_TELL:
+                    told, self.waited = time.monotonic(), True
+                    self.report("signing_in", wait=0, phase="checking", held=True)
+                hold_round()
+            time.sleep(gap)
+            now = claude_account_now()
+        return now
+
+    def prove(self, before, code=None):
+        """Steps 7 to 10: the same account, a later end, and a fresh request that succeeded, all read after the save. The
+        paused sessions go on as soon as the account is the right one, before the rest is proven: with an end that did
+        not move they work on the sign-in that they had."""
+        self.only_ours("not_known")
+        now = self.account()
+        if now["signed_in"] is False:
+            raise RenewalFailed("save_failed", "Claude Code could not save the new sign-in, and the old one is gone. "
+                                               "Sign in again on this machine.", signed_in=False)
+        if not same_account(now, self.expect):
+            self.other_account(now)
+        going = release_hold()
+        if going is not None:
+            self.say(f"the account is the right one, so {going} paused programs go on" + (
+                f" after {time.monotonic() - self.paused:.1f} s" if self.paused else ""))
+        if not isinstance(before, int) or isinstance(before, bool):
+            raise RenewalFailed("not_known", "This machine does not know when the sign-in ended before.")
+        if not now["ends"] or now["ends"] <= before:
+            if code == 0 or self.asked.get("check"):
+                raise RenewalFailed("not_later", "Claude Code saved the sign-in, but its end did not move.", signed_in=True)
+            why = self.cannot_save()        # Claude Code ends with one code for a refused approval and a failed write
+            if why:
+                raise RenewalFailed("save_failed", f"Claude Code could not save the new sign-in: {why}. The old one "
+                                                   f"still works.", signed_in=True)
+            if code is None and self.let_go:
+                raise RenewalFailed("save_failed", f"Claude Code did not save the new sign-in in {RENEW_SAVE_WAIT} "
+                                                   f"seconds. The old one still works. Try again.", signed_in=True)
+            raise RenewalFailed("refused", "Claude did not take the approval, so nothing changed. Try again.",
+                                signed_in=True)
+        self.report("signing_in", phase="checking", **({"held": False} if self.waited else {}))
+        word, reset = claude_request_now(self.expect["org"])
+        if word == "failed":                    # one more, for a fault of the moment
+            time.sleep(RENEW_REQUEST_GAP)
+            word, reset = claude_request_now(self.expect["org"])
+        if word == "limited":
+            t0 = int(time.time())
+            at = min(max(reset or t0 + RENEW_LIMIT_ELSE, t0 + 60), t0 + RENEW_LIMIT_MOST)
+            self.say("the new sign-in is saved; its test request waits for the usage limit to reset")
+            self.helper.send_status()
+            return self.report("signing_in", phase="limited", check_at=at)
+        if word != "ok":
+            raise RenewalFailed("not_known", "The new sign-in is saved, but a test request on it did not succeed.",
+                                signed_in=True)
+        again = self.who()      # a process that renewed the old sign-in in the same second can have written it back
+        if not again["verified"]:
+            raise RenewalFailed("not_known", "Claude Code did not say who is signed in after the test request.")
+        if not same_account(again, self.expect):
+            self.other_account(again)
+        if not again["ends"] or again["ends"] <= before:
+            raise RenewalFailed("not_later", "The old sign-in came back after the new one was saved. Try again.",
+                                signed_in=True)
+        self.helper.send_status()
+        self.say("done")
+        self.report("done", detail="The Claude sign-in on this machine is renewed.",
+                    account={"email": again["email"], "org": again["org"], "verified": True},
+                    renewed={"ends_before": before, "ends_after": again["ends"], "request_ok": True})
+
+    def other_account(self, now):
+        """Another account is signed in. While a record stands its sessions stay held. Without one nothing of this renewal
+        was under way: a later check met an account that somebody chose in between, and that is no wrong approval."""
+        if held_sign_in() is None:
+            raise RenewalFailed("not_known", f"This machine is signed in with {now['email']} now, not with "
+                                             f"{self.expect['email']}, so this renewal was not checked.", signed_in=True)
+        hold_change(found={"email": now["email"], "org": now["org"]})
+        self.say("another account was approved: the sessions of this sign-in are held, and new ones wait")
+        raise RenewalFailed("other_account", f"{now['email']} was approved in place of {self.expect['email']}. The agents "
+                                             f"of this sign-in wait until {self.expect['email']} is approved.",
+                            signed_in=True, account={"email": now["email"], "org": now["org"], "verified": True})
+
+
+def keep_sign_in(helper):
+    """At the start of each helper, whatever its agent's runtime is: a closed session of an agent on another one can run
+    Claude Code (closed_start), so its helper holds that one too."""
+    threading.Thread(target=hold_watch, args=(helper,), name="sign-in-hold", daemon=True).start()
+    resume_renewals(helper)
+
+
+def resume_renewals(helper):
+    """At the helper's start: go on with each renewal that this agent's helper had open when it stopped."""
+    try:
+        names = [n for n in os.listdir(renew_folder()) if n.isdigit()]
+    except OSError:
+        return
+    for name in names:
+        kept = renew_read(os.path.join(renew_folder(), name, "record"))
+        if not kept or kept.get("agent") != helper.agent or kept.get("login") != int(name):
+            continue
+        with contextlib.suppress(Updating):     # an update that applies now: the helper after it goes on
+            if helper.begin_signin(int(name)):
+                helper.say(f"sign-in L-{name}: the renewal goes on after a restart of the helper")
+                threading.Thread(target=helper.signin_thread, args=(dict(kept, renew=True),), daemon=True,
+                                 name="runtime-login").start()
 
 
 IPC_SHORT_DIR = "/tmp/fleet-ipc-{uid}"       # the folder of the helper's socket when ~/.fleet is too long a path

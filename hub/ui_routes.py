@@ -1187,13 +1187,19 @@ class UiRoutes:
                 raise ValueError("Choose Claude or ChatGPT.")
             if not isinstance(data.get("replace", False), bool):
                 raise ValueError("Choose whether to replace the existing item.")
+            # `renew` (owner feature signin_renew) keeps the sign-in until the owner approved the new one
+            if not isinstance(data.get("renew", False), bool):
+                raise ValueError("renew is true or false.")
+            if data.get("renew") and (data.get("replace") or runtime not in RENEW_RUNTIMES):
+                raise ValueError("Only a Claude sign-in can be renewed, and with the same account.")
             # `replace` is the owner asking for a DIFFERENT account of this provider: the runtime is signed out
             # first and signed in again, as one job. It is part of the command's body, so a repeat of the same
             # request_id is the same request and a change of mind is a new one.
-            return {"agent": agent, "runtime": runtime, "replace": bool(data.get("replace", False))}
+            return {"agent": agent, "runtime": runtime, "replace": bool(data.get("replace", False)),
+                    **({"renew": True} if data.get("renew") else {})}
 
-        return self.ui_command(f"machines/{agent}/signin", read,
-                               lambda body: start_machine_login(agent, body["runtime"], replace=body["replace"]))
+        return self.ui_command(f"machines/{agent}/signin", read, lambda body: start_machine_login(
+            agent, body["runtime"], replace=body["replace"], renew=body.get("renew", False)))
 
     def ui_machine_signin_code(self, agent):
         """POST /ui/machines/<agent>/signin/code: the code the provider gave the owner, for the machine to type into
@@ -1206,15 +1212,23 @@ class UiRoutes:
             code = data.get("code")
             if not (isinstance(code, str) and code):
                 raise ValueError("Enter the code your provider gave you.")
+            # `via` (owner feature signin_renew): "return" for a code that came back to the owner's computer from
+            # Claude's page by itself, which no program types, so it has a rule of its own (return_code_ok)
+            via = data.get("via", "paste")
+            if via not in ("return", "paste"):
+                raise ValueError("via is return or paste.")
             # the machine's own rule (sign_in_code_ok), on the code exactly as it came: the apps trim what the owner
             # pastes, and the hub changes nothing in it. The runtime is the sign-in's, which give_login_code checks
-            if not any(sign_in_code_ok(runtime, code) for runtime in LOGIN_WANTS_CODE):
+            if via == "return" and not any(return_code_ok(runtime, code) for runtime in RENEW_RUNTIMES):
+                raise ValueError(RETURN_CODE_WORDS)
+            if via == "paste" and not any(sign_in_code_ok(runtime, code) for runtime in LOGIN_WANTS_CODE):
                 raise ValueError(SIGN_IN_CODE_WORDS)
             passing["code"] = code
-            return {"agent": agent, "code_sha256": hashlib.sha256(code.encode()).hexdigest()}
+            return {"agent": agent, "code_sha256": hashlib.sha256(code.encode()).hexdigest(),
+                    **({"via": via} if "via" in data else {})}
 
-        return self.ui_command(f"machines/{agent}/signin/code", read,
-                               lambda body: give_login_code(agent, passing["code"]))
+        return self.ui_command(f"machines/{agent}/signin/code", read, lambda body: give_login_code(
+            agent, passing["code"], via=body.get("via", "paste")))
 
     def ui_machine_signin_cancel(self, agent):
         """POST /ui/machines/<agent>/signin/cancel: end the sign-in that runs for this agent's server account (owner

@@ -4,6 +4,7 @@ The helper runs this collector on a separate thread. Provider reads are limited
 to one attempt per five minutes; transcript scans have size and time bounds, and
 each scan reads only what the transcripts gained since the last one.
 """
+import contextlib
 import datetime
 import hashlib
 import json
@@ -1061,6 +1062,7 @@ class Collector:
         self.path = self.home / ".fleet" / ("usage-" + agent + ".json")
         self.data, self.last_poll = {"tokens": None, "limits": None}, 0
         self.wake = threading.Event()   # account_again: scan now, not at the end of this wait
+        self.sign_in = contextlib.nullcontext   # Claude's limits are read inside it: SignInWaits while it is paused
         # {"limits" (the agent's own runtime), "screen" (Codex for its screen tasks): True} while the newest account
         # read that gave an answer said that the provider ended the sign-in that this machine keeps (SignInAgain). It
         # is apart from the reading, because a machine can have no reading yet: a new agent, one that moved here, or
@@ -1188,6 +1190,10 @@ class Collector:
         self.last_poll = 0
         self.wake.set()
 
+    def claude_limits(self):
+        with self.sign_in():
+            return claude_limits(self.kit, self.home)
+
     def collect(self):
         if self.screen_command:
             try:
@@ -1235,8 +1241,10 @@ class Collector:
                         self.data["screen"]["limits"] = named_only(SCREEN_RUNTIME, failure)
             try:
                 self.data["limits"] = keep_windows(self.data["limits"], codex_limits(self.kit) if self.runtime == "codex"
-                                                   else claude_limits(self.kit, self.home))
+                                                   else self.claude_limits())
                 self.heard("limits", False)
+            except lifecycle.SignInWaits:   # no request on an account that was not read: at the next scan
+                self.last_poll = 0
             except SignedOut as said:       # confirmed by the runtime: no old cache stands in, and no email stays
                 self.heard("limits", isinstance(said, SignInAgain))
                 signed_out(self.data["limits"])

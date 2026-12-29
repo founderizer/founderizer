@@ -32,7 +32,8 @@ import urllib.error
 import uuid
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import fleet
 import lifecycle
@@ -1073,6 +1074,8 @@ class SignInUnit(Machines):
         hub.q("UPDATE signin_jobs SET updated=updated-600 WHERE id=?", (lid,))     # a later reading: signed out
         self.says("vera", 501)
         lid = self.start("vera")[1]["login"]["id"]
+        with self.assertRaises(hub.Refusal):            # with failed an account is of a renewal alone (T-19655)
+            self.machine("vera", lid, state="failed", account={"email": None, "verified": False})
         self.machine("vera", lid, state="done", account={"email": None, "verified": False})
         self.assertEqual(self.view("vera")["account"]["email"], None)
         for bad in ({"email": 5, "verified": True}, {"email": "a@example.com"}, {"email": None, "verified": "yes"},
@@ -1080,7 +1083,7 @@ class SignInUnit(Machines):
             with self.subTest(account=bad), self.assertRaises(ValueError):
                 hub.login_input({"state": "done", "account": bad})
         with self.assertRaises(ValueError):
-            hub.login_input({"state": "failed", "account": {"email": None, "verified": False}})
+            hub.login_input({"state": "signing_in", "account": {"email": None, "verified": False}})
 
     def test_a_start_of_the_other_provider_never_joins_the_open_sign_in(self):
         self.says("vera", 501)
@@ -1510,17 +1513,20 @@ class HelperSide(unittest.TestCase):
 
     def run_login(self, extra, signed_in, typed, done_wait=None, posts=None,
                   screen=f"Use the url below to sign in:\n  {CLAUDE_URL}\n", look=None, collector=None,
-                  conf=None, own="/home/solo/.local/bin/claude", windows=None):
+                  conf=None, own="/home/solo/.local/bin/claude", windows=None, status=None):
         """The helper's sign-in against stand-ins, recording the order of its status reports and its sign-in posts.
         posts: a list that gets the body of each sign-in post. look: what the hub says of the sign-in (login_look).
         conf: the agent's settings. own: the runtime's own program on this machine, or None. windows: a list that
-        gets (the name, the command) of each window that the sign-in starts."""
+        gets (the name, the command) of each window that the sign-in starts. status: a list of what the runtime's
+        status command says at its next calls; after the last one, and without a list, it says nothing."""
         order, seq = [], list(signed_in)
         helper = fleet.Helper.__new__(fleet.Helper)
         helper.agent, helper.conf = "solo", conf or {"role": "worker"}
         helper.lifecycle = type("Lifecycle", (), {"report": lambda _self, **_: order.append("status") or True,
                                                   "read_models": lambda _self, **_: None,
                                                   "report_soon": lambda _self: order.append("soon")})()
+        if status is not None:
+            helper.lifecycle.run = lambda argv, **_: (0, json.dumps(status.pop(0)), "") if status else (1, "", "")
         helper.say = lambda *_: None
         helper.await_login_code = lambda *_: typed
         helper.signed_in = lambda _runtime: seq.pop(0) if seq else False
@@ -1554,6 +1560,136 @@ class HelperSide(unittest.TestCase):
             for one in patches:
                 one.stop()
         return order
+
+    def test_the_end_of_a_claude_sign_in_names_its_account(self):
+        """On 28 December 2026 a sign-in of Claude ended "done" and its report named no account, so the hub kept an
+        empty one, and nobody could say with which account the agent worked. The end names it now, from the runtime's
+        own status command. An answer without a valid email is asked for again, and an account that stays unknown is
+        said so. Codex's status command names no account, and its report is as before."""
+        named = {"loggedIn": True, "email": "agent@example.com", "orgName": "Example Ventures SL"}
+        for says, account in (([named], {"email": "agent@example.com", "verified": True}),
+                              ([{"loggedIn": True, "email": ""}, named], {"email": "agent@example.com", "verified": True}),
+                              ([{"loggedIn": True, "email": "not an email"}] * 9, {"email": None, "verified": False}),
+                              ([], {"email": None, "verified": False})):
+            with self.subTest(says=says[:2]):
+                posts = []
+                order = self.run_login({"login": 7, "runtime": "claude"}, [False, True], typed=True, posts=posts,
+                                       status=list(says))
+                self.assertEqual(order, ["needs_owner", "status", "done", "soon"])
+                self.assertEqual(posts[-1]["account"], account)
+                self.assertEqual("did not say with which account" in posts[-1]["detail"], not account["verified"])
+        posts = []
+        self.run_login({"login": 8, "runtime": "codex"}, [False, True], typed=True, posts=posts, status=[named],
+                       own="/opt/homebrew/bin/codex", screen=f"open {CODEX_URL} and enter WXYZ-1234")
+        self.assertEqual((posts[-1]["state"], "account" in posts[-1]), ("done", False))
+
+    def test_only_a_sign_in_of_claude_that_was_made_ends_a_hold(self):
+        """After a wrong approval of a renewal (test_signin_renew.py) the sessions of a Claude sign-in wait for the
+        right account or for the owner's own choice: an ordinary sign-in or "Use another account" that ended done. A
+        sign-in of Codex is no such choice, and neither is a press that found this machine signed in already."""
+        ended = []
+
+        class Collector:                            # the account read says that the stored sign-in works
+            def __init__(self):
+                self.polls = 0
+            polls_started = lambda self: self.polls
+            reads = lambda self, _runtime: (self.polls + 1, self.polls + 1)
+            sign_in_ended = lambda self, _runtime: False
+
+            def account_again(self):
+                self.polls += 1
+
+        with patch.object(fleet.Helper, "end_hold", lambda _helper: ended.append("claude")):
+            self.run_login({"login": 7, "runtime": "claude"}, [False, True], typed=True)
+            self.assertEqual(ended, ["claude"])
+            self.run_login({"login": 8, "runtime": "claude", "replace": True}, [True, False, False, True], typed=True)
+            self.assertEqual(ended, ["claude"] * 2)
+            self.run_login({"login": 9, "runtime": "codex"}, [False, True], typed=True, own="/opt/homebrew/bin/codex",
+                           screen=f"open {CODEX_URL} and enter WXYZ-1234")
+            order = self.run_login({"login": 10, "runtime": "claude"}, [True] * 9, typed=True, collector=Collector())
+            self.assertEqual(order, ["status", "done", "soon"])
+            self.run_login({"login": 11, "runtime": "claude"}, [], typed=True, done_wait=0)     # never signed in
+        self.assertEqual(ended, ["claude"] * 2)
+
+    def test_a_sign_in_while_the_sessions_wait_is_never_signed_in_already(self):
+        """After a wrong approval of a renewal the machine is signed in, with the wrong account, and the sessions wait
+        (test_signin_renew.py). The owner's ordinary "Sign in" is the way out: that account is signed out, the owner
+        signs in, and the end of it ends the hold. "Signed in already" would leave them waiting, and so would a look
+        that takes the wrong account for the new one before the owner did anything. The hub takes `starting` only from a
+        job that signs out by its own word (`replace`), so none is sent. When the right account is back at the press,
+        the hold ends there, and nothing starts."""
+        class Collector:
+            polls_started = lambda self: 0
+            account_again = lambda self: None
+            sign_in_ended = lambda self, _runtime: False
+            reads = lambda self, _runtime: (1, 1)
+
+        home = tempfile.mkdtemp(prefix="fleet-hold-test-")
+        self.addCleanup(shutil.rmtree, home, True)
+        org = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
+        right, wrong = {"email": "pat@example.com", "org": org}, {"email": "sam@example.com", "org": org}
+        for there, looks, names in ((wrong, [True, False, False, True], ["logout", "login"]), (right, [True] * 3, [])):
+            now = dict(there, signed_in=True, verified=True, ends=None)
+            with self.subTest(there=there["email"]), patch.object(fleet, "HOME", home), \
+                    patch.object(fleet, "claude_programs", lambda: ([], False)), \
+                    patch.object(fleet, "claude_account_now", lambda now=now: dict(now)):
+                fleet.hold_change(begin=True, login=7, expect=right, since=0)
+                windows, posts = [], []
+                self.run_login({"login": 12, "runtime": "claude"}, looks, typed=True, collector=Collector(),
+                               windows=windows, posts=posts)
+                self.assertEqual([name for name, _ in windows], names)
+                self.assertEqual([body["state"] for body in posts if body["state"] != "signing_in"],
+                                 ["needs_owner", "done"] if names else ["done"])
+                self.assertIsNone(fleet.held_sign_in())
+
+    def test_a_sign_in_that_its_helper_did_not_end_leaves_no_session_waiting(self):
+        """The owner's sign-in in a hold signs the wrong account out, and from there each account that appears is the
+        owner's choice. So a helper that dies after Claude Code saved it, and before the end of the job, costs no second
+        sign-in: the next one ends the hold at its first look, and its reading says so. While nobody is signed in the
+        sessions wait. A machine that does not say who is signed in can still have the wrong account: nothing starts,
+        and nothing is chosen."""
+        class Dies(BaseException):
+            pass
+
+        class Collector:
+            def sign_in_ended(self, _runtime):
+                now.update(third)
+                raise Dies()
+
+        home = tempfile.mkdtemp(prefix="fleet-hold-test-")
+        self.addCleanup(shutil.rmtree, home, True)
+        org = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
+        right, wrong, third = ({"email": f"{name}@example.com", "org": org} for name in ("pat", "sam", "kim"))
+        now, job, sent = {}, {"login": 12, "runtime": "claude"}, []
+        watched = SimpleNamespace(agent="solo", say=lambda *_: None, lifecycle=SimpleNamespace(said_held=True),
+                                  send_status=lambda: sent.append(fleet.held_sign_in()))
+        once = Mock(wraps=time, sleep=Mock(side_effect=Dies))           # one look of the watch
+
+        def begin():
+            now.update(wrong, signed_in=True, verified=True, ends=None)
+            fleet.release_hold()
+            fleet.hold_change(begin=True, login=7, expect=right, since=0)
+
+        with patch.object(fleet, "HOME", home), patch.object(fleet, "claude_programs", lambda: ([], False)), \
+                patch.object(fleet, "claude_account_now", lambda: dict(now)):
+            begin()
+            with self.assertRaises(Dies):
+                self.run_login(job, [True, False, False, True], typed=True, collector=Collector())
+            self.assertIsNotNone(fleet.held_sign_in())
+            with patch.object(fleet, "time", once), self.assertRaises(Dies):
+                fleet.hold_watch(watched)                               # the next helper
+            self.assertEqual(sent, [None])                              # one reading, and no hold stands
+            begin()
+            self.run_login(job, [True, False, False], typed=False)      # the hub ended it: canceled
+            now.update(signed_in=False, email=None, org=None, verified=False)
+            fleet.hold_look(watched)
+            self.assertIs(fleet.held_sign_in()["chosen"], True)
+            begin()
+            windows, posts = [], []
+            with patch.object(fleet, "LOGOUT_WAIT", 0):
+                self.run_login(job, [None, None, True, True], typed=True, done_wait=0, windows=windows, posts=posts)
+            self.assertEqual([name for name, _ in windows] + [body["state"] for body in posts], ["logout", "failed"])
+            self.assertFalse(fleet.held_sign_in().get("chosen"))
 
     def test_a_sign_in_waits_for_an_account_read_that_came_after_it(self):
         """The machine's last account read said that the provider ended its sign-in. After the owner's new sign-in

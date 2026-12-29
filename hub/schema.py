@@ -575,6 +575,9 @@ def migrate(schema_stepped=False):
                   # words (need_sign_in), which closes it by itself when the hub reads it signed in, and the server
                   # that its step names, which closes it when the agent runs on another one (need_sign_in_closes)
                   "sign_in_agent": "TEXT", "sign_in_runtime": "TEXT", "sign_in_server": "TEXT",
+                  # the hub's own reminder that the sign-in of those three ends, as JSON (renewal_cards): what the card
+                  # is about; NULL on a card of an agent that is signed out
+                  "sign_in_renew": "TEXT",
                   # owner API 1.404 (the owner's "B: steps", 28 November 2026): an item's steps after the first, as
                   # JSON (need_step_list: each label, step 1's ends, and each later step's question, options and
                   # recommended; step 1's options and recommended are the row's own), and the indexes that the owner
@@ -685,7 +688,11 @@ def migrate(schema_stepped=False):
         "signin_jobs": {"timed_out": "INTEGER",    # come in time, and so did that sign-in (UI-API.md, `timed_out`)
                         # the server account that the sign-in is of, and the account it named (T-13014; db.py)
                         "server": "TEXT", "uid": "INTEGER", "unit": "TEXT", "expected": "TEXT",
-                        "account_email": "TEXT", "account_verified": "INTEGER"},
+                        "account_email": "TEXT", "account_verified": "INTEGER",
+                        # a renewal of the same account while its agents work (start_renewal; db.py)
+                        "renew": "INTEGER", "phase": "TEXT", "check_at": "INTEGER", "expected_org": "TEXT",
+                        "account_org": "TEXT", "ends_before": "INTEGER", "ends_after": "INTEGER", "reason": "TEXT",
+                        "signed_in": "INTEGER", "held": "INTEGER", "checked": "REAL", "check_only": "INTEGER"},
         # the first agent of a Mac (mac_setups), and whether its sitting has ChatGPT: null is an app from before the choice
         "join_codes": {"agent": "TEXT", "runtime": "TEXT", "chatgpt": "INTEGER",
                        "cloud": "INTEGER"},     # 1: a cloud code for one name and one private address (C-M3)

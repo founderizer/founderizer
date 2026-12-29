@@ -708,6 +708,7 @@ class AgentReads:
     limit of that route that ended ended}, in the same read (limit_reads, task_since).
     status: {agent: its machine_status row}. data(agent) is that row's data, read from JSON once.
     jobs and logins: {(agent, runtime): the time of its newest done sign-in}, as finished_sign_in reads them.
+    left_out: {server account: the time of its newest renewal that left nobody signed in}, as renewal_left_out reads it.
     keys: the agents with a key.
     chats: {agent: `ready` of its newest live chat credential of this hub generation}, as chat_session_ready reads it,
     read at the first chat_ready().
@@ -741,14 +742,16 @@ class AgentReads:
                     self.jobs[key] = r["t"]
         # the newest done sign-in of each server account (T-13014): a sign-in is the one of each agent of its unit
         # (finished_sign_in). And of each agent and runtime, only from its rows that name no uid (login_match). One
-        # read of the table for both.
-        self.logins, self.unit_logins = {}, {}
-        for r in q("SELECT agent, runtime, unit, uid, server, MAX(updated) t FROM signin_jobs WHERE state='done' "
-                   "GROUP BY agent, runtime, unit, uid, server"):
+        # read of the table for both, and for left_out.
+        self.logins, self.unit_logins, self.left_out = {}, {}, {}
+        for r in q("SELECT agent, runtime, unit, uid, server, MAX(CASE WHEN state='done' THEN updated END) t, "
+                   "MAX(CASE WHEN signed_in=0 THEN updated END) gone FROM signin_jobs "
+                   "WHERE state='done' OR signed_in=0 GROUP BY agent, runtime, unit, uid, server"):
             own = r["uid"] is None and r["server"] in (None, (agents().get(r["agent"]) or {}).get("machine") or "")
-            for kept, key in ((self.logins, (r["agent"], r["runtime"]) if own else None), (self.unit_logins, r["unit"])):
-                if key is not None and (key not in kept or r["t"] > kept[key]):
-                    kept[key] = r["t"]
+            for kept, key, at in ((self.logins, (r["agent"], r["runtime"]) if own else None, r["t"]),
+                                  (self.unit_logins, r["unit"], r["t"]), (self.left_out, r["unit"], r["gone"])):
+                if key is not None and at is not None and (key not in kept or at > kept[key]):
+                    kept[key] = at
         self.keys = {r["agent"] for r in q("SELECT agent FROM agent_keys")}
         self.turns = {r["k"][len("turn_ended:"):]: r["v"]
                       for r in q("SELECT k, v FROM kv WHERE k >= 'turn_ended:' AND k < 'turn_ended;'")}
@@ -2879,7 +2882,9 @@ def left_limits(agent):
             continue
         if lim["account"] is None:
             runtime = next((r[1] for r in usage_routes(agent) if r[0] == route), None)
-            if not any((finished_sign_in(n, runtime) or 0) > lim["since"] for n in sign_in_agents(agent)):
+            # a renewal keeps the account, so its limit goes on
+            if not any((finished_sign_in(n, runtime, renewals=False) or 0) > lim["since"]
+                       for n in sign_in_agents(agent)):
                 q("UPDATE agent_limits SET account=? WHERE id=?", (key, lim["id"]))
                 continue
         left.append(lim)

@@ -1269,6 +1269,11 @@ class HelperRoutes:
         of a start that the file refused. Names only, never a value: the hub's log says them, and the newest of each
         agent stays (claude_env:<agent>).
 
+        "start_failed" and "conversation_failed" with waits "sign_in" (helper feature signin_renew) are no failure: the
+        start left the hub just before a renewal of the agent's sign-in began to hold its work (renewal_waits), and
+        the helper did not take the event, which goes out again after the hold. So nobody hears it, no try and no loss
+        counts, and only the log keeps it.
+
         "undelivered" is the word of a helper of release 2026.11.399 only, for an owner chat whose line it could
         not type at ten polls in a row. The hub takes it and keeps nothing of it: the hub itself says when an owner's
         chat message is late, by its own clock (chat_late_sweep), and a helper of this version sends no such word."""
@@ -1284,6 +1289,11 @@ class HelperRoutes:
                                             "closed, undelivered, conversation_failed or claude_env"})
         if kind == "claude_env":
             return self.helper_claude_env(agent, task, body)
+        if body.get("waits") is not None:
+            if body["waits"] != "sign_in" or kind not in ("start_failed", "conversation_failed"):
+                return self.json(400, {"error": "waits is sign_in, and only with start_failed or conversation_failed"})
+            start_waits_told(agent, task)
+            return self.json(200, {})
         if seen is not None and (isinstance(seen, bool) or not isinstance(seen, int) or seen < 1) or \
                 still is not None and not isinstance(still, bool):
             return self.json(400, {"error": "attempt is a whole number of 1 or more, and still is true or false"})

@@ -3299,6 +3299,19 @@ def signin_ends_kept(value):
     return {"signin_ends": value}
 
 
+def renewal_kept(entry):
+    """What a runtime's entry `entry` in a machine's reading says of its Claude sign-in, for its renewal
+    (start_renewal): signin_ends (signin_ends_kept); signin_ends_early, in seconds, the date that Claude Code itself
+    names, never later than signin_ends; org, the account's organization, a UUID; and signin_held, true while the
+    machine's helper holds the work of that sign-in (held_said). A value of another form is left out, and refuses
+    nothing of the report."""
+    kept = signin_ends_kept(entry.get("signin_ends"))
+    early = signin_ends_kept(entry.get("signin_ends_early")).get("signin_ends")
+    org = org_id(entry.get("org"))
+    return {**kept, **({"signin_ends_early": early} if kept and early and early <= kept["signin_ends"] else {}),
+            **({"org": org} if org else {}), **({"signin_held": True} if entry.get("signin_held") is True else {})}
+
+
 def _optional(value, kind, limit=200):
     if value is None:
         return None
@@ -3628,7 +3641,7 @@ def validate_status(data):
     kept = {}
     for n, r in (runtimes or {}).items():
         kept[n] = {"version": _optional(r.get("version"), str, 120), "signed_in": _optional(r.get("signed_in"), bool),
-                   **signin_ends_kept(r.get("signin_ends"))}
+                   **renewal_kept(r)}
         update = runtime_update(r.get("update"))      # a helper from before the runtime updates sends none
         if update:
             kept[n]["update"] = update
@@ -3667,7 +3680,7 @@ def validate_status(data):
                                               ("macos_update", macos_update_status(sec.get("macos_update"))))
                             if k in sec}},
             "runtime": {"name": _optional(rt.get("name"), str, 40), "version": _optional(rt.get("version"), str, 120),
-                        "signed_in": _optional(rt.get("signed_in"), bool), **signin_ends_kept(rt.get("signin_ends"))},
+                        "signed_in": _optional(rt.get("signed_in"), bool), **renewal_kept(rt)},
             "update": {"state": state, "detail": _optional(up.get("detail"), str, 500)},
             "access": {"ssh": _optional(ways.get("ssh"), bool), "screen_sharing": _optional(ways.get("screen_sharing"), bool),
                        "user": user, **({"uid": uid} if uid is not None else {})},

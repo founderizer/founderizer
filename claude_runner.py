@@ -265,6 +265,12 @@ class Activity:
         return int(status.group(1)) if status else "no HTTP answer"
 
 
+def sign_in_held():
+    """Whether the Claude sign-in of this OS user is paused or held now (fleet.hold_file): it is being renewed, or
+    another account than the right one is signed in. The file alone says it."""
+    return os.path.lexists(os.path.join(runner_io.fleet_home(), "signin-renew", "hold"))
+
+
 class Runner:
     def __init__(self, argv, prompt=None, folder=None, log=None, agent="", task="", context=None, permission=None,
                  env=None, own=(), hub=None):
@@ -276,7 +282,7 @@ class Runner:
         self.flag, self.session = session_of(self.argv)
         self.folder = folder
         self.inbox = runner_io.Inbox(folder) if folder else None
-        self.state = runner_io.State(folder, "claude", session=self.session)
+        self.state = runner_io.State(folder, "claude", session=self.session, starts=False)
         self.log = log or runner_io.RingLog(None)
         self.agent, self.task, self.context = agent, task, dict(context or {})
         self.permission = permission
@@ -296,6 +302,7 @@ class Runner:
         self.replays = None         # None: not known yet; True: Claude Code replays each line; False: it does not
         self.cancel = None          # (monotonic time of the request, step) of a cancel in progress
         self.respawn = False        # the program ended at a cancel: the next line starts it again with --resume
+        self.waits = False          # its start waits for the end of a hold of the Claude sign-in (start_again)
         self.listed = None          # the fleet's MCP server: True connected, False not, None not said
         self.unlisted = False       # the session ends with NO_LISTING_CAUSE
         self.ready = False          # the fleet's server is connected (or the program cannot say): prompts may go
@@ -388,8 +395,7 @@ class Runner:
             self.state.set(state="starting", listed=None)
             if not any(same(text, b) for b in self.before):
                 self.before.append(text)
-            self.spawn()
-            self.ask_status()
+            self.start_again()
             return
         if self.turn and self.replays is not True:
             if not any(same(text, h) for h in self.held):
@@ -402,6 +408,22 @@ class Runner:
             self.turn = True
             self.state.set(state="running")
             self.log.write("prompt", text=text, bytes=len(text.encode("utf-8")))
+
+    def start_again(self):
+        """Start the program: the first time, and after a cancel that ended it, for the line that waits. No Claude Code
+        starts under an account that was not read, and this session passed the helper's gate before that
+        (fleet.sign_in_gate). So its state says first that a start is under way, and then it looks for a hold. A pause
+        writes its hold first, and then looks for such a start (fleet.runner_rests): one of the two sees the other,
+        however long it stood in between. No lock does it: a Mac's box closes that folder. The loop asks again until
+        the hold ends."""
+        self.waits = sign_in_held()
+        if not self.waits:
+            self.state.set(starts=True)
+            self.waits = sign_in_held()
+            if not self.waits:
+                self.spawn()
+                self.ask_status()
+            self.state.set(starts=False)
 
     def running(self):
         """A turn of the program runs: one that a line started, or one that it started itself for a line that it held
@@ -789,10 +811,9 @@ class Runner:
 
     def run(self):
         print("Fleet: starting Claude Code", flush=True)
-        self.spawn()
         if self.first:
             self.send(self.first)       # it waits for the fleet's tools (ready)
-        self.ask_status()
+        self.start_again()
         selector = selectors.DefaultSelector()
         # the program whose output the loop reads, the one that ended, and the stdin whose buffer waits for room
         watched = reaped = writing = None
@@ -834,6 +855,8 @@ class Runner:
                     if not self.child_ended():
                         return self.ended_with
                 self.take()         # a line after a cancel's end starts the program again (send)
+                if self.waits:
+                    self.start_again()
                 self.cancel_step()
                 self.tell_activity()
                 if self.steer_wait is not None and self.cancel is None and \

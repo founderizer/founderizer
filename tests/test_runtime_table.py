@@ -147,6 +147,8 @@ MECHANICS = {
                          "reads too; an ACP program's list is read by the fact acp_models, with no name",
         "update_runtime": "only Claude Code's own updates read a channel and a floor from its settings, which a "
                           "vendor's installation that the helper adopts is given (onboard.CLAUDE_CHANNEL)",
+        "collect": "signin_held is said of one reading: a renewal keeps the sessions of this one program waiting until "
+                   "its account was read (fleet.held_sign_in), and no other program's sign-in is held",
     },
     # The two terminal providers keep their own conversation records, because the shapes are not alike: Codex has no
     # id the fleet can choose, so its session is found by a marker in its first prompt and then by its thread, while
@@ -190,6 +192,20 @@ MECHANICS = {
         "cmd_chat_session": "reading a conversation id out of each provider's own records",
         "cmd_connect": "registering the Fleet MCP server with each provider's own CLI configuration",
         "cmd_check": "checking that registration with each provider's own command",
+        # A renewal is Claude Code's own second sign-in while its first one works, and it is written for that program:
+        # its two links, its listener and its status command. It pauses that program's processes and no others.
+        "runs_claude": "which windows start inside the gate of a renewal: the ones whose program would read the "
+                       "stored sign-in while Claude Code writes a new one",
+        "sign_in_waits": "which start waits: the pause and the hold are of Claude Code's sign-in, and a session of "
+                         "another program on the same machine starts at once",
+        "signal": "which window gets no line in a hold: Claude Code's program stands still then, and a line would start "
+                  "it again",
+        "cmd_start": "the same gate for a manager that is started by hand, outside the helper",
+        "runtime_login": "which sign-in goes on though the machine is signed in: Claude Code's, while its sessions wait "
+                         "for another account than the one that works",
+        "done": "whose sign-in ends that wait: the owner chose Claude Code's account with it",
+        "login_account": "whose status command names an account: Claude Code's gives an email, and Codex's gives none",
+        "renew": "the helper's own refusal of a renewal that a hub asks for another program",
     },
     # What one ACP program does in its own way is code, and acp_programs.py is its one place: an adapter for each
     # program, which an entry names with `acp_adapter`. The adapters are chosen by that name and compare none, and so

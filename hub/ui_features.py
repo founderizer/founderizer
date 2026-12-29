@@ -26,6 +26,8 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "company_assistant", # Living Company Canvas assistant: GET /ui/company/templates & POST /ui/company/assistant/propose
                "server_prepare",
                "mobile", "attachments", "resource_grants", "machine_signin",
+               "signin_renew",      # a Claude sign-in renewed while its agents work: `renew` of POST
+                                    # /ui/machines/<agent>/signin, `via` of its code, and needs[].renew
                # owner API 1.328: the manager gives each resource that the fleet holds by default (resource_standing),
                # and GET /ui/vault's standing.due names the pool statements that the owner's app signs for it
                "pool_default",

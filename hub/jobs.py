@@ -829,8 +829,10 @@ def t_create_task(agent, a):
         late += (f" Note: {owner} {os_user_hold_reason(owner)}, so the hub holds its work; the task "
                  f"waits until it runs in a user account of its own.")
     if runtime_signed_out(owner) and own_runtime_task(agents()[owner], f["needs"]):
-        late += (f" Note: {owner} is not signed in to {runtime_label(agents()[owner].get('runtime'))}, so no session "
-                 f"of it can work; the task waits until the owner signs it in.")
+        runtime = agents()[owner].get("runtime")
+        why = account_refused_words(owner, runtime) if renewal_hold(owner, runtime) else \
+            f"{owner} is not signed in to {runtime_label(runtime)}"
+        late += f" Note: {why}, so no session of it can work; the task waits until the owner signs it in."
     late += shell_off_note(owner, tid, agent)   # a Shell-off agent: what this task's session holds
     late += same_work_note(agent, owner, tid, a, f)     # it names work that the same agent runs already
     lim = needs_limit(owner, f["needs"])        # its own limit, or for a screen task its screen route's
