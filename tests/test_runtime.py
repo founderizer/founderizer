@@ -23,7 +23,7 @@ import runner_io
 import usage
 from leftovers import scratch_home
 from test_claude_runner import STAND_IN as CLAUDE_STAND_IN, control_helper, until
-from test_ui_api import check_ends, own_files
+from test_ui_api import check_ends, own_files, quick, ready_records
 
 
 def setUpModule():
@@ -38,10 +38,9 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 class Runtime(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="fleet-runtime-test-")
-        hub.DB = sqlite3.connect(self.tmp.name + "/test.db", check_same_thread=False)
+        hub.DB = quick(sqlite3.connect(self.tmp.name + "/test.db", check_same_thread=False))
         hub.DB.row_factory = sqlite3.Row
-        hub.DB.executescript(hub.SCHEMA)
-        hub.migrate()
+        ready_records(self)
         # This team pins no agent to an address on purpose: these checks drive the helper routes of studio and vps
         # from this one process, so each would need an address of its own. A hub that tells no agent apart by
         # address takes the name as given (hub.address_checked); the manager's own check below pins its machine

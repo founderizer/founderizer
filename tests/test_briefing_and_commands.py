@@ -678,32 +678,72 @@ class Briefing(Reads):
             if isinstance(value, dict):
                 return {key: own(one) for key, one in value.items()}
             return [own(one) for one in value] if isinstance(value, list) else value
-        text = NASTY * 3000
-        item = {"id": 1, "title": text, "why": text, "options": [text] * 50, "details": text, "door_script": text}
-        header = {"hub": text, "manager_warning": {"kind": text}, "finished_tasks": 1, "db": "d", "boot": "b",
-                  "time": 1.0, "token": "t", "feature_count": 1, "applied": [],
-                  "releases": {"revision": "r", "automatic": True, "stale_machines_count": 0,
-                               "last_check": {"at": None, "says": text, "status": None}}}
-        sections = {name: {"count": 99, "open_count": 99, "active_count": 99, "paused_count": 0, "more": False,
-                           "items": [item] * 30} for name, _, _ in hub.BRIEFING_SECTIONS}
-        # health as briefing_read makes it: its items are its warnings. With `items` of its own beside them, its frame
-        # took all the room, and neither health nor needs_you was in an answer that this test measured
-        sections["health"] = {"warnings": {"count": 99, "more": False, "items": [
-                                  {"agent": "a", "kind": "k", "detail": text, "fix": text}] * 30},
-                              "backup": {"at": 1765000000.5, "bytes": 2 ** 63 - 1, "sha256": "f" * 64, "age": 1.5,
-                                         "outputs_left_out": 99},
-                              "hub": {"db_bytes": 2 ** 63 - 1}}
-        for applied in ([], ["clean_hidden"], ["clean_hidden", "include_features", "mcp_pack"]):
-            data = hub.briefing_pack(own(header), ["f"] * 3000, own(sections), applied)
-            self.assertLessEqual(len(json.dumps(data)), hub.BRIEFING_RAW, applied)
-            self.assertLessEqual(double_encoded(data), hub.BRIEFING_DOUBLE, applied)
-            self.assertLessEqual(utf8(compact(data)), hub.BRIEFING_RAW, applied)
-            self.assertEqual(data.get("omitted_sections", []), [], applied)
-            for name, _, _ in hub.BRIEFING_SECTIONS:        # each section is measured with items, cut until they fit
-                items = (data[name]["warnings"] if name == "health" else data[name])["items"]
-                self.assertGreaterEqual(len(items), 1, (name, applied))
-                for one in items:
-                    self.assertLessEqual(len(one.get("options", [])), hub.BRIEFING_STEPS[0][1], (name, applied))
+
+        # The second text costs twice as much in the MCP string as on the wire.
+        quoted = '"\\' * 15000
+        for text in (NASTY * 3000, quoted):
+            item = {"id": 1, "title": text, "why": text, "options": [text] * 50, "details": text, "door_script": text}
+            header = {"hub": text, "manager_warning": {"kind": text}, "finished_tasks": 1, "db": "d", "boot": "b",
+                      "time": 1.0, "token": "t", "feature_count": 1, "applied": [],
+                      "releases": {"revision": "r", "automatic": True, "stale_machines_count": 0,
+                                   "last_check": {"at": None, "says": text, "status": None}}}
+            sections = {name: {"count": 99, "open_count": 99, "active_count": 99, "paused_count": 0, "more": False,
+                               "items": [item] * 30} for name, _, _ in hub.BRIEFING_SECTIONS}
+            # Health holds items in warnings. A second list beside them would take all the room in its frame.
+            sections["health"] = {"warnings": {"count": 99, "more": False, "items": [
+                                      {"agent": "a", "kind": "k", "detail": text, "fix": text}] * 30},
+                                  "backup": {"at": 1765000000.5, "bytes": 2 ** 63 - 1, "sha256": "f" * 64, "age": 1.5,
+                                             "outputs_left_out": 99},
+                                  "hub": {"db_bytes": 2 ** 63 - 1}}
+            for applied in ([], ["clean_hidden"], ["clean_hidden", "include_features", "mcp_pack"]):
+                source = own(sections)
+                originals = {k: v.get("warnings", v)["items"] for k, v in source.items()}
+                data = hub.briefing_pack(own(header), ["f"] * 3000, source, applied)
+                self.assertLessEqual(len(json.dumps(data)), hub.BRIEFING_RAW, applied)
+                self.assertLessEqual(double_encoded(data), hub.BRIEFING_DOUBLE, applied)
+                self.assertLessEqual(utf8(compact(data)), hub.BRIEFING_RAW, applied)
+                self.assertEqual(data.get("omitted_sections", []), [], applied)
+                for name, _, share in hub.BRIEFING_SECTIONS:
+                    label = (name, applied, text[:4])
+                    framed = {name: data[name]}
+                    self.assertLessEqual(len(json.dumps(framed)), share, label)
+                    self.assertLessEqual(double_encoded(framed), share * 11 // 8, label)
+                    self.assertEqual(originals[name], sections[name].get("warnings", sections[name])["items"], label)
+                    items = data[name].get("warnings", data[name])["items"]
+                    self.assertGreaterEqual(len(items), 1, label)
+                    # The last section can start at (0, 0). Other sections can reach it after their first item.
+                    fields = ["detail", "fix"] if name == "health" else ["title", "why"]
+                    if name != "recent_agent_replies":
+                        self.assertTrue(items[0][fields[0]], label)
+                    if name not in ("health", "needs_you"):
+                        fields += ["details", "door_script"]
+                    marked = fields if name in ("health", "needs_you") else fields + ["options"]
+                    # A second cut of a smaller copy can mark fields_truncated itself as a cut field.
+                    for one in items:
+                        self.assertCountEqual(one["fields_truncated"], marked, label)
+                        if name == "needs_you":
+                            self.assertIs(one["options_truncated"], True, label)
+                        preview = one[fields[0]]
+                        if preview:
+                            self.assertTrue(preview.startswith(text[:2]), label)
+                        for key in fields:
+                            self.assertEqual(one[key], preview, label)
+                        if name != "health":
+                            count = len(one["options"])
+                            limits = {n: size for size, n in hub.BRIEFING_STEPS}
+                            self.assertIn(count, limits, label)
+                            if text == quoted:  # Each quote or backslash costs four bytes in the MCP string.
+                                self.assertEqual(preview, text[:limits[count] // 4], label)
+                            self.assertEqual(bool(preview), bool(count), label)
+                            self.assertEqual(one["options"], [preview] * count, label)
+            # Features that fit fill the head, so that the answer's own two limits stop the sections, not their shares.
+            few = ["f"] * 600
+            for applied in (["include_features"], ["clean_hidden", "include_features", "mcp_pack"]):
+                data = hub.briefing_pack(own(header), few, own(sections), applied)
+                self.assertEqual(data["ui_features"], few, applied)
+                self.assertLessEqual(len(json.dumps(data)), hub.BRIEFING_RAW, applied)
+                self.assertLessEqual(double_encoded(data), hub.BRIEFING_DOUBLE, applied)
+                self.assertEqual(data.get("omitted_sections", []), [], applied)
 
     def test_a_section_that_does_not_fit_is_left_out_and_named(self):
         """health with more beside its warnings than its share: it alone goes, and every section after it stays."""

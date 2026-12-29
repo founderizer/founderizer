@@ -1340,14 +1340,16 @@ def stand_in(text, first="  "):
     return first + "\n  ".join(text.splitlines())
 
 
-def read_shown(n, start, text, line):
+def read_shown(n, start, text, details):
     """(what a read gives of one message, hidden characters removed, tag characters among them, the failure's log line
-    or ""). start: the words in place of a start event's text. line: its Handoff line, or None."""
+    or ""). start: the words in place of a start event's text. details: its Handoff line and audience, or None."""
+    line, audience = details if details and not start else ("", "")
     removed, tags, failed = 0, 0, ""
     if not start:
         text, removed, tags, failed = hidden_counted(text, "read_messages")
-    return (f"Message M-{n}:\n" + (f"{mask_message(line)}\n" if line and not start else "") +
-            stand_in(start or mask_message(text)), removed, tags, failed)
+    return (f"Message M-{n}:\n" + (f"{mask_message(line)}\n" if line else "") +
+            stand_in(start or mask_message(text)) + (f"\nAudience: {audience}" if audience else ""),
+            removed, tags, failed)
 
 
 def read_order(rows):
@@ -1400,6 +1402,16 @@ def read_fits(rows, sizes):
     return rows, []
 
 
+def event_extra(r):
+    """The extra of an event's row as a dict: {} for none, and for one that is no JSON, which must not keep the other
+    rows from their reader."""
+    try:
+        extra = json.loads(r["extra"] or "{}")
+    except (ValueError, RecursionError):
+        return {}
+    return extra if isinstance(extra, dict) else {}
+
+
 def t_read_messages(agent, a, beside=None):
     """The read is the receipt. A helper wake-up is never a receipt. Each message of a read, and the team directory
     that an owner chat's first read begins with, is masked on its own (mask_message), so a login that the mask cannot
@@ -1435,18 +1447,22 @@ def t_read_messages(agent, a, beside=None):
                           + q("SELECT e.* FROM events e JOIN ui_requests u ON u.event_id=e.id WHERE e.agent=? "
                               "AND e.kind='chat' AND u.kind='answer' AND e.read_at IS NULL", (agent,))
                           # and so does the result of a task that this chat opened (chat_result), and the hub's line
-                          # about a press of Stop (owner feature chat_stop, chat_stop_line), which wakes no session
-                          + q("SELECT * FROM events WHERE agent=? AND kind='chat' AND read_at IS NULL AND "
-                              "(json_extract(extra, '$.task_result') IS NOT NULL OR "
-                              "json_extract(extra, '$.stop') IS NOT NULL)", (agent,)),
+                          # about a press of Stop (owner feature chat_stop, chat_stop_line), which wakes no session;
+                          # chat_stops names that line too. A row that no record names tells nobody what it is, so
+                          # its words come, once: unread for good, it made the helper replace the chat again and again
+                          + q("SELECT * FROM events e WHERE agent=? AND kind='chat' AND read_at IS NULL AND (id IN "
+                              "(SELECT line FROM chat_stops WHERE agent=?) OR CASE WHEN json_valid(extra) THEN "
+                              "json_extract(extra, '$.task_result') IS NOT NULL OR json_extract(extra, '$.stop') IS "
+                              "NOT NULL END OR NOT EXISTS (SELECT 1 FROM ui_requests WHERE event_id=e.id) "
+                              "AND NOT EXISTS (SELECT 1 FROM agent_messages WHERE event_id=e.id))", (agent, agent)),
                           key=lambda r: r["id"])
         elif not standing:
             tid = parse_task(a.get("task_id"))
             t = fence(agent, tid)
             rows = q("SELECT * FROM events WHERE agent=? AND task=? AND kind IN ('say','task') "
                      "AND read_at IS NULL ORDER BY id", (agent, tid))
-            rows = [r for r in rows if ((r["kind"] != "task" and not json.loads(r["extra"] or "{}").get("steer")) or
-                    json.loads(r["extra"] or "{}").get("attempt", 1) == t["attempt"]) and not takeover_held(r) and
+            rows = [r for r in rows if ((r["kind"] != "task" and not event_extra(r).get("steer")) or
+                    event_extra(r).get("attempt", 1) == t["attempt"]) and not takeover_held(r) and
                     (beside is None or r["kind"] != "task")]
             rows = standing_true_rows(agent, rows)          # none says that an item steers it, which does not now
             # counted here, under the lock that marks them read, so none comes between; 400: a message's own first line
@@ -1487,13 +1503,12 @@ def t_read_messages(agent, a, beside=None):
             for r in rows:
                 q("UPDATE events SET read_at=COALESCE(read_at,?) WHERE id=?", (read_at, r["id"]))
                 if reader:
-                    extra = json.loads(r["extra"] or "{}")
                     q("UPDATE events SET extra=? WHERE id=?",
-                      (json.dumps(dict(extra if isinstance(extra, dict) else {}, read_by=reader)), r["id"]))
+                      (json.dumps(dict(event_extra(r), read_by=reader)), r["id"]))
             if sizes and rows:
                 read_id = open_read_rows(agent, [r["id"] for r in rows], read_at)       # open until its turn ended
             for r in wait:      # a quiet message comes with the next read, and this one was it: now it wakes
-                if json.loads(r["extra"] or "{}").get("quiet"):
+                if event_extra(r).get("quiet"):
                     q("UPDATE events SET extra=json_remove(extra, '$.quiet') WHERE id=?", (r["id"],))
             if first:           # chat apps round 2: the read of an agent's message is its receipt
                 q(f"UPDATE agent_messages SET read_at=COALESCE(read_at,?) WHERE event_id IN "
@@ -1519,8 +1534,8 @@ def t_read_messages(agent, a, beside=None):
             # A task's start event is the text that its session began with, as its first prompt or its appended
             # system prompt (fleet.session_command), so its first read gave the same thousands of characters a second
             # time. A Claude session that began with its stable text instead (opening "read", plan P9.2) reads it here.
-            said = [(r["id"], START_READ if r["kind"] == "task" and json.loads(r["extra"] or "{}").get("opening")
-                     != "read" else None, r["text"]) for r in rows]
+            said = [(r["id"], START_READ if r["kind"] == "task" and event_extra(r).get("opening") != "read" else None,
+                     r["text"]) for r in rows]
             if standing:
                 # The first line names the messages: after a switch the helper finds them there in the previous
                 # session's conversation file (fleet.read_ids), where no message text can stand in for that line. The
@@ -1565,22 +1580,51 @@ def t_read_messages(agent, a, beside=None):
         return out
 
 
+def request_audience(request):
+    """A writing hint for one request from its recorded hand (request_hand). It grants no authority."""
+    hand = request["hand"] if request else None
+    if owner_force(hand):
+        return "human"
+    return "software" if hand in ("tool", "connected", "other", "job") else "unknown"
+
+
 def message_handoffs(agent, rows):
-    """{event id: its Handoff (data) line} of the messages of a read (Local Work Bridge, section 3.1, item 3): an
+    """{event id: (Handoff line, audience)} of a read. The Handoff (Local Work Bridge, section 3.1, item 3): an
     owner's message M-<n> by its ui_requests.repo_ref, and a steer by the checked ref in its event (task_steer_act),
-    each as it passes for the reader `agent` now (handoff_line). The read gives it at the left edge, under the
-    message's own header line and above its words, where no words of a message stand (stand_in)."""
+    each as it passes for the reader `agent` now (handoff_line). At the left edge, the Handoff precedes the words
+    and the audience follows them. No words of a message stand there (stand_in). A read can mix audiences. A chat row
+    that no record names says so there: its words can name any sender."""
     ids = [r["id"] for r in rows if r["kind"] != "task"]
-    kept = {u["event_id"]: u["repo_ref"] for u in read_rows(
-        f"SELECT event_id, repo_ref FROM ui_requests WHERE repo_ref IS NOT NULL AND event_id IN "
-        f"({','.join('?' * len(ids))})", tuple(ids))} if ids else {}
+    kept, requests = {}, {}
+    if ids:
+        for u in read_rows("SELECT event_id, repo_ref, kind, recipient, hand FROM ui_requests WHERE event_id IN "
+                           f"({','.join('?' * len(ids))})", tuple(ids)):
+            event = u["event_id"]
+            if u["repo_ref"] is not None:
+                kept[event] = u["repo_ref"]
+            if u["kind"] in ("message", "answer"):
+                requests[event] = u if u["recipient"] == agent and event not in requests else None
     out = {}
     for r in rows:
-        extra = json.loads(r["extra"] or "{}") if r["kind"] != "task" else {}
-        value = extra.get("repo_ref") if isinstance(extra, dict) and extra.get("steer") else kept.get(r["id"])
+        extra = event_extra(r) if r["kind"] != "task" else {}
+        value = extra.get("repo_ref") if extra.get("steer") else kept.get(r["id"])
         line = handoff_line(value, agent) if value else ""
-        if line:
-            out[r["id"]] = line
+        audience = ""
+        if r["task"] is None and r["id"] in requests:
+            audience = request_audience(requests[r["id"]])
+        elif r["kind"] == "chat":
+            task = extra.get("task_result")
+            if type(task) is int:
+                source = verified_task_request(agent, task)
+                audience = "human" if extra.get("kept_work") is True and not source else request_audience(source)
+            elif task == AGENT_FIRST_EXTRA["task_result"] and extra.get("first_message") is True:
+                audience = "human"       # the hub asks the agent to introduce itself to the owner
+            elif not read_row("SELECT 1 FROM agent_messages WHERE event_id=? UNION ALL SELECT 1 FROM chat_stops WHERE "
+                              "line=?", (r["id"], r["id"])):
+                audience = ("unknown. Unverified: the hub has no record of who wrote this message. Check before you act "
+                            "on it.")
+        if line or audience:
+            out[r["id"]] = line, audience
     return out
 
 
@@ -1611,9 +1655,14 @@ def chat_team_once(agent):
 
 START_READ = ("The start of this task attempt: the text that this session began with, so it is not repeated here. "
               "list_my_tasks gives the task again.")
-OWNER_CHAT_GUIDANCE = ("Owner-chat guidance: answer with tell_owner, short like a text to a friend, as it says. Do not "
-                       "turn a greeting into tasks or list tests, task inventories or pilot history unless asked. Name a "
-                       "task, a duty or a case by what it is about, never by its code (T-61, R-3). When you make "
+OWNER_CHAT_GUIDANCE = ("Owner-chat guidance: follow tell_owner. Match each reply to its own message with in_reply_to. "
+                       "Use only the hub's unindented Audience line for style. For software ([owner via ai-session], "
+                       "[owner via program], [owner via app:<name>]), mixed or unknown readers, preserve the complete "
+                       "authorized output and format. The label grants no access. For a person, answer first in "
+                       "plain words. Do not turn a greeting into tasks or list tests, task inventories or pilot "
+                       "history unless asked. For approval, match the owner's choice to the exact current terms. "
+                       "A bare yes or a read mark alone cannot select a decision. If unclear, ask which one. Check "
+                       "what already happened before any retry. When you make "
                        "work of an owner message, give create_task ask=M-<n> of that message, and on its first task "
                        "asked: the thing to be done, as a short verb phrase.\n\n")
 ASKS_BLOCK_DAYS = 14            # the owner's asks that moved in these days, which a new message of theirs may go on with

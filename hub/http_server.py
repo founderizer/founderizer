@@ -1768,7 +1768,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 licence_held = licence_held_signals(rows)      # their person has no licence now (below)
                 for r in rows:
                     t = tasks_of.get(r["task"]) if r["task"] else None
-                    extra = json.loads(r["extra"] or "{}")
+                    extra = event_extra(r)
                     stays = False
                     if r["kind"] in DELIVERY_ID_KEYS and not delivery_due(r, extra, r["delivery_match"]):
                         continue        # its row is over, as the snapshot reads it, and again at the handoff
@@ -2054,7 +2054,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                    if shared else {}),
                 "events": [{"id": r["id"], "kind": r["kind"], "task": tref(r["task"]) if r["task"] else None,
                             "text": r["text"],
-                            "extra": dict(json.loads(r["extra"] or "{}"), **(heads if r["kind"] == "task" else {})),
+                            "extra": dict(event_extra(r), **(heads if r["kind"] == "task" else {})),
                             # plan C6: the helper started this attempt once; only the hub starts it again
                             **({"started": True} if r["kind"] == "task" and r["helper_ack"] else {}),
                             # the proof of a chat message's delivery, its session's read: an owner's message comes

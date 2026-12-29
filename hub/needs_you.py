@@ -1933,8 +1933,7 @@ def chat_stop_unread(agent, reads):
                      (agent, *wanted)) if wanted else []
     out = []
     for r in rows:
-        extra = json.loads(r["extra"] or "{}")
-        extra = extra if isinstance(extra, dict) else {}
+        extra = event_extra(r)
         if any(extra.get(k) is not None for k in CHAT_STOPPED) or extra.get("read_by") not in (None, runtime):
             continue
         told = extra.get("told")
@@ -2363,9 +2362,8 @@ def chat_stop_act(agent, body, hand, include_closed_older=False):
 
     def closed(r, stop_id):
         in_transaction("chat_stop_act closed")       # each caller is inside the transaction below
-        extra = json.loads(r["extra"] or "{}")
         DB.execute("UPDATE events SET extra=? WHERE id=?",
-                   (json.dumps(dict(extra if isinstance(extra, dict) else {}, stopped=stop_id)), r["event_id"]))
+                   (json.dumps(dict(event_extra(r), stopped=stop_id)), r["event_id"]))
     with transaction():
         if row:
             sid = row["id"]

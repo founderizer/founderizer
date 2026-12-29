@@ -5579,7 +5579,10 @@ CHAT_REPLY = ("EXISTS (SELECT 1 FROM ui_requests u CROSS JOIN owner_reports r ON
 # hub's line about the press, chat_stop_act) never comes: its session reads the line with its next read.
 CHAT_STOPPED = ("stopped", "stop")
 CHAT_OPEN = ("(CASE WHEN read_at IS NOT NULL AND " + CHAT_REPLY + " THEN 0 "      # read and answered: done
-             "WHEN json_valid(extra) IS NOT 1 THEN 1 "                          # no extra, or no JSON: the rule decides
+             # no JSON: the owner's message comes until its reply, and any other words until their read. No extra: the
+             # rule decides
+             "WHEN json_valid(extra)=0 AND read_at IS NOT NULL THEN EXISTS "
+             "(SELECT 1 FROM ui_requests WHERE event_id=events.id) WHEN json_valid(extra) IS NOT 1 THEN 1 "
              "WHEN " + " OR ".join(CHAT_SET.format(k) for k in CHAT_STOPPED) +  # stopped, or the line of a stop
              " THEN 0 "
              "WHEN read_at IS NOT NULL THEN NOT (" +                            # read, with no reply
@@ -5642,8 +5645,10 @@ DELIVERY_MATCH = f"""CASE
                                AND agent=events.agent AND (finished IS NULL OR NOT finished))
     WHEN kind='chat' THEN {CHAT_REPLY}
     END"""
-# takeover_held of a message: the stop of the sharing of that take-over's screen waits for its helper's ack
-DELIVERY_TAKEOVER = """CASE WHEN kind='say' AND json_type(NULLIF(events.extra,''),'$.takeover')='integer' THEN EXISTS (
+# takeover_held of a message: the stop of the sharing of that take-over's screen waits for its helper's ack. One
+# whose data is no JSON waits for none (the CASE stops before json_type, which would fail the whole round)
+DELIVERY_TAKEOVER = """CASE WHEN kind<>'say' OR json_valid(events.extra) IS NOT 1 THEN NULL
+    WHEN json_type(events.extra,'$.takeover')='integer' THEN EXISTS (
     SELECT 1 FROM events c WHERE c.agent=events.agent AND c.kind='takeover_close' AND c.helper_ack IS NULL AND
     json_extract(c.extra,'$.need')=json_extract(events.extra,'$.takeover')) END"""
 

@@ -22,7 +22,7 @@ import fleet
 from leftovers import scratch_home
 import hub
 import threads
-from test_ui_api import check_ends, own_files
+from test_ui_api import check_ends, own_files, quick, ready_records
 
 SESSION = "0b7d5a8e-3c1f-4e2a-9d6b-1f2e3d4c5b6a"
 REASON = "Codex model/list has 0 default models, not one"
@@ -49,10 +49,9 @@ class ScreenFailure(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="fleet-screen-failure-test-")
         own_files(self, self.tmp.name)      # its attachments, which hub.tick() sweeps, and the hub's other files
-        hub.DB = sqlite3.connect(self.tmp.name + "/test.db", check_same_thread=False)
+        hub.DB = quick(sqlite3.connect(self.tmp.name + "/test.db", check_same_thread=False))
         hub.DB.row_factory = sqlite3.Row
-        hub.DB.executescript(hub.SCHEMA)
-        hub.migrate()
+        ready_records(self)
         # This team pins no agent to an address on purpose: these checks are about what a session's records do to a
         # task, they drive two agents' helper routes from this one process, and both would need an address of their
         # own. A hub that tells no agent apart by address takes the name as given (hub.address_checked), and the one

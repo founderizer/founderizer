@@ -1824,7 +1824,7 @@ def need_is_yours(agent, *texts, level=None, checked=()):
 # definitely needs me now"). An item that says in its own words that nothing is needed, or that it is only for their
 # information, is a notice, not a Needs-you item. Nor does a notice get a message of its own (the owner, 17 November
 # 2026: "Dont spam with messages!"): only news that they must have now goes to them, with message_owner, and the rest
-# waits for the next message that they need, or goes nowhere (OWNER_WHEN, message_owner's "only when it changes ...").
+# waits for the next message that they need, or goes nowhere (OWNER_WHEN in hub/mcp_server.py, message_owner's text).
 NOT_A_NEED = re.compile(
     r"\bnothing(?: is| at all)? (?:needed|required)\b|\bno action(?: is)? (?:needed|required)\b"
     r"|\bno need (?:for you )?to (?:act|do|reply|answer|decide)\b|\bnothing (?:needs|for) you\b|\bfyi\b"

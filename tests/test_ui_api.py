@@ -585,7 +585,8 @@ class LandingLock:
         return getattr(self.lock, name)
 
 
-# ---- the template of a test's database. OwnerAPI.connect ran hub.SCHEMA and hub.migrate() for each test. The first
+# ---- the template of a test's database. Each set-up that makes a hub's records for a test (OwnerAPI.connect, and those
+# of the other files, by ready_records) ran hub.SCHEMA and hub.migrate() for each test, 2 to 6 seconds of it. The first
 # such connect of a process keeps the records that they made (_DB_TEMPLATE), and each later one gets a copy of them in
 # place of both (_apply_db_template), with migrate()'s time cells, flags and connection state. Two things find a module
 # that the copy does not fit. A connect whose guard value differs from the template's runs migrate():
@@ -595,10 +596,8 @@ class LandingLock:
 # and CI compares the two for each module in each run. FLEET_DB_TEMPLATE=verify compares them at every connect.
 
 TEMPLATE_MODE = os.environ.get("FLEET_DB_TEMPLATE", "on").strip().lower()      # on, off or verify (template_mode)
-# The OwnerAPI modules that run hub.SCHEMA and hub.migrate() for each test, each with the reason
-TEMPLATE_NOT = {
-    "test_settings_check": "an earlier test leaves hub.TEAM malformed, so slot_fill() skips token_slots_from",
-}
+# The modules whose set-up runs hub.SCHEMA and hub.migrate() for each test, each with the reason
+TEMPLATE_NOT = {}
 # hub's names of what migrate() runs or writes into SQL: the template holds for these same objects. The SQL texts that
 # migrate() joins are not named, since no test changes one. A test that changes another value which migrate() reads,
 # before its connect, adds that name here: without it, its later connects get the template's value with no error.
@@ -653,11 +652,11 @@ def _set_flags(flags):
 
 
 def _apply_db_template(db, template):
-    """The fast path of OwnerAPI.connect on `db`, which is hub.DB, in this order: the template's records; the time
+    """The fast path of ready_records on `db`, which is hub.DB, in this order: the template's records; the time
     cells of migrate() at hub.now() and the process's boot, which no trigger journals (the clock of the comparison in
     OwnerAPIDBTemplateGuardTest differs from the template's, so a cell left out fails it); the five flags; the
-    owner-state journal's connection (state_cursor_schema); and the TEMP triggers and function of the connection, which
-    no copy carries (topics_wire)."""
+    owner-state journal's connection, and its look at the registered logins (state_cursor_schema); and the TEMP
+    triggers and function of the connection, which no copy carries (topics_wire)."""
     template["conn"].backup(db)
     t = hub.now()
     db.execute("UPDATE roles SET created=?, updated=?", (t, t))
@@ -671,6 +670,7 @@ def _apply_db_template(db, template):
     hub.CHAT_STOP_TOOL_SCHEMA.update(db=db, **template["chat_stop_schema"])
     hub.CURSOR_DB = db
     hub.CURSOR_RECORDED = hub.CURSOR_EXTERNAL
+    hub.login_look()
     errors = hub.topics_wire(db, again=True)
     if errors:
         raise RuntimeError(f"topics_wire failed on template DB: {errors}")
@@ -678,7 +678,8 @@ def _apply_db_template(db, template):
 
 def _db_snapshot(db):
     """What a connect leaves: each row of main's sqlite_master and of each of its tables, the connection's TEMP
-    schema, migrate()'s five flags, and the owner-state journal's and the topics' hold of the connection."""
+    schema, migrate()'s five flags, the owner-state journal's and the topics' hold of the connection, and the logins of
+    the last look."""
     tables = [r[0] for r in db.execute("SELECT name FROM main.sqlite_master WHERE type='table' ORDER BY name")]
     return {"schema": [tuple(r) for r in db.execute("SELECT type, name, tbl_name, sql FROM main.sqlite_master "
                                                     "ORDER BY type, name")],
@@ -688,7 +689,7 @@ def _db_snapshot(db):
                                                   "ORDER BY type, name")],
             "flags": {key: bool(value) for key, value in _flag_values().items()},
             "chat_stop_tool_ready": hub.chat_stop_tool_ready(), "chat_stop_uid_col": hub.chat_stop_uid_column_ready(),
-            "cursor_on": hub.cursor_on(), "recorded": hub.CURSOR_RECORDED,
+            "cursor_on": hub.cursor_on(), "recorded": hub.CURSOR_RECORDED, "logins": hub.LOGINS_SEEN[0],
             "wired": hub.WIRED["db"] is db and not hub.WIRED["errors"]}
 
 
@@ -716,6 +717,7 @@ def _verify_db_template(template):
     t = clock()
     hub.now = lambda _t=t: _t
     try:
+        hub.ensure_topics_wired()       # as in ready_records
         hub.DB.executescript(hub.SCHEMA)
         problems = hub.migrate()
         real = _db_snapshot(hub.DB)
@@ -746,6 +748,44 @@ def _verify_db_template(template):
                              "TEMPLATE_NOT (test_ui_api.py):\n" + "\n".join(lines))
 
 
+def ready_records(test, new=True):
+    """A hub's records in hub.DB for `test`, which opened it (quick): hub.SCHEMA and hub.migrate(), or a copy of the
+    template for a new file (_apply_db_template), but for the modules of TEMPLATE_NOT. A file with bytes (not `new`)
+    always runs migrate(): some modules connect again on the test's own records, and no template is made from them."""
+    global _DB_TEMPLATE
+    mode, module, guard = template_mode(), _owner_module(test), _template_guard()
+    copies = new and mode != "off" and module not in TEMPLATE_NOT
+    if new:
+        hub.LOGINS_SEEN[0] = None       # as in a new process: no look at the logins of the test before (login_look)
+    fits = (copies and _DB_TEMPLATE is not None
+            and _template_matches(_DB_TEMPLATE["guard"], guard))
+    if fits and mode == "on" and module in _TEMPLATE_CHECKED:
+        _apply_db_template(hub.DB, _DB_TEMPLATE)
+        return
+    if fits:
+        _verify_db_template(_DB_TEMPLATE)
+        _TEMPLATE_CHECKED.add(module)
+        return
+    # A hub's start wires its connection before the first statement, and migrate() does it again at its end. A new file
+    # has no table yet at the start, so the first time makes no trigger. A connection that is not wired then is wired at
+    # migrate()'s first write, with 570 TEMP triggers, and SQLite reads them all again at each ALTER TABLE: 2.2 seconds
+    # in place of 0.8.
+    if new:
+        hub.ensure_topics_wired()
+    hub.DB.executescript(hub.SCHEMA)
+    problems = hub.migrate()
+    # The first connect of a process makes the template, but not of a module of TEMPLATE_NOT, and not from records
+    # that lack a part of their schema.
+    if (copies and _DB_TEMPLATE is None and not problems
+            and hub.MEMORY_FTS[0] and hub.HISTORY_FTS[0] and hub.KNOWLEDGE_FTS[0]):
+        memory = sqlite3.connect(":memory:", check_same_thread=False)
+        atexit.register(memory.close)
+        hub.DB.backup(memory)
+        _DB_TEMPLATE = {"conn": memory, "flags": {key: bool(value) for key, value in _flag_values().items()},
+                        "chat_stop_schema": {k: hub.CHAT_STOP_TOOL_SCHEMA[k] for k in ("has_uid_col", "ready")},
+                        "guard": guard}
+
+
 class OwnerAPI(unittest.TestCase):
     patience = PATIENCE     # a class whose one call runs a whole owner command waits longer (test_agent_remove)
 
@@ -774,36 +814,11 @@ class OwnerAPI(unittest.TestCase):
         self.base = "http://127.0.0.1:" + str(self.server.server_port)
 
     def connect(self):
-        """hub.DB at self.path, with hub.SCHEMA and hub.migrate(), or with a copy of the template for a new file
-        (_apply_db_template), but for the modules of TEMPLATE_NOT. A file with bytes always runs migrate():
-        some modules call connect() again on the test's own records, and no template is made from them."""
-        global _DB_TEMPLATE
+        """hub.DB at self.path, with a hub's records (ready_records)."""
         existing = os.path.exists(self.path) and os.path.getsize(self.path) > 0
         hub.DB = quick(sqlite3.connect(self.path, check_same_thread=False))
         hub.DB.row_factory = sqlite3.Row
-        mode, module, guard = template_mode(), _owner_module(self), _template_guard()
-        copies = not existing and mode != "off" and module not in TEMPLATE_NOT
-        fits = (copies and _DB_TEMPLATE is not None
-                and _template_matches(_DB_TEMPLATE["guard"], guard))
-        if fits and mode == "on" and module in _TEMPLATE_CHECKED:
-            _apply_db_template(hub.DB, _DB_TEMPLATE)
-            return
-        if fits:
-            _verify_db_template(_DB_TEMPLATE)
-            _TEMPLATE_CHECKED.add(module)
-            return
-        hub.DB.executescript(hub.SCHEMA)
-        problems = hub.migrate()
-        # The first connect of a process makes the template, but not of a module of TEMPLATE_NOT, and not from records
-        # that lack a part of their schema.
-        if (copies and _DB_TEMPLATE is None and not problems
-                and hub.MEMORY_FTS[0] and hub.HISTORY_FTS[0] and hub.KNOWLEDGE_FTS[0]):
-            memory = sqlite3.connect(":memory:", check_same_thread=False)
-            atexit.register(memory.close)
-            hub.DB.backup(memory)
-            _DB_TEMPLATE = {"conn": memory, "flags": {key: bool(value) for key, value in _flag_values().items()},
-                            "chat_stop_schema": {k: hub.CHAT_STOP_TOOL_SCHEMA[k] for k in ("has_uid_col", "ready")},
-                            "guard": guard}
+        ready_records(self, new=not existing)
 
     def tearDown(self):
         # Bound shutdown() and join() so a stuck serve_forever loop fails fast with diagnostics instead of hanging CI.
@@ -2080,7 +2095,7 @@ class NewModule(TemplateConnect):
     """A test of a module that no list names."""
 
 
-Excluded.__module__ = "test_settings_check"
+Excluded.__module__ = "test_of_an_excluded_file"
 NewModule.__module__ = "test_of_a_new_file"
 
 
@@ -2092,8 +2107,11 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
 
     def setUp(self):
         module = sys.modules[__name__]
-        for name, value in (("_DB_TEMPLATE", None), ("TEMPLATE_MODE", "on"), ("_TEMPLATE_CHECKED", {"test_ui_api"})):
-            kept = patch.object(module, name, value)
+        for of, name, value in ((module, "_DB_TEMPLATE", None), (module, "TEMPLATE_MODE", "on"),
+                                (module, "_TEMPLATE_CHECKED", {"test_ui_api"}),
+                                (module, "TEMPLATE_NOT", {"test_of_an_excluded_file": "its reason"}),
+                                (hub, "LOGINS_SEEN", [None]), (hub, "FULL_COPIES", collections.Counter())):
+            kept = patch.object(of, name, value)
             kept.start()
             self.addCleanup(kept.stop)
         state = (hub.DB, hub.CURSOR_DB, hub.CURSOR_RECORDED, dict(hub.WIRED), _flag_values(), hub.CHANGE["boot"],
@@ -2128,10 +2146,21 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
 
     def migrated(self, name, kind=TemplateConnect):
         """connected(), and whether hub.migrate() ran: a spy on page_usage_fill, which each migrate() calls, and which
-        is no name of the guard value, so that the spy changes no path."""
-        with patch.object(hub, "page_usage_fill", wraps=hub.page_usage_fill) as spy:
+        is no name of the guard value, so that the spy changes no path. Its connection was wired before there was a
+        table, as at a hub's start."""
+        tables, real = [], hub.ensure_topics_wired
+
+        def wire(db=None):
+            tables.append(hub.DB.execute("SELECT count(*) FROM main.sqlite_master").fetchone()[0])
+            real(db)
+
+        hub.LOGINS_SEEN[0] = (("salt", "hash", 9),)                 # of a test before, whose login did not go here
+        with patch.object(hub, "page_usage_fill", wraps=hub.page_usage_fill) as spy, \
+                patch.object(hub, "ensure_topics_wired", wire):
             self.connected(name, kind)
-        return spy.call_count > 0
+        self.assertEqual(tables[:1], [0] * spy.called)
+        self.assertEqual((hub.LOGINS_SEEN[0], hub.FULL_COPIES["removed"]), ((), 0))
+        return spy.called
 
     def built(self):
         """The template, made by a connect at the real clock."""
@@ -2176,7 +2205,7 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
             real = self.made("real.db", self.real_path)
             # migrate()'s state of the process, wrong, which the copy sets again
             _set_flags({key: not value for key, value in _flag_values().items()})
-            hub.CURSOR_DB, hub.CURSOR_RECORDED = None, -1
+            hub.CURSOR_DB, hub.CURSOR_RECORDED, hub.LOGINS_SEEN[0] = None, -1, (("salt", "hash", 9),)
             hub.WIRED.update(db=None, errors=())
             hub.CHAT_STOP_TOOL_SCHEMA.update(db=None, has_uid_col=False, ready=False)
             fast = self.made("fast.db", lambda db: _apply_db_template(db, template))
@@ -2200,7 +2229,7 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
         self.assertEqual(sorted(real["rows"]), sorted(fast["rows"]))
         for table in real["rows"]:
             self.assertEqual(real["rows"][table], fast["rows"][table], table)
-        for key in ("temp", "flags", "cursor_on", "recorded", "wired", "pragmas", "external", "write"):
+        for key in ("temp", "flags", "cursor_on", "recorded", "logins", "wired", "pragmas", "external", "write"):
             self.assertEqual(real[key], fast[key], key)
         self.assertEqual(_snapshot_diff(real, fast), [])
 
@@ -2261,10 +2290,12 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
         self.assertIs(_DB_TEMPLATE, template)
         self.assertIsNone(template["conn"].execute("SELECT v FROM kv WHERE k='kept'").fetchone())
         hub.DB.close()
-        with patch.object(sys.modules[__name__], "_DB_TEMPLATE", None):
-            test.connect()          # makes no template of a file with bytes
+        with patch.object(sys.modules[__name__], "_DB_TEMPLATE", None), \
+                patch.object(hub, "ensure_topics_wired", wraps=hub.ensure_topics_wired) as wired:
+            test.connect()          # makes no template of a file with bytes, and runs migrate() as a hub's start does
             self.dbs.append(hub.DB)
             self.assertIsNone(_DB_TEMPLATE)
+            self.assertTrue(wired.called)
         self.assertEqual(hub.kv_get("kept"), "the test row")
 
     def test_the_first_copy_of_each_module_is_compared_and_the_later_ones_are_not(self):
@@ -2340,8 +2371,9 @@ class OwnerAPIDBTemplateGuardTest(unittest.TestCase):
                 ("off", lambda: patch.object(module, "TEMPLATE_MODE", "off"), TemplateConnect),
                 ("an excluded module", contextlib.nullcontext, Excluded)):
             with self.subTest(label), change():
-                self.assertTrue(self.migrated(f"{label}.db", kind))
-                self.assertIsNone(_DB_TEMPLATE)
+                for n in range(2):              # and the next connect makes its records too
+                    self.assertTrue(self.migrated(f"{label}-{n}.db", kind))
+                    self.assertIsNone(_DB_TEMPLATE)
         with patch.object(module, "TEMPLATE_MODE", "verify"):
             self.built()
         self.assertEqual(_DB_TEMPLATE["flags"], dict.fromkeys(TEMPLATE_FLAGS, True))

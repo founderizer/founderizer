@@ -1982,6 +1982,20 @@ def start_task_source(t):
     return row["request_id"] if row else None
 
 
+def verified_task_request(agent, task_id):
+    """One receipt from this chat, for this agent's task, naming one message to the same agent.
+    The receipt, not the task title, the order of the messages or a claim in a message, proves the link."""
+    if type(task_id) is not int or not 0 < task_id < 2 ** 63:
+        return None
+    rows = read_rows("SELECT u.request_id, u.origin, u.hand, u.recipient, u.created FROM tool_commands c "
+                     "JOIN tasks t ON t.id=? AND t.owner=c.agent "
+                     "LEFT JOIN ui_requests u ON u.request_id=c.request_id AND u.kind='message' "
+                     "AND u.recipient=c.agent "
+                     "WHERE c.agent=? AND c.tool='start_task' AND json_extract(c.receipt, '$.task')=? LIMIT 2",
+                     (task_id, agent, task_id))
+    return rows[0] if len(rows) == 1 and rows[0]["request_id"] else None
+
+
 def chat_result(task_id, *, finishing=False):
     """A task that an agent opened from its owner chat (start_task) ended: its result goes back into that chat by
     itself, as open work goes back into its conversation (conversation_result), and the chat tells the owner with
@@ -2020,9 +2034,10 @@ def chat_result(task_id, *, finishing=False):
             + (f" Where: {clip(t['where_'], 300)}" if t["where_"] else "")
             + (f" The owner tagged {labels} for this work, and {names} got no task and no message in it: say why in "
                f"your words to the owner." if left else "") +
-            " Tell the owner in a few words what came of it, with message_owner"
-            + (": your next message_owner goes where they wrote that message." if source else ".")
-            + " It needs no other reply.")
+            (" Tell the owner what came of it with message_owner. Follow tell_owner for this audience. Keep the "
+             "full output for software or a requested format." if source else
+             " Tell the owner in a few words what came of it, with message_owner.")
+            + " Give result_for as this result message's M-number. It needs no other reply.")
     with transaction():
         # A chat event has no session task. Its indexed about names the task whose result it carries.
         # A retry checks the original event even after it was read. A new attempt has its own result.
@@ -2060,28 +2075,101 @@ def result_reads(agent, new):
     task_result that is no task (AGENT_FIRST_EXTRA), so it never waits."""
     if not new:
         q("UPDATE events SET extra=json_set(extra, '$.told', 0) WHERE agent=? AND kind='chat' AND "
-          "json_extract(extra, '$.told')='waits'", (agent,))
+          "CASE WHEN json_valid(extra) THEN json_extract(extra, '$.told')='waits' END", (agent,))
     for r in new:
-        extra = json.loads(r["extra"] or "{}")
-        if isinstance(extra, dict) and type(extra.get("task_result")) is int:
+        if type(event_extra(r).get("task_result")) is int:
             q("UPDATE events SET extra=json_set(extra, '$.told', 'waits') WHERE id=?", (r["id"],))
 
 
-def result_to_tell(agent):
-    """The task result that this owner chat read and has not told yet, oldest first (result_reads): (its event id, the
-    ui_requests row of the owner's message that opened its task, or None). Its next message_owner is the answer to that
-    message, and goes where the message came from (message_route): a result of work that the owner asked for in the app
-    stays in the app, and one asked for in a chat app goes to that chat as a reply to the message. Before, it went
-    where the owner had last written from a chat app, which could be a chat where they had asked for nothing. None
-    when no result waits."""
-    row = q1("SELECT id, extra FROM events WHERE agent=? AND kind='chat' AND json_extract(extra, '$.told')='waits' "
-             "ORDER BY id LIMIT 1", (agent,))
-    if not row:
+def check_reply_changes(agent, request_id, *, unnamed=False):
+    """The owner may have changed a request after a read. Stop cuts a turn, not an open task.
+    A manager's reply without a name cannot rule out the message that Stop removed from the waiting list."""
+    pending = read_rows("SELECT s.request FROM chat_stops s JOIN events e ON e.id=s.line "
+                        "WHERE s.agent=? AND e.read_at IS NULL UNION ALL "
+                        "SELECT u.replaces_request_id FROM events e JOIN ui_requests u ON u.event_id=e.id "
+                        "WHERE e.agent=? AND e.read_at IS NULL AND u.recipient=e.agent AND u.kind='message' "
+                        "AND u.replaces_request_id IS NOT NULL", (agent, agent))
+    if not pending:
+        return
+    head = correction_head(request_id) if request_id else None
+    # A Stop on the answer to a card also applies to the message on which the card was raised.
+    if unnamed or any(correction_head(r) == head for r in chat_stop_asks(agent, [r[0] for r in pending])):
+        raise ToolError("The owner corrected or stopped a request. Call read_messages before starting or reporting "
+                        "work. Check what took effect. Report any completed or uncertain action for the original "
+                        "request without repeating it.")
+
+
+# In both refusals of a result that words may have given already: the hub knows only that no number was sent for it. An
+# answer can stand before the words that a refusal shows, and one that waits or failed is in the owner's app all the same.
+LOOK_AT_SENT = ("Look first at all that you sent the owner since the result came, also what waits or failed. If that gives "
+                "the result already, do not send it again. If you are not sure, send nothing for it and ask your lead "
+                "or manager.")
+
+
+def result_to_tell(agent, ref):
+    """A read task result named by its message id, and its verified source. A first word ('new') consumes none.
+    A closing read clears the wait but keeps the identity of an untold result. A retry of a successful write is
+    answered by agent_write before this lookup. The caller holds the lock through the write.
+
+    A hub from before result_for gave the oldest waiting result to any words of its agent. After a step back to such a
+    hub and forward again, `told` names a report that can be about something else, with no `told_ref` beside it. The
+    refusal shows the agent those words and a code made from them; "M-7 again <code>" then goes as a first send, once.
+    That form is for such a result alone: with the number of one that no older hub counted, it is another result's form
+    with a wrong number, and its words would go to another chat. With no such report there is nothing to check, so no
+    form is given."""
+    if ref == "new":
         return None
-    t = q1("SELECT * FROM tasks WHERE id=?", (json.loads(row["extra"])["task_result"],))
-    source = start_task_source(t) if t else None
-    return row["id"], (q1("SELECT request_id, origin FROM ui_requests WHERE request_id=? AND kind='message'", (source,))
-                       if source else None)
+    if ref is None:
+        if read_row("SELECT 1 FROM events WHERE agent=? AND kind='chat' AND read_at IS NOT NULL AND "
+                    "CASE WHEN json_valid(extra) THEN json_extract(extra, '$.told')='waits' END LIMIT 1", (agent,)):
+            raise ToolError("A result waits. Give result_for as the result message's M-number, or new for a "
+                            "separate message. Nothing was sent.")
+        return None
+    ref, *seen = ref.split()
+    row = read_row("SELECT id, created, extra FROM events WHERE id=? AND agent=? AND kind='chat' "
+                   "AND read_at IS NOT NULL AND json_valid(extra)", (int(ref[2:]), agent))
+    extra = json.loads(row["extra"] or "{}") if row else {}
+    task_id = extra.get("task_result") if isinstance(extra, dict) else None
+    told = extra.get("told") if isinstance(extra, dict) else None
+    unsure = type(told) is int and 0 < told < 2 ** 63 and "told_ref" not in extra
+    if (type(task_id) is not int or not 0 < task_id < 2 ** 63 or extra.get("generation") != kv_get("db_id") or
+            not (unsure or told == "waits" or (type(told) is int and told == 0))):
+        raise ToolError("Give result_for as the M-number of an untold result you read in this chat. Nothing was sent.")
+    task = read_row("SELECT state, attempt, delivered, source_conversation FROM tasks WHERE id=? AND owner=?",
+                    (task_id, agent))
+    # Results from older sessions have no attempt or state. They must follow the latest delivery.
+    legacy = not any(k in extra for k in ("result_request", "result_attempt", "result_state"))
+    current = task and task["state"] in TERMINAL
+    if current and legacy:
+        current = task["delivered"] and task["delivered"] <= row["created"]
+    elif current:
+        current = extra.get("result_attempt") == task["attempt"] and extra.get("result_state") == task["state"]
+    if not current:
+        raise ToolError("That result is no longer current. Check the task and any past action. Nothing was sent.")
+    if unsure:
+        said = read_row("SELECT text FROM owner_reports WHERE id=? AND agent=? AND pushed=1", (told, agent))
+        if not said:
+            raise ToolError(f"An earlier version of the hub counted {ref} as told, and what it sent is not on its "
+                            f"records. Send nothing for it and tell your lead or manager. Nothing was sent.")
+        code = hashlib.sha256(f"{ref} {told} {said['text']}".encode()).hexdigest()[:6]
+        if seen != ["again", code]:
+            raise ToolError(f"An earlier version of the hub counted {ref} as told with these words: "
+                            f"{json_one_line(clip(said['text'], 200))}. {LOOK_AT_SENT} Else send it with result_for "
+                            f"'{ref} again {code}': it goes to the chat that asked. Nothing was sent.")
+    elif seen:
+        raise ToolError(f"No earlier version of the hub counted {ref} as told, so this 'again' belongs to another "
+                        f"result. Check which result your words give, and name that one. Nothing was sent.")
+    source = verified_task_request(agent, task_id)
+    # A retained task keeps its removed conversation's id (person_remove). A missing request by itself is
+    # not proof of retained work. Never use the most recent chat for a result that belongs only in the app.
+    if not source and task["source_conversation"] is not None and (legacy or extra.get("kept_work") is True) and \
+            not read_row("SELECT 1 FROM conversations WHERE id=?", (task["source_conversation"],)):
+        return row["id"], None
+    if not source or (not legacy and extra.get("result_request") != source["request_id"]):
+        raise ToolError("The original request could not be verified. Report the missing link to your line. "
+                        "Nothing was sent.")
+    check_reply_changes(agent, source["request_id"])
+    return row["id"], source
 
 
 # The characters at which a line ends (str.splitlines) that JSON keeps as they are when a dump keeps a text's own

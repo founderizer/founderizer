@@ -23,7 +23,7 @@ from unittest.mock import patch
 import hub
 import refusal_words
 from refusal_words import CODE, HOLE, WORDS, Coded, answer, fields, holes, refusal_body, shown, words
-from test_ui_api import OwnerAPI, own_files, quick
+from test_ui_api import OwnerAPI, own_files, quick, ready_records
 from leftovers import ROOT, hub_code_files, hub_source
 
 KIT = ROOT
@@ -735,8 +735,7 @@ class Paths(unittest.TestCase):
         self.before = hub.DB, hub.TEAM
         hub.DB = quick(sqlite3.connect(":memory:", check_same_thread=False))
         hub.DB.row_factory = sqlite3.Row
-        hub.DB.executescript(hub.SCHEMA)
-        hub.migrate()
+        ready_records(self)
         hub.TEAM = {"addresses": {"owner": "127.0.0.1", "hub": "127.0.0.2"},
                     "agents": {"manager": {"role": "manager", "runtime": "claude", "machine": "hub", "can": []}}}
         hub.kv_set("db_id", "test-generation")

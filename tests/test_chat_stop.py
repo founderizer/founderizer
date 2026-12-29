@@ -172,6 +172,59 @@ class ChatStop(test_ui_api.OwnerAPI):
         self.assertEqual((report["in_reply_to"], report["turn"]), (None, correction["request_id"]))
         self.assertIsNone(hub.unanswered_owner_message("manager"))
 
+    def test_the_managers_answer_waits_for_an_unread_change_and_an_alert_goes_at_once(self):
+        """message_owner of the manager, with a Stop or a correction that it did not read. An answer can be for the
+        changed request, so it waits for the read. An alert is urgent and about something else, so it goes, and the
+        same call again, as after a lost answer, sends nothing more. Bugs: an answer to a stopped request goes out, or
+        a customer's urgent news waits for a read."""
+        def message_owner(news, text, request_id):
+            return hub.call_tool("manager", "message_owner", {"news": news, "text": text, "request_id": request_id},
+                                 None)
+
+        def told():
+            return [r["text"] for r in hub.q("SELECT text FROM owner_reports WHERE agent='manager' ORDER BY id")]
+
+        for change in ("stop", "correction"):
+            with self.subTest(change):
+                asked = self.send(f"Write the release notes, {change}.", "manager")["request_id"]
+                self.read("manager")
+                if change == "stop":
+                    self.assertTrue(self.press(asked, "manager")[1]["changed"])
+                else:
+                    self.send("Only the notes of the hub.", "manager", replaces_request_id=asked)
+                before, answer, alert = told(), str(uuid.uuid4()), str(uuid.uuid4())
+                said, error = message_owner("answer", f"The notes are ready, {change}.", answer)
+                self.assertTrue(error, said)
+                self.assertIn("corrected or stopped", said)
+                first = message_owner("alert", f"The shop is down, {change}.", alert)
+                self.assertFalse(first[1], first[0])
+                self.assertEqual(message_owner("alert", f"The shop is down, {change}.", alert), first)
+                self.assertEqual(told(), before + [f"The shop is down, {change}."])
+                self.assertIn("Stop" if change == "stop" else "Only the notes of the hub.", self.read("manager"))
+                said, error = message_owner("answer", f"The notes are ready, {change}.", answer)
+                self.assertFalse(error, said)
+                self.assertEqual(told()[-1], f"The notes are ready, {change}.")
+
+    def test_the_manager_reads_a_stop_line_whose_data_is_damaged(self):
+        """The manager's stop line is a "say". One with no readable data comes with its words, and stops no read. The
+        bug: each read of the manager's failed, so the Stop and all that came after it stayed unread."""
+        asked = self.send("Write the release notes of the week.", "manager")
+        self.read("manager")
+        self.assertTrue(self.press(asked["request_id"], "manager")[1]["changed"])
+        hub.q("UPDATE events SET extra='{\"stop\":' WHERE id=(SELECT line FROM chat_stops)")
+
+        def answer():
+            return hub.call_tool("manager", "message_owner", {"news": "answer", "text": "The notes are not written.",
+                                                              "request_id": str(uuid.uuid4())}, None)
+
+        said, error = answer()
+        self.assertTrue(error, said)
+        self.assertIn("corrected or stopped", said)
+        self.assertIn(f"pressed Stop in this chat for their message M-{asked['event_id']}", self.read("manager"))
+        self.assertIn("No unread messages.", self.read("manager"))
+        said, error = answer()
+        self.assertFalse(error, said)
+
     def test_a_stopped_message_is_late_only_while_its_stop_is_not_over_and_keeps_nothing_waiting(self):
         """A stopped message keeps no runtime switch waiting, and after the correction's reply the words of its task
         ask for no more message to the owner. The timer says that it is late only while its stop is not over: a turn

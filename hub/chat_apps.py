@@ -3108,7 +3108,9 @@ def item_owned(r):
     Inside chat_give's transaction, so it only reads, and nothing that it calls commits (read_row, owner_since,
     owner_handle).
 
-    - An item that names a request (`request_id`) goes to the chat of that message of the owner's: a report that
+    - A pushed reply carries a task result. Check that the same agent can still reply to the original message
+      through the same account, including when the owner sends it again.
+    - Other items that name a request (`request_id`) go to the chat of that message of the owner's: a report that
       answers it (chat_answer), the signals of its read (chat_read_signals), and an agent's first word that takes the
       route of the owner's newest message (owner_route). It is the owner's while that message's sender is a handle
       (origin_owned). An item whose request the hub no longer has, because the owner deleted its agent, is given as
@@ -3120,6 +3122,13 @@ def item_owned(r):
       Discord, where it has no recipient, it is given as before.
     - Every other item is given as before: an item of a person's conversation, a fixed reply of the hub (one of its
       own sentences, in answer to the message that asked), and a link or unlink item."""
+    if r["kind"] == "message" and r["report"] is not None and r["reply_to"] is not None:
+        report = read_row("SELECT agent FROM owner_reports WHERE id=? AND pushed=1", (r["report"],))
+        if report:
+            source = read_row("SELECT request_id, origin, recipient, created FROM ui_requests "
+                              "WHERE request_id=? AND kind='message'", (r["request_id"],))
+            route = result_route(report["agent"], source)
+            return bool(route) and all(route[k] == r[k] for k in ("account", "app", "chat", "recipient", "reply_to"))
     if r["request_id"]:
         asked = read_row("SELECT origin FROM ui_requests WHERE request_id=? AND origin IS NOT NULL", (r["request_id"],))
         return not asked or origin_owned(json.loads(asked["origin"]))
@@ -3822,6 +3831,47 @@ def message_route(agent, row):
     return None
 
 
+def result_route(agent, source):
+    """The current route for this task result, or the owner's app alone. A new account can reuse an old name."""
+    route = message_route(agent, source) if source and source["recipient"] == agent else None
+    if not route:
+        return None
+    removed = kv_get(CHAT_REMOVED + route["account"])
+    if removed is not None and source["created"] <= float(removed):
+        return None
+    reply = json.loads(source["origin"]).get("id")
+    return dict(route, reply_to=reply) if reply else None
+
+
+def results_elsewhere(agent, route):
+    """The results that this owner chat read and did not tell, whose words go to another chat than `route` (None: the
+    app alone), by M-number. A closing read ends their wait, not this: the words of one, sent with no number, went to
+    the owner's latest chat, and its number still sent it to the chat that asked. Only results that result_for can
+    still take count (result_to_tell): the task's newest end. One of the older format has no attempt, state and
+    request in its data: it counts by its time, and with the request that the records prove, or as kept work."""
+    older = " AND ".join(f"json_type(x, '$.{k}') IS NULL" for k in ("result_request", "result_attempt", "result_state"))
+    rows = read_rows(f"SELECT e.id, {older} AS older, t.id AS task, t.source_conversation, u.request_id, u.origin, "
+                     "u.recipient, u.created FROM (SELECT id, created, CASE WHEN json_valid(extra) THEN extra ELSE "
+                     "'{}' END AS x FROM events WHERE agent=? AND kind='chat' AND read_at IS NOT NULL) e "
+                     f"JOIN tasks t ON t.id=json_extract(x, '$.task_result') AND CASE WHEN {older} THEN t.owner=? AND "
+                     f"t.state IN {TERMINAL} AND t.delivered<=e.created ELSE t.attempt=json_extract(x, "
+                     "'$.result_attempt') AND t.state=json_extract(x, '$.result_state') END "
+                     "LEFT JOIN ui_requests u ON u.request_id=json_extract(x, '$.result_request') "
+                     "WHERE json_extract(x, '$.told')=0 AND json_extract(x, '$.generation')=? ORDER BY e.id",
+                     (agent, agent, kv_get("db_id")))
+    def where(way):
+        return way and (way["account"], way["chat"])
+    away = []
+    for r in rows:
+        source = verified_task_request(agent, r["task"]) if r["older"] else r
+        if not source and (r["source_conversation"] is None or
+                           read_row("SELECT 1 FROM conversations WHERE id=?", (r["source_conversation"],))):
+            continue
+        if where(result_route(agent, source)) != where(route):
+            away.append(f"M-{r['id']}")
+    return away
+
+
 def owner_wrote_last_in_app(agent):
     """True when the owner's newest chat message to this agent came from the app (it has no origin): message_owner
     then stays in the app, where the owner talks to the agent now, as its description says ("where the owner last
@@ -3891,9 +3941,19 @@ def t_message_owner(agent, a):
             fields["task"] = a.get("task")
         elif "task" in a:
             raise ToolError("Give task only with news update. Leave it out for alert or answer.")
+    if "result_for" in a:
+        ref = a["result_for"]
+        if not chat_context(agent) or not isinstance(ref, str) or (ref != "new" and not (
+                re.fullmatch(r"M-[1-9][0-9]{0,18}( again( [0-9a-f]{6})?)?", ref) and
+                int(ref.split()[0][2:]) < 2 ** 63)):
+            raise ToolError("Give result_for as the result message's M-number, or new for a separate message.")
+        fields["result_for"] = ref
     command, old = agent_write(agent, "message_owner", a, fields)
     if old:
         return json.dumps(old)
+    if fields.get("news") == "answer":
+        # A manager's requested answer has no request id. An urgent alert still goes through independently.
+        check_reply_changes(agent, None, unnamed=True)
     if chat_paused():
         raise ToolError("Refused: the owner turned on Pause all for chat apps. Nothing was sent.")
     t0 = now()
@@ -3903,12 +3963,17 @@ def t_message_owner(agent, a):
             if ids or page_ids:
                 raise ToolError("A task thread cannot hold files. Send the update without files.")
             return keep_thread_update(agent, tid, text, command, t0)
-    told = result_to_tell(agent) if chat_context(agent) else None
+    told = result_to_tell(agent, fields.get("result_for")) if chat_context(agent) else None
     if told:        # it tells a task's result: it answers the owner's message that opened that task, where it came from
-        route = message_route(agent, told[1])
+        route = result_route(agent, told[1])
     else:
         route = None if owner_wrote_last_in_app(agent) else owner_route(agent)
-    reply_to = json.loads(told[1]["origin"]).get("id") if told and route else None
+        away = results_elsewhere(agent, route) if chat_context(agent) and "result_for" not in fields else ()
+        if away:
+            raise ToolError("Read, with no number sent for it, for another chat than the owner's latest: "
+                            f"{', '.join(away[-5:])}. {LOOK_AT_SENT} Else give result_for as the result message's "
+                            "M-number. For a separate message give new. Nothing was sent.")
+    reply_to = route["reply_to"] if told and route else None
     rows = chat_files_rows(agent, ids, route["app"] if route else None, t0)
     page_rows = page_link_rows(agent, page_ids) if page_ids else []
     with transaction():
@@ -3922,7 +3987,8 @@ def t_message_owner(agent, a):
                           request_id=route["request"], files=files) \
             if route else None
         if told:
-            DB.execute("UPDATE events SET extra=json_set(extra, '$.told', ?) WHERE id=?", (rid, told[0]))
+            DB.execute("UPDATE events SET extra=json_set(extra, '$.told', ?, '$.told_ref', 1) WHERE id=?",
+                       (rid, told[0]))
         answer = {"ok": True, "report": rid,
                   "via": {"app": route["app"], "account": route["account"]} if route else None}
         if queued_failure(item):            # in the app, and not sent: the agent is told why

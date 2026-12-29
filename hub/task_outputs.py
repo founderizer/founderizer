@@ -448,13 +448,13 @@ def came_after(t, first, newest):
     whole = not more or contact_session(t["owner"], (None, tref(t["id"]), str(t["attempt"])))
     branches, owner, words, answers, people, outcomes, hub, checks = [], [], [], [], [], [], [], []
     triggers, refs = set(), {}
-    for e in read_rows(f"SELECT e.id, e.kind, e.text, e.extra, {HUB_LINE} AS own, m.id AS am, m.sender, "
+    for e in read_rows(f"SELECT e.id, e.kind, e.task, e.text, e.extra, {HUB_LINE} AS own, m.id AS am, m.sender, "
                        f"m.text AS words, m.wait_end, s.text AS steer FROM events e LEFT JOIN agent_messages m ON "
                        f"m.event_id=e.id LEFT JOIN steers s ON s.task=e.task AND s.event_id=e.id WHERE e.agent=? AND "
                        f"e.task=? AND e.kind='say' AND e.read_at>=? ORDER BY e.id", (t["owner"], t["id"], since)):
         extra, text = json.loads(e["extra"] or "{}"), e["text"] or ""
         if extra.get("steer"):
-            branches += [f"{clip(e['steer'])} {line}" for line in message_handoffs(t["owner"], [e]).values()]
+            branches += [f"{clip(e['steer'])} {line}" for line, _ in message_handoffs(t["owner"], [e]).values() if line]
         if (start_news(extra) and not extra.get("standing_left")) or extra.get("steer") or KEY_WORD.match(text) or \
                 (apart and e["am"]):
             continue

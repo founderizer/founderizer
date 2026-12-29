@@ -21,6 +21,7 @@ from unittest.mock import patch
 import hidden
 import hub
 import vault
+from test_ui_api import quick, ready_records
 
 
 def register(secret, salt="s1", known_length=True):
@@ -32,10 +33,9 @@ def register(secret, salt="s1", known_length=True):
 class Secrets(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="fleet-secrets-")
-        hub.DB = sqlite3.connect(self.tmp.name + "/t.db", check_same_thread=False)
+        hub.DB = quick(sqlite3.connect(self.tmp.name + "/t.db", check_same_thread=False))
         hub.DB.row_factory = sqlite3.Row
-        hub.DB.executescript(hub.SCHEMA)
-        hub.migrate()
+        ready_records(self)
 
     def tearDown(self):
         hub.DB.close()
@@ -618,10 +618,9 @@ class TaggedSearch(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="fleet-scan-")
-        hub.DB = sqlite3.connect(self.tmp.name + "/t.db", check_same_thread=False)
+        hub.DB = quick(sqlite3.connect(self.tmp.name + "/t.db", check_same_thread=False))
         hub.DB.row_factory = sqlite3.Row
-        hub.DB.executescript(hub.SCHEMA)
-        hub.migrate()
+        ready_records(self)
         self.key = os.urandom(32)
         hub.scan_key_set(self.key)
         hub._secret_spans.cache_clear()

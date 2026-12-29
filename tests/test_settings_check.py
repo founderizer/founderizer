@@ -68,6 +68,7 @@ def load_tests(loader, _tests, _pattern):
 class Base(OwnerAPI):
     def setUp(self):
         super().setUp()
+        self.addCleanup(setattr, hub, "TEAM", hub.TEAM)     # a test's team can have an entry of a wrong shape
         hub.TEAM = json.loads(json.dumps(TEAM))
         self.clock = 1_794_000_000.0
         clock = patch.object(hub, "now", lambda: self.clock)

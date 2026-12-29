@@ -24,7 +24,7 @@ import atrest
 import channels
 import hub
 from leftovers import scratch_home
-from test_ui_api import OwnerAPI
+from test_ui_api import OwnerAPI, ready_records
 
 # RFC 8439, the hex of each dump, in its order
 BLOCK_OUT = ("10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2"
@@ -209,11 +209,10 @@ class HubCredentialsAtRest(unittest.TestCase):
         self.fleet_dir.mkdir(parents=True, mode=0o700)
         self.db = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        self.db.executescript(hub.SCHEMA)
         old_db = hub.DB
         hub.DB = self.db
         self.addCleanup(self._close_db, old_db)
-        hub.migrate()
+        ready_records(self)
         cfg = {
             "db_path": str(self.db_path),
             "google_file": str(self.fleet_dir / "google.json"),

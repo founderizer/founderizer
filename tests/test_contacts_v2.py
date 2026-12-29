@@ -1233,6 +1233,22 @@ class Conversations(Base):
             self.assertIsNone(hub.kv_get(hub.REMOVAL_KEPT + str(task)))
             self.assertEqual(hub.q("SELECT id FROM conversation_messages WHERE task=?", (task,)), [])
 
+        # An upgrade leaves one result from before the app-only marker and one from this release.
+        # Both refer to work kept from the removed conversation. Neither can use a chat-app destination.
+        before, current = [hub.q1("SELECT id FROM events WHERE agent='studio' AND kind='chat' AND "
+                                  "json_extract(extra, '$.task_result')=?", (t,))["id"]
+                           for t in (work["id"], totals["id"])]
+        hub.q("UPDATE events SET extra=json_remove(extra,'$.kept_work','$.result_attempt','$.result_state',"
+              "'$.result_request') WHERE id=?", (before,))
+        chat = ("test-generation", "owner-chat", "1")
+        self.ok("read_messages", chat)
+        for event in (before, current):
+            result = json.loads(self.ok("message_owner", chat, request_id=str(uuid.uuid4()),
+                                        text="The export check has ended.", result_for=f"M-{event}"))
+            self.assertIsNone(result["via"])
+            self.assertEqual(hub.q1("SELECT json_extract(extra, '$.told') FROM events WHERE id=?", (event,))[0],
+                             result["report"])
+
     def test_a_removal_takes_the_name_only_where_the_hub_wrote_it(self):
         """Piece a6: in the work that a removed person asked for, their name goes only from the hub's own words: the
         sentence about their conversation and the list of people, by "(P-<id>, ". The bug: a match of the name as a

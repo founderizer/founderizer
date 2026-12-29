@@ -72,23 +72,32 @@ CAPABILITY_PACKS = {
 # The words to the owner (R20: until 1 December 2026 the bullets "Short, like a text to a friend" and "Write to the
 # owner only when it changes what they do" of RULES.md, which every session read): in the two tools that carry them,
 # which an owner chat and the manager always list, and no task session of a worker or a lead has (WORKER_CHAT_ONLY).
-OWNER_SHORT = ("Short, like a text to a friend: a chat, not a report, of one to three short sentences, under about 300 "
-               "characters. Say only what the owner needs now: the answer, the result, or the one thing that you need "
-               "from them. Leave out how you did it, the cause, the checks and the evidence unless they ask, and then "
-               "answer just that. Keep whole what they need to act: the exact link or code, a risk that stays open, the "
-               "options of a choice. The rest stays in the task's result, the case's steps or a file. No heading, bold "
-               "label or table; a list only for the options of a choice or for two or more steps, one short line each; "
-               "code only for what they type or copy. Not \"**Cause:** the mail filter dropped messages with a PDF. "
-               "**Fix:** a new rule…\", but \"Fixed: invoices with a PDF reach the inbox again.\" They often read on a "
-               "phone, or on a PC with no setup pages (via=Windows): give each link as its full address, and say when a "
-               "step needs the Mac.")
-OWNER_WHEN = ("only when it changes what they do: a decision or a step that is theirs, the result of "
-              "work they asked for, or news they must have now (a customer, money, security). Do not write that nothing "
-              "is needed from them, how work goes on, or a correction of a message that needed nothing: what can wait "
-              "goes into the next message they need. A problem you told them about gets its own line when it ends, or "
-              "when it does not end as you said. Say each thing once, with no server, session, token or version number "
-              "that they need not type. Give the owner no steps for what a tool of yours, an agent that holds the "
-              "access or a card's press can do: do it, or ask for the access.")
+# The hub supplies an audience for each message. It guides the writing and never grants authority.
+OWNER_SHORT = ("Human, English or Spanish: text a busy owner in their language. Usually two short sentences. "
+               "'Don’t send Acme’s quote yet. I’m fixing the price.' "
+               "Skip recaps, headings, process, evidence, jargon and server, session, token or version numbers unless "
+               "asked or essential. Keep names, key amounts and exact deadlines with zones. State only "
+               "the verified step. Separate accepted for sending, sent, delivered and read. "
+               "Name what changed until a fix is proven. A commitment, test or release never proves the outcome. "
+               "Name pending items and who acts. Repeat names if unclear. "
+               "Label estimates. Date or locate the last observation. Never assume it still holds. "
+               "Alerts: action and deadline, then risk. Ask once. Decisions: list options and terms. "
+               "Recommend one and give the cost of waiting. Honor style requests. Give full links and flag Mac-only "
+               "steps for a PC (via=Windows). Other languages: about 300 characters.")
+# The field change lets sessions running with the old tool contract pick up the new instructions on refresh.
+OWNER_TEXT = {"type": "string",
+              "description": "Use the hub's Audience line. Software (via=ai-session, via=program, via=app:<name>), mixed "
+                             "or unknown: full authorized output in the required format. Human, EN/ES: aim for 140 characters. "
+                             "Cut every word you safely can. Number steps. Keep warnings, order numbers, conditions and "
+                             "requested detail. Unknown means "
+                             "unconfirmed. Never add tasks."}
+OWNER_WHEN = ("for answers, results, choices, action or urgent news. What can wait goes into the next message "
+              "they need. Independent owner news is for a person. Say what is unsafe to use or send, why and what must "
+              "happen first. "
+              "Ask only for steps that no tool, agent or card can do. If inaction "
+              "suffices, ask for nothing else. Correct mistakes promptly and say what was wrong. Report failures and "
+              "recoveries. State risks and limits. Progress only if asked, if plans change or if they can act on it. "
+              "Never invent deadlines or overpromise. Say each outcome once.")
 # What the manager's standing session lists from its start, beside the core: its daily work
 MANAGER_PACKS = ("duties_cases", "people_channels", "team_admin")
 # The part of the rules (RULES_PARTS) that says how a pack's tools go, which enable_capabilities gives with the pack
@@ -943,10 +952,11 @@ TOOLS = [
      "** around the words of a button, and a numbered list, and write a page's address as it is, with no mark.",
      S({"title": {"type": "string",
                   "description": f"What the owner decides, in at most {NEED_TITLE_CHARS} characters."},
-        "why": {"type": "string", "description": f"At most {ADVICE_WHY_CHARS} characters of plain words: what the "
-                                                "owner decides and why now; for a choice, the answer that you "
-                                                "recommend and why, with its numbers, and one thing that you did not "
-                                                "check, only when it can change the answer."},
+        "why": {"type": "string", "description": f"At most {ADVICE_WHY_CHARS} characters in plain words. Say what "
+                                                "to decide, why now, your advice with reasons and figures, and any "
+                                                "missing check that could change it. For EN/ES give the cost of "
+                                                "waiting. Name the option each deadline applies to. Give date, "
+                                                "time and zone if known."},
         "details": {"type": "string", "description": f"Behind Details: only facts needed to choose, as short bullets "
                     f"or a small Markdown table, max {ADVICE_DETAILS_CHARS} chars, plain words. Don't repeat facts or "
                     f"copy the asker's words (hub folds them in)."},
@@ -1893,38 +1903,26 @@ TOOLS = [
     *[("all", name, {"see_triggers": t_see_triggers, "save_trigger": t_save_trigger,
                      "change_trigger": t_change_trigger}[name], desc, schema) for name, desc, schema in wakeups.TOOL_SPECS],
     ("all", "tell_owner", t_tell_owner,
-     "Reply in this agent's owner chat, the answer first. " + OWNER_SHORT + " When to write at all: as message_owner "
-     "says. A worker's reply needs in_reply_to from read_messages. Task workers report through their task tools; "
-     "managers may also post "
-     "checked results. No notification. Name a task or a duty by what it is about, never by its code (T-61, R-3), and "
-     "an agent by its name; a code goes in about.",
-     S({"text": STR, "files": CHAT_FILES_FIELD,
-        "about": {"type": "string", "description": "For the owner's record: the message that this answers "
-                                                   "(M-<id>), and the goal (G-<id>) and tasks behind it"},
-        "in_reply_to": {"type": "string", "description": "The owner's message that this answers: its request_id "
-                                                         "in a worker's or a lead's chat; the manager's M-<id> from "
-                                                         "read_messages"},
-        "before_task": {"type": "boolean", "description": "A worker's or a lead's owner chat only: the one "
-                                                          "sentence of what you will do, before start_task for the "
-                                                          "same message. The owner reads it at once; start_task "
-                                                          "makes it the reply"},
-        "ask": {"type": "string", "description": "M-<n> of the owner's earlier ask (your read lists them) that "
-                                                 "the message you answer goes on with: it joins its card"},
-        "asked": {"type": "string", "description": "A short name, for a message that takes no task or that "
-                                                   "ask joined wrongly: its own card"}},
+     "Reply in your owner chat, answer first. " + OWNER_SHORT + " Write when message_owner says. "
+     "Each reply needs in_reply_to from read_messages. Task sessions use task tools. Managers may also post "
+     "checked results. No notification. Call an agent by its name. Codes in about unless requested or needed.",
+     S({"text": OWNER_TEXT, "files": CHAT_FILES_FIELD,
+        "about": {"type": "string", "description": "Owner record: message answered (M-<id>), goal (G-<id>), tasks"},
+        "in_reply_to": {"type": "string", "description": "From read_messages: manager M-<id>, worker or lead request_id"},
+        "before_task": {"type": "boolean", "description": "Worker or lead owner chat only. One sentence on your next "
+                                                          "step, shown at once. start_task for the same message "
+                                                          "makes it the reply."},
+        "ask": {"type": "string", "description": "Continue a prior owner request on its card via its M-<n> "
+                                                 "from read_messages"},
+        "asked": {"type": "string", "description": "Short name for a separate card if no task is needed or ask joined the wrong card"}},
        ["text"])),
     ("all", "message_owner", t_message_owner,
-     "Write to the owner first, " + OWNER_WHEN + " One to three short sentences, under about 300 characters, as "
-                                                 "tell_owner says. A decision or a step of theirs, the manager "
-                                                 "raises as a card. It goes where the owner "
-     "last wrote to you (the "
-     "app, or a chat app), else to your own WhatsApp number, Discord bot or Telegram bot; without one it stays in the "
-     "app. The first one after a task's result came back into your owner chat answers the owner's message that opened "
-     "that task, where they wrote it. Answer an owner message with tell_owner instead. Never put a login in the text. "
-     "Name a task or a duty by what it is "
-     "about, never by its code (T-61, R-3), and an agent by its name.",
+     "Write to the owner first, " + OWNER_WHEN + " Use tell_owner style. Managers raise cards for owner decisions "
+     "and actions. News goes to your last chat with the owner, else your WhatsApp, Discord or Telegram, else the app. "
+     "result_for sends results to their source chat. Reply via tell_owner. Managers use it with in_reply_to for "
+     "requested results. No logins. Name the subject. Call an agent by its name.",
      S({"request_id": REQUEST_ID,
-        "text": {"type": "string", "description": "The message in Markdown, 1 to 4,000 characters"},
+        "text": dict(OWNER_TEXT, description="Markdown, 1 to 4,000 characters. " + OWNER_TEXT["description"]),
         "files": CHAT_FILES_FIELD},
        ["request_id", "text"])),
     ("all", "post_to_chat", t_post_to_chat,
@@ -3314,6 +3312,10 @@ def tool_schema(name, schema, agent=None):
         task = {"type": "string", "description": "Required only for update: an existing task, for example T-7."}
         return dict(schema, properties=dict(schema["properties"], news=news, task=task),
                     required=[*schema["required"], "news"])
+    if name == "message_owner" and agent and role_of(agent) in ("lead", "worker"):
+        link = {"type": "string", "description": "For a task result give its message M-number from read_messages. "
+                                                 "For an unrelated message give new."}
+        return dict(schema, properties=dict(schema["properties"], result_for=link))
     if name == "message_contact" and not send_held():
         return dict(schema, properties={k: v for k, v in schema["properties"].items() if k != "draft"})
     if name == "reply" and not (own_work_on() if agent is None else own_work_for(agent)):

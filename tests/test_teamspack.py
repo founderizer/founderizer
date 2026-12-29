@@ -37,7 +37,7 @@ from unittest.mock import patch
 import hub
 import refusal_words
 import teamspack
-from test_ui_api import quick
+from test_ui_api import quick, ready_records
 
 LICENCE = "TEAMS-LICENSE.md"
 FILES = {LICENCE: "DRAFT. Not in force.\n", "teams_demo.py": "FEATURE = 'demo'\r\n\n\ndef start(H):\n    return H\n",
@@ -418,8 +418,7 @@ class Seam(Folders):
         hub.DB = db
         self.addCleanup(setattr, hub, "DB", had)
         self.addCleanup(db.close)
-        db.executescript(hub.SCHEMA)
-        hub.migrate()
+        ready_records(self)
         for patcher in (patch.dict(hub.CFG, {"teams_dir": None, "teams_source": False, "db_path": self.path}),
                         patch.dict(hub.TEAMS_CALLS, {"demo": ("start",), "other": ("start",), "rows": ("start",)}),
                         patch.dict(hub.TEAMS_CODE), patch.dict(hub.TEAMS_PARTS), patch.dict(hub.TEAMS_LOAD),

@@ -23,7 +23,7 @@ from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
 import hub
-from test_ui_api import own_files
+from test_ui_api import own_files, quick, ready_records
 
 OWNER, HUB_MACHINE = "127.0.0.1", "127.0.0.2"
 
@@ -35,10 +35,9 @@ class LocalHub(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="fleet-host-origin-")
         self.addCleanup(self.tmp.cleanup)
         own_files(self, self.tmp.name)      # no route of this hub reads a file of the machine (test_ui_api.OwnFiles)
-        hub.DB = sqlite3.connect(self.tmp.name + "/test.db", check_same_thread=False)
+        hub.DB = quick(sqlite3.connect(self.tmp.name + "/test.db", check_same_thread=False))
         hub.DB.row_factory = sqlite3.Row
-        hub.DB.executescript(hub.SCHEMA)
-        hub.migrate()
+        ready_records(self)
         self.addCleanup(hub.DB.close)
         hub.TEAM = {"addresses": {"owner": OWNER, "hub": HUB_MACHINE}, "hub": {"machine": "hub", "port": 8765},
                     "agents": {"manager": {"role": "manager", "runtime": "claude", "machine": "hub", "can": []}}}

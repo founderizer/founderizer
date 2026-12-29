@@ -683,7 +683,7 @@ def standing_true_rows(agent, rows):
       session that follows an older form of it, so the end comes in its place.
     - The item is gone with its keeper: the message is closed.
     A row with no mark `standing` is no news of an item, whatever its words: a release before the mark wrote it."""
-    out, marks = [], [json.loads(r["extra"] or "{}") for r in rows]
+    out, marks = [], [event_extra(r) for r in rows]
     says = [m.get("standing") is not None and (r["text"] or "").startswith(STANDING_STEERS)
             for r, m in zip(rows, marks)]
     ends = {m.get("standing"): n for n, m in enumerate(marks) if not says[n]}

@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 import fleet
 import hub
-from test_ui_api import own_files
+from test_ui_api import own_files, quick, ready_records
 
 SEED = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"          # the published test key of RFC 6238: the totp of a login for it
 USER, WORD = "pilot-mfa", "synthetic-word-for-mfa-0001"         # stand-ins; never a real value
@@ -152,10 +152,9 @@ class SiteMfa(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="fleet-site-mfa-")
         self.addCleanup(self.tmp.cleanup)
         own_files(self, self.tmp.name)      # no route of this hub reads a file of the machine (test_ui_api.OwnFiles)
-        hub.DB = sqlite3.connect(self.tmp.name + "/test.db", check_same_thread=False)
+        hub.DB = quick(sqlite3.connect(self.tmp.name + "/test.db", check_same_thread=False))
         hub.DB.row_factory = sqlite3.Row
-        hub.DB.executescript(hub.SCHEMA)
-        hub.migrate()
+        ready_records(self)
         self.addCleanup(hub.DB.close)
         hub.TEAM = {"addresses": {"owner": "127.0.0.1", "hub": "127.0.0.2"}, "hub": {"machine": "hub", "port": 8765},
                     "agents": {"manager": {"role": "manager", "runtime": "claude", "machine": "hub", "can": []}}}
