@@ -1,10 +1,10 @@
 # hub/vault_sync.py, a part of the hub package: hub/__init__.py runs the parts in the order of PARTS, each in the one
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds secret requests; the
 # manager saves an MCP server; a task that waits on the owner's secret; a key into each machine's own vault; the central
-# vault.
+# vault; the kept licence of Founderizer for Teams.
 
-import base64, cloud_hub, cloud_recovery, contextlib, hashlib, json, lifecycle, math, mcp, os, re, secrets, socket
-import stat, threading, time
+import base64, cloud_hub, cloud_recovery, contextlib, hashlib, json, lifecycle, math, mcp, os, re, releases, secrets
+import socket, stat, threading, time
 import urllib.error, urllib.parse, urllib.request, uuid, wakeups
 
 
@@ -5444,3 +5444,484 @@ def chat_recap_text(agent):
     return "\n\n".join(part for part in (items, recap) if part)
 
 
+# ---- Founderizer for Teams: the kept licence (teams-design-1-shop-and-licence.md, sections 3.8, 3.9 and 3.12)
+#
+# A licence of Founderizer for Teams is the entitlement's token with plan `teams`. teams_on() is the only way that
+# any code asks whether this fleet has Teams, and it keeps the launch's rule "silence changes nothing": it is true
+# from the moment that the hub keeps a token that our key signed for this fleet with that plan, until the channel's
+# signed word that the licence of that token ended (take_ended_word). No date, no failed call and no refusal of one
+# of our services makes it false: the token's `until` is for a person to read, and nothing compares it with a clock.
+# `verified` is written when the token is stored, so a release that replaces the key turns no fleet off.
+#
+# Nothing of Core asks teams_on() for its own work. Teams code stands in files of its own, which a later release
+# loads through one seam: only that seam writes TEAMS_PARTS, and it refuses through need_teams(), so the two
+# refusals of a Teams part come from one place. A fleet with no licence has no `teams` in its state, lists no Teams
+# part, and makes no new call.
+
+TEAMS_PLAN = "teams"
+TEAMS_PARTS = {}        # a part's feature name -> its own condition (a function with no argument), or None
+TEAMS_WAKE = threading.Condition()      # a part's thread that holds its calls waits on it (teams_moved)
+TEAMS_WAKES = {"n": 0}                  # one more at each teams_moved, under TEAMS_WAKE: a part's thread that read it
+                                        # before its round waits only when it is the same (B9's ping thread)
+
+
+def teams_held(row):
+    """The rule of teams_on() for one read of the entitlement row (plan, verified, ended)."""
+    return bool(row and row["verified"] and row["plan"] == TEAMS_PLAN and row["ended"] is None)
+
+
+def teams_on():
+    """True from the moment that the hub keeps a token that our key signed for this fleet with plan `teams`, until
+    the channel's signed word that it ended. No date, no failed poll and no missing answer makes it False. It commits
+    nothing (read_row), because the seam asks it inside the caller's transaction (teams_part)."""
+    return teams_held(read_row("SELECT plan, verified, ended FROM entitlement WHERE id=1"))
+
+
+def teams_licence():
+    """The token, for a call to a paid service of ours (`Authorization: Bearer`), or None while teams_on() is false.
+    A part keeps no copy of it: it reads this for each call, also inside the caller's transaction (read_row)."""
+    row = read_row("SELECT token, plan, verified, ended FROM entitlement WHERE id=1")
+    return row["token"] if teams_held(row) and row["token"] else None
+
+
+def teams_token(token):
+    """The claims of `token` when it is a licence of Founderizer for Teams for this fleet that our entitlement key
+    signed, else None: the only token that may take the place of one, because only the signed word turns Teams off
+    (the licence's poll, licence_take, and the release poll, poll_release)."""
+    try:
+        claims = releases.read_entitlement(token, entitlement_keys())
+    except releases.Untrusted:
+        return None
+    ours = claims["verified"] and claims["fleet"] == kv_get("fleet_id") and claims["plan"] == TEAMS_PLAN
+    return claims if ours else None
+
+
+def teams_kept():
+    """Inside LOCK: True while the entitlement row holds a licence of Founderizer for Teams that our key signed. Then
+    only a licence (teams_token) takes its place (the coordinator's decision of 22 November 2026): a token of another
+    plan would turn Teams off with no signed word, and the sweep would then remove each package (teams_sweep). The
+    release poll (poll_release) and the owner's route (ui_release_entitlement) ask it."""
+    kept = q1("SELECT plan, verified FROM entitlement WHERE id=1")
+    return bool(kept and kept["verified"] and kept["plan"] == TEAMS_PLAN)
+
+
+def need_teams(part_there=True):
+    """The one place that refuses for a Teams part. teams_off: this fleet does not have Teams. teams_part_missing:
+    it has Teams, and the caller says that this hub has not loaded the part."""
+    if not teams_on():
+        raise Refusal(409, code="teams_off")
+    if not part_there:
+        raise Refusal(409, code="teams_part_missing")
+
+
+def teams_moved():
+    """The kept licence changed (a token was stored, or the signed word was marked): wake each thread of a Teams part
+    that waits on TEAMS_WAKE, so that it reads teams_on() and teams_licence() again at once. Its caller can hold LOCK
+    (store_entitlement runs in the act of an owner command, in the release poll and in the licence's poll, which hold
+    it), so a thread reads those two after its wait, never while it holds TEAMS_WAKE. TEAMS_WAKES counts each such
+    wake, so a thread that compares it under TEAMS_WAKE before it waits never misses one that came after its round.
+    A hold of the owner's pings for an entitlement (_ping_hold's `licence`: our side's 401 or 402) ends here too when
+    the fleet holds another one (owner_hold_until); any other hold stays."""
+    with TEAMS_WAKE:
+        TEAMS_WAKES["n"] += 1
+        TEAMS_WAKE.notify_all()
+    if _ping_hold.get("licence") is not None:   # our side refused the owner's pings for an entitlement: a new one
+        if owner_hold_until() == 0.0:           # ends that hold now
+            PING_WAKE.set()
+
+
+def teams_features():
+    """The names of the Teams parts that this hub serves now, for ui_features(): only while teams_on(), only a name
+    that the seam wrote into TEAMS_PARTS (the part's code is loaded), and only while the part's own condition holds.
+    A condition that raises lists no name, and the read of the state goes on: also one that raises SystemExit, which
+    is no Exception and would end the thread of the read. Only a KeyboardInterrupt goes on up, to stop the hub."""
+    if not TEAMS_PARTS or not teams_on():
+        return []
+    names = []
+    for name, own in sorted(TEAMS_PARTS.items()):
+        try:
+            if own is None or own():
+                names.append(name)
+        except KeyboardInterrupt:
+            raise
+        except BaseException:           # a fault of a part must never break the state read of a fleet
+            print_fault()
+    return names
+
+
+def teams_state():
+    """The field `teams` of GET /ui/state and of its head, as {"teams": {...}}, or {} while the hub holds no token that
+    our key signed with plan `teams`: a fleet with no licence has no such key in its state. `on` is teams_on(),
+    `until` the end of the paid period that the token names, `renews` what the platform said last with this token
+    (None: not known), and `ended` the time of the signed word, or None. It says nothing of a part's own condition.
+    The two times are whole epoch seconds, never a float, so that a reader of a whole number (a C# long) takes them."""
+    row = q1("SELECT plan, verified, until, renews, ended FROM entitlement WHERE id=1")
+    if not (row and row["verified"] and row["plan"] == TEAMS_PLAN):
+        return {}
+    return {"teams": {"on": teams_held(row), "until": int(row["until"]),
+                      "renews": None if row["renews"] is None else bool(row["renews"]),
+                      "ended": None if row["ended"] is None else int(row["ended"])}}
+
+
+def take_ended_word(word, say=None):
+    """The channel's signed word that the licence of the token which this hub holds ended: the one way that teams_on()
+    goes false. releases.read_ended checks its shape, this fleet, the SHA-256 of the token held now and a key of
+    entitlement-key.pub. It is marked only while the row still holds the token that it names, as that token was
+    stored, so a token that a claim stored in the meantime is not ended by it. Any other word changes nothing and
+    gives one line to `say` (the hub's log; the licence's poll passes licence_said, so that a word which comes again
+    each hour is said once). True when the word was marked.
+
+    A word whose `at` is before the second in which the hub stored its token is refused too (the coordinator's
+    decisions D45 a and D53, 21 and 22 November 2026): a licence that moves to another fleet and back in the same
+    period comes back as a token of the same bytes, for which the word of the first move is still signed. The two are
+    compared in whole seconds, because our side writes `at` as whole seconds: a real end in the same second as the
+    store is taken. The licence's poll keeps `stored` where the token first came (licence_take), so the word of an end
+    after that moment is taken."""
+    say = say or (lambda line: log("hub", line))
+    row = q1("SELECT token, stored FROM entitlement WHERE id=1")
+    token, stored = (row["token"], row["stored"]) if row else (None, None)
+    try:
+        if not token:
+            raise releases.Untrusted("this fleet holds no licence")
+        word = releases.read_ended(word, kv_get("fleet_id"), token, entitlement_keys())
+        if word["at"] < int(stored):
+            raise releases.Untrusted(f"it is older than the token that this fleet stored at {clock(stored)}")
+    except releases.Untrusted as e:
+        say(f"the word that this fleet's licence ended was not taken: {e}")
+        return False
+    with LOCK:
+        if not q1("SELECT 1 AS held FROM entitlement WHERE id=1 AND token=? AND stored=?", (token, stored)):
+            say("the word that this fleet's licence ended names a token that this fleet no longer holds")
+            return False
+        q("UPDATE entitlement SET ended=?, ended_word=? WHERE id=1", (word["at"], json.dumps(word, sort_keys=True)))
+    teams_moved()
+    log("hub", f"the release channel says, signed, that this fleet's licence ended at {clock(word['at'])}")
+    return True
+
+
+# ---- Founderizer for Teams: the licence's own poll (teams-design-1-shop-and-licence.md, 3.10; J6)
+#
+# While this fleet holds a licence, the hub asks the release channel for it one time each LICENCE_POLL, at the hub's
+# start and right after a new token, with the count of its users (licence_users; POST /api/entitlement/renew,
+# releases.renew). It keeps what comes back by its signature, never by its status: a token that our key signed for
+# this fleet with plan `teams` (a new period, a new count of users), or the signed word that the licence ended
+# (take_ended_word). Each other answer, and no answer, changes nothing: the launch's rule 5, silence changes nothing.
+# After the word it asks one time a LICENCE_DAY, LICENCE_ASKS times, with no count, and then makes no call: the way
+# back with no step of the owner, when our records have this fleet bound and live again. A fleet with no licence
+# makes no call at all.
+#
+# It runs only on a hub that hub.sh installed (installed_hub), so no hub of a test asks, and only to founderizer.com
+# or a host below it (releases.licence_endpoint). The switch of automatic updates does not hold it. The call runs in
+# a thread of its own, as the error report's does, because a call over the network must not hold the tick.
+
+LICENCE_POLL = 3600             # seconds between two polls while Teams is on
+LICENCE_DAY = 86400             # seconds between two asks after the word "ended"
+LICENCE_ASKS = 30               # the asks after the word; then no call
+LICENCE_ASKED = "licence_sweep_at"      # kv, quiet: the asks after the word, {"token": <its SHA-256>, "asks", "at"}
+# The one poll that may run at a time; the SHA-256 of the token that the last poll sent, and when, which a start of
+# the hub forgets, so that the first tick polls; and the line that the poll wrote last to the log.
+_licence = {"thread": None, "token": None, "at": 0.0, "said": None}
+
+
+def licence_sweep(t0):
+    """Once a pass of the tick (under LOCK): start the licence's poll when it is due, in a thread of its own. With a
+    licence that did not end, the poll is due when the hub holds another token than the last poll sent (the hub's
+    start, a claim, the owner's route) or LICENCE_POLL after it, and it sends the count of the fleet's users
+    (licence_users). A fault of the count sends the poll with no count, which the platform reads as no count, so
+    that the poll still brings a new token or the signed word. After the word, one ask is due a LICENCE_DAY after the
+    one before, with no count, until LICENCE_ASKS asks went; an ask is counted before it goes, so that a fault or a
+    stop of the hub cannot make it go again and again."""
+    if not installed_hub():
+        return
+    thread = _licence["thread"]
+    if thread is not None and thread.is_alive():
+        return
+    row = q1("SELECT token, plan, verified, ended, stored FROM entitlement WHERE id=1")
+    if not (row and row["token"] and row["verified"] and row["plan"] == TEAMS_PLAN):
+        return                  # no licence that our key signed: no call
+    try:
+        url = releases.licence_endpoint(release_channel())
+    except releases.Untrusted as e:
+        licence_said(str(e))
+        return
+    digest = hashlib.sha256(row["token"].encode()).hexdigest()
+    if row["ended"] is None:
+        if digest == _licence["token"] and 0 <= t0 - _licence["at"] < LICENCE_POLL:
+            return
+        _licence.update(token=digest, at=t0)
+        try:
+            count = licence_users()
+        except Exception:       # a fault of the count never stops the poll, nor the signed word "ended" that it brings
+            print_fault()
+            licence_said("the licence's poll could not count this fleet's users, so it asks with no count")
+            count = None
+    else:
+        asked = licence_asked(digest)
+        if asked["asks"] >= LICENCE_ASKS or 0 <= t0 - asked["at"] < LICENCE_DAY:
+            return
+        kv_set(LICENCE_ASKED, json.dumps(dict(asked, asks=asked["asks"] + 1, at=t0)))
+        count = None
+    thread = threading.Thread(target=licence_poll, args=(url, row["token"], row["stored"], count, t0),
+                              name="licence-poll", daemon=True)
+    _licence["thread"] = thread
+    thread.start()
+
+
+def licence_tools(person):
+    """True when the licence counts this person's role: its tools are on (the coordinator's D92 and D95, 25 November
+    2026, from the owner's answer that a person whose role has tools off never counts). It is the switch that the
+    conversations read (person_access), so a role that the table does not hold reads as the most limited one: off.
+
+    While contacts.v2 is off, its default, no conversation runs with tools, and the people hold the old names, of which
+    the table holds customer alone. Until the one conversion has run (contacts_v2_on's kv mark contacts_v2_roles), a
+    key of ROLES_RENAMED reads as the role that the conversion will give it (employee and supervisor as peer, deputy as
+    manager), by the table as the owner set it: those are the people that contacts_v2_on converts, so they count the
+    same on both sides of the setting, and no fleet leaves it off to pay for nobody; customer is no key. After the
+    mark every name reads by the table on both sides: the setting can go off again after it was on, and an old name
+    that came later is converted by nothing, so it reads as the table holds it (a name that it does not hold: off).
+    Plain reads (read_row, never kv_get, which commits), so that person_route asks it inside chat_route's transaction
+    (person_of_org)."""
+    mark = read_row("SELECT v FROM kv WHERE k='contacts_v2_roles'")
+    if not contacts_v2() and not (mark and mark["v"]) and person["role"] in ROLES_RENAMED:
+        person = dict(person, role=ROLES_RENAMED[person["role"]])
+    return person_access(person)["tools"]
+
+
+SHOP_OPEN = False           # D166: True only from the release that opens the shop; never a setting, file or env var
+LICENCE_UNREAD = "licence_unread"           # kv: SHA-256 of stored tokens whose claims could not be read, newest last
+LICENCE_UNREAD_MOST = 16
+
+
+def licence_users(team=None, strict=False):
+    """The count that the licence's poll sends (the coordinator's D81 and D92, 25 November 2026): 1 for the owner, and 1
+    for each person of the fleet's People list (POST /ui/people) whose role has tools on (licence_tools, asked first)
+    and who can write to an agent, by D85: a way to write that reaches an agent which person_reaches, the gate that
+    person_route asks for each message, lets the person's messages reach. So the count asks the gate's own function,
+    never a copy of its checks: not blocked, the agent on the person's list, a daily limit above 0.
+    The ways, each found as the path of its messages finds it:
+    - a chat app's handle (person_handles) that is not the owner's own (owner_handle, which chat_route asks before
+      person_at: the owner's code link can make a person's handle the owner's): each account of chat_apps() of that
+      app that is not turned off (chat_enabled), as chat_route takes the account that a message came by, with that
+      account's agent (acc["agents"][0], as person_route takes it). An account that the owner removed is not in
+      chat_apps();
+    - a Founderizer app link: the agents that the Teams part's link_agents gives by link_inbound's own checks (an
+      active link; an agent of `list`). With no loaded part a link is no way: no message of it is taken. When `strict`
+      is True (a write's licence_room check), a fault of the part raises 503 licence_count_failed instead of lowering
+      the count.
+    `team`: evaluate against a candidate team.json dict without mutating global TEAM."""
+    with (team_as(team) if team is not None else contextlib.nullcontext()):
+        accounts = [acc for acc in chat_apps().values() if chat_enabled(acc)]
+        links = teams_part("person_links")
+        v2 = contacts_v2()
+        mark = read_row("SELECT v FROM kv WHERE k='contacts_v2_roles'")
+        unconverted = not (mark and mark["v"])
+        count = 1
+        for person in read_rows("SELECT * FROM people ORDER BY id"):
+            # When evaluating a candidate contacts.v2=True team before contacts_v2_on() renames DB rows,
+            # apply ROLES_RENAMED so licence_tools/person_daily/person_reaches reads the post-conversion role (audit P1 #4).
+            effective = dict(person, role=ROLES_RENAMED[person["role"]]) \
+                if team is not None and v2 and unconverted and person["role"] in ROLES_RENAMED else person
+            if not licence_tools(effective):
+                continue                # a role with tools off: no user, whatever it can reach (D92)
+            apps = {r["app"] for r in read_rows("SELECT app, handle, alias FROM person_handles WHERE person=?",
+                                                (person["id"],))
+                    if not owner_handle(r["app"], r["handle"], r["alias"])}
+            agents_reached = [acc["agents"][0] for acc in accounts if acc["app"] in apps]
+            if links:
+                try:
+                    agents_reached += links.link_agents(effective)
+                except Exception:
+                    print_fault()
+                    if strict:
+                        raise Refusal(503, ("Founderizer can't check the number of licenses right now. Try again in a "
+                                            "minute."),
+                                      extra={"code": "licence_count_failed"}) from None
+                    links = None
+            if any(person_reaches(effective, agent) is None for agent in agents_reached):
+                count += 1
+        return count
+
+
+def licence_bought():
+    """The licences of the newest verified Teams token that this hub holds, or None when the fleet holds no Teams
+    token. {"users", "next_users", "ended", "unread"}: `unread` is True for a verified token whose claims the hub
+    cannot read now, which counts users 0 for a write that raises the count (licence_limit) and pauses nobody
+    (person_licence_paused). Read-only (read_row only)."""
+    row = read_row("SELECT token, plan, verified, ended FROM entitlement WHERE id=1")
+    if not (row and row["token"] and row["verified"] and row["plan"] == TEAMS_PLAN):
+        return None
+    try:
+        claims = releases.read_entitlement(row["token"])
+    except Exception:
+        return {"users": 0, "next_users": None, "ended": row["ended"] is not None, "unread": True}
+    return {"users": claims.get("users") or 0, "next_users": claims.get("next_users"),
+            "ended": row["ended"] is not None, "unread": False}
+
+
+def licence_unread():
+    """Inside a write's transaction: log once per unreadable stored Teams token (by 12-char SHA-256 prefix only)."""
+    if not getattr(TX, "open", 0):
+        return
+    row = read_row("SELECT token, plan, verified FROM entitlement WHERE id=1")
+    if not (row and row["token"] and row["verified"] and row["plan"] == TEAMS_PLAN):
+        return
+    try:
+        releases.read_entitlement(row["token"])
+        return
+    except Exception as e:
+        why = str(e) if isinstance(e, releases.Untrusted) else type(e).__name__
+    digest = hashlib.sha256(row["token"].encode()).hexdigest()
+    mark = read_row("SELECT v FROM kv WHERE k=?", (LICENCE_UNREAD,))
+    try:
+        said = json.loads(mark["v"]) if mark else []
+    except ValueError:
+        said = []
+    said = [d for d in said if isinstance(d, str)] if isinstance(said, list) else []
+    if digest in said:
+        return
+    in_transaction("licence_unread")
+    DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+               (LICENCE_UNREAD, json.dumps((said + [digest])[-LICENCE_UNREAD_MOST:])))
+    log_row("hub", f"this fleet holds a licence token that the hub cannot read (SHA-256 {digest[:12]}): {why}. "
+                   f"It counts no licence of it")
+
+
+def licence_limit():
+    """The most users that a write which raises the count may leave, and why: {"most", "why"}, or None when nothing
+    is refused (D147, D154, D166, Gap 1):
+    1. Signed ended word: {"most": 1, "why": "ended"}, whatever SHOP_OPEN says.
+    2. No Teams token (or old users=0 token): None while SHOP_OPEN is False; {"most": 1, "why": "none"} once SHOP_OPEN
+       is True, on every hub, one that had people before it too: only the owner is free (Miguel, 21 December 2026,
+       "Remove it: everyone pays"; the free floor of Gap 3 is gone, and a kv licence_free_floor that an earlier
+       release stored is read by nothing). person_licence_paused stops the messages of those whom it leaves out.
+    3. Verified Teams token with users >= 1: {"most": max(1, min(users, next_users)), "why": "bought"}."""
+    bought = licence_bought()
+    if bought is not None and bought["ended"]:
+        return {"most": 1, "why": "ended"}
+    if bought is None or bought["users"] < 1:
+        return {"most": 1, "why": "none"} if SHOP_OPEN else None
+    most = bought["users"] if bought["next_users"] is None else min(bought["users"], bought["next_users"])
+    return {"most": max(1, most), "why": "bought"}
+
+
+def licence_before(team=None):
+    """Read inside a write's transaction before its mutations: the count now (strict), or None when unlimited."""
+    licence_unread()
+    return None if licence_limit() is None else licence_users(team, strict=True)
+
+
+def licence_left(team=None, strict=False):
+    """Free licences remaining now (may be negative on an over-seat fleet), or None when unlimited."""
+    limit = licence_limit()
+    return None if limit is None else limit["most"] - licence_users(team, strict=strict)
+
+
+def licence_counts(person):
+    """True when `person` (dict with role, daily, blocked) has tools on and can count as a seat."""
+    if not person or person.get("blocked") is not None or not licence_tools(person):
+        return False
+    daily = person_daily({"role": person.get("role"), "daily": person.get("daily")})
+    return daily is None or daily > 0
+
+
+def licence_room(before, person_after=None, team=None):
+    """The one seat gate for every Core and Teams write (Gap 1 + Gap 2, D147/D154/D166). Call inside the write's
+    transaction after mutations and before commit: refuses 409 licence_full (rolling back the whole write) if the
+    change raises licence_users() above licence_limit()["most"]. Never refuses a write that keeps or lowers the count,
+    even on an over-seat fleet."""
+    limit, left = licence_limit(), licence_left(team, strict=True)
+    if limit is None or left is None:
+        return None
+    left -= 1 if person_after is not None and licence_counts(person_after) else 0
+    after = limit["most"] - left
+    if left < 0 and (before is None or after > before):
+        more = after - limit["most"]
+        fields = {"code": "licence_full", "needed": after, "most": limit["most"], "limit": limit["why"], "more": more}
+        if limit["why"] == "bought":
+            msg = "This needs 1 more licence." if more == 1 else f"This needs {more} more licences."
+            fields["names"] = {"more": more}
+        else:
+            msg = f"This needs {after} {'licence' if after == 1 else 'licences'}. You have none."
+            fields["names"] = {"needed": after}
+        raise Refusal(409, msg, extra=fields)
+    return left
+
+
+def licence_asked(digest):
+    """The asks after the word for the token whose SHA-256 is `digest`, as {"token", "asks", "at"}. The asks that the
+    end of another token counted, or a value out of shape, are none."""
+    try:
+        asked = json.loads(kv_get(LICENCE_ASKED) or "null")
+    except ValueError:
+        asked = None
+    if not (isinstance(asked, dict) and asked.get("token") == digest and isinstance(asked.get("asks"), int)
+            and isinstance(asked.get("at"), (int, float))):
+        return {"token": digest, "asks": 0, "at": 0.0}
+    return asked
+
+
+def licence_poll(url, token, stored, count, t0):
+    """One licence's poll, outside LOCK (releases.renew), and then what the hub keeps of its answer, under LOCK."""
+    try:
+        answer = releases.renew(url, token, count)
+        with LOCK:
+            licence_take(answer, token, stored, t0)
+    except Exception:
+        print_fault()
+
+
+def licence_take(answer, token, stored, t0):
+    """What the hub keeps of one answer of the licence's poll that went at `t0`, under LOCK, and only while the row
+    still holds the token that the poll sent, as it was stored then: a token that a claim or the owner's route stored
+    during the poll wins, also one of the same bytes.
+
+    - The token that the row holds already, while its licence did not end, changes only `renews`, by one small write
+      when it differs (the coordinator's note on H1 step 1): a full store each hour would write a log line, wake the
+      apps and the parts' threads, and move `stored`, after which take_ended_word would refuse the word of an end that
+      came before the last poll. Its signature is not checked again, because the row's was at its store: so the
+      hourly answer costs no check of a signature under LOCK, and a release that replaced the key refuses nothing.
+    - Each other token is kept only when our key signed it for this fleet with plan `teams` (teams_token), and then
+      it takes the row's place through store_entitlement: a new period, a new count of users, or a licence that is
+      live again after the word. Another key's, another fleet's or another plan's token is not kept, because only the
+      word turns Teams off.
+    - The word "ended" goes to take_ended_word, which checks it, and the asks after it start from none.
+    - Each other answer changes nothing. Each line of this goes to the log once while it comes again (licence_said)."""
+    row = q1("SELECT token, stored, ended FROM entitlement WHERE id=1")
+    if not (row and row["token"] == token and row["stored"] == stored):
+        log("hub", "the licence's poll came back after this fleet stored another token, so its answer is not kept")
+        return
+    if answer["token"] and answer["token"] == token and row["ended"] is None:
+        licence_said(None)
+        if answer["renews"] is not None:
+            renews = int(answer["renews"])
+            q("UPDATE entitlement SET renews=? WHERE id=1 AND renews IS NOT ?", (renews, renews))
+        return
+    if answer["token"]:
+        if not teams_token(answer["token"]):
+            licence_said("the licence's poll got a token that is not this fleet's licence signed by our entitlement "
+                         "key, so the hub did not keep it")
+            return
+        try:
+            store_entitlement(answer["token"], answer["renews"])
+        except (Refusal, releases.Untrusted) as e:
+            licence_said(f"the licence's poll got a token that the hub did not keep: {e}")
+            return
+        licence_said(None)
+        _licence.update(token=hashlib.sha256(answer["token"].encode()).hexdigest(), at=t0)      # its poll went
+        return
+    if answer["ended"] is not None:
+        if row["ended"] is None and take_ended_word(answer["ended"], say=licence_said):
+            licence_said(None)
+            kv_set(LICENCE_ASKED, json.dumps({"token": hashlib.sha256(token.encode()).hexdigest(), "asks": 0,
+                                              "at": t0}))
+        return
+    licence_said(answer["says"])
+
+
+def licence_said(line):
+    """A line of the licence's poll for the log, written only when it is not the line that it wrote last: a channel
+    that refuses for weeks writes one line, not one each hour. None: the poll went well, so the next refusal is
+    written again."""
+    if line and line != _licence["said"]:
+        log("hub", line)
+    _licence["said"] = line
