@@ -2041,7 +2041,9 @@ def t_restart_task(agent, a):
     if above:
         raise ToolError(f"The owner holds {tref(above)} above {tref(tid)}: {tref(tid)} goes on only after the owner "
                         f"resumes {tref(above)}.")
-    own = h is not None and h["by"] == agent    # only a restart makes a hold of an open task in its requester's name
+    # A hold in the requester's own name: the stop of its earlier restart, the hub's pause after a session's error
+    # (screen_failed), or a hold of the manager's own `admin` (MANAGER_HAND).
+    own = h is not None and h["by"] == agent
     if own and q1("SELECT 1 FROM restart_holds WHERE hold=? AND state='pending'", (h["id"],)):
         lacking = door_lacks(t["owner"], asked_repos(tid, t["attempt"])) if h["state"] == "stopped" else []
         raise ToolError(f"A restart of {tref(tid)} already waits for the owner's Mac's next door round, which gives the "
@@ -2072,18 +2074,35 @@ def t_restart_task(agent, a):
     # A count never refuses it, and it starts the count again. A task whose start failed goes the same way: its helper
     # confirms that no session runs, and only a confirmed stop starts the next attempt (plan C6).
     q("UPDATE tasks SET restarts=0 WHERE id=?", (tid,))
-    confirmed = own and h["state"] == "stopped"         # a stop that the helper reported late: nothing more to stop
+    # A stop that the helper reported late leaves nothing more to stop. A confirmed pause does: it keeps its session
+    # open, so the restart asks for a stop (B-1619: the old session went on as "attempt 2").
+    confirmed = own and h["kind"] == "stop" and h["state"] == "stopped"
     extra, t0 = control_extra(t, 0, "stop"), now()
     with transaction():
-        if own:         # the stop hold of this requester's earlier restart of the attempt: the same hold again
+        if confirmed:
             hid = h["id"]
-            if not confirmed:
-                DB.execute("UPDATE holds SET kind='stop', state='requested', confirmed=NULL, detail=NULL, note=? WHERE id=?",
-                           (reason, hid))
         else:
-            hid = DB.execute("INSERT INTO holds(task,kind,by,note,state,created,attempt) VALUES(?,'stop',?,?,'requested',?,?)",
-                             (tid, agent, reason, t0, t["attempt"])).lastrowid
-        if not confirmed:
+            # Each stop is a hold of its own, because the helper's report names only its hold: a late report of the
+            # earlier pause or stop then finds a released hold and settles nothing of this one. The new hold takes
+            # the earlier one's place as it was: whose hand made it, the time from which a failed call counts as cut
+            # (record_outcome_rows), and the owner's hold of the task above.
+            hid = DB.execute("INSERT INTO holds(task,kind,by,note,state,created,attempt,hand) "
+                             "VALUES(?,'stop',?,?,'requested',?,?,?)",
+                             (tid, agent, reason, h["created"] if own else t0, t["attempt"],
+                              h["hand"] if own else None)).lastrowid
+            if own:
+                DB.execute("UPDATE holds SET state='released', released=?, released_by=?, resume_mode='restart' "
+                           "WHERE id=?", (t0, agent, h["id"]))
+                DB.execute("UPDATE parent_holds SET hold=? WHERE hold=?", (hid, h["id"]))
+                if h["state"] != "stopped":
+                    # The processes that the earlier hold ended reach nobody now, whatever its late report says, and
+                    # the restart's own check comes only when it continues: the owner can take its stop over first
+                    # (request_hold). So the outcome that settle_hold writes for them is written here, as unknown.
+                    DB.execute("INSERT OR IGNORE INTO outcomes(task,attempt,hold,tool_call_id,title,kind,state,created) "
+                               "VALUES(?,?,?,?,?,'other','unknown',?)",
+                               (tid, h["attempt"], h["id"], f"ended-{h['id']}",
+                                f"The {h['kind']} before the restart was not confirmed, so it can have ended commands "
+                                f"that still ran; check what they did", t0))
             event_rows([(t["owner"], "control", tid, f"stop {tref(tid)}", dict(extra, hold=hid))], t0)
         DB.execute("INSERT OR REPLACE INTO restart_holds(hold,by,reason,created,state) VALUES(?,?,?,?,'pending')",
                    (hid, agent, reason, t0))

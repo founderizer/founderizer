@@ -341,9 +341,18 @@ class RestartTask(Dying, Capacity):
                       f"(the session did not stop). It stays held, but the hub does not know whether its session stopped. "
                       f"It starts no new session by itself.", self.told("pma")[-1])
         self.assertIn("STOP:", self.call("seo", "report_progress", {"note": "x"}, self.task)[0])     # it stays held
-        # The requester asks again: the same hold, a new stop. This time the helper sends no report at all.
+        # The requester asks again: a new stop with a hold of its own, in place of the first one. The first stop's
+        # report that comes once more settles nothing. This time the helper sends no report at all.
         self.assertFalse(self.restart()[1])
+        first, hold = hold, self.hold()
+        self.assertEqual((hub.q1("SELECT state FROM holds WHERE id=?", (first["id"],))["state"], hold["id"] > first["id"],
+                          hub.active_hold(self.task)["id"]), ("released", True, hold["id"]))
+        self.assertEqual(fleet.http("POST", "/helper/control/seo", {"hold": first["id"], "confirmed": False,
+                                                                    "detail": "the session did not stop"})[0], 409)
         self.assertEqual((self.hold()["id"], self.hold()["state"], self.marker()), (hold["id"], "requested", "pending"))
+        # what the first stop ended is unknown, whether this restart continues or not
+        self.assertEqual([tuple(o) for o in hub.q("SELECT tool_call_id, state, hold FROM outcomes WHERE task=?",
+                                                  (self.task,))], [(f"ended-{first['id']}", "unknown", first["id"])])
         hub.restart_sweep(hub.now() + hub.CFG["silence"] - 5)
         self.assertEqual(self.marker(), "pending")                      # inside the hub's silence time: it still waits
         hub.restart_sweep(hub.now() + hub.CFG["silence"] + 5)
@@ -354,8 +363,14 @@ class RestartTask(Dying, Capacity):
         # A late report of that stop confirms it, and still nothing starts by itself.
         self.stop_arrives()
         self.assertEqual((self.hold()["state"], self.marker(), self.row()["attempt"]), ("stopped", "canceled", 1))
-        # The requester decides again: the stop is already confirmed, so the one new attempt starts now.
-        self.assertFalse(self.restart()[1])
+        # The requester decides again: the stop is already confirmed, so the one new attempt starts now, with no other
+        # stop, and the answer says so.
+        stops = len(self.told("seo", "control"))
+        text, error = self.restart()
+        self.assertFalse(error, text)
+        self.assertIn(f"The stop of T-{self.task} is already confirmed (H-{hold['id']}), so its restart continues now: "
+                      f"T-{self.task} starts once more in a new session, as attempt 2", text)
+        self.assertEqual(len(self.told("seo", "control")), stops)
         self.assertEqual((self.hold()["state"], self.marker(), self.row()["attempt"], self.row()["restarts"],
                           self.attempts()), ("released", "done", 2, 0, ["created", "resume"]))
 
