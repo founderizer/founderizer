@@ -2734,37 +2734,65 @@ def held_sentence(rows):
             f"allowance, so the hub holds {what} until then too.")
 
 
-def start_limit(agent, resets_at, task_id=None):
+def start_limit(agent, resets_at, task_id=None, at=None):
     """A session reported a usage limit. Hold the work of the route that it ran on until the reset, or without one
     for the hub's own time (limit_floor), and with it the other routes that spend the same provider allowance
-    (spread_limit). In the hour after readings ended a hold of this account before its reset, a limit with no reset
-    says that they were wrong, and the hold goes on until that reset (limit_reading). The hold of the agent's own
-    route holds all of its work; the hold of its screen route only its screen tasks (needs_limit). When a hold ends,
-    all the work that it held goes on: no task is tried before the others, because one that fails for a reason of its
-    own would then keep them waiting. And a task whose limit comes back while no other work meets it waits alone
-    (hold_task).
+    (spread_limit). In the hour after readings ended a hold of this account before its reset, a limit of the agent's
+    own route with no reset says that they were wrong, and the hold goes on until that reset (limit_reading). The hub
+    does not know that reset from this report, so a later reading or refusal that gives one corrects it, also to a
+    nearer one (`reset_known` 2). A refusal that names that old reset itself, or one up to READING_AHEAD seconds off,
+    says nothing new: a session gives the last reset that it read, which can be from before the early end. So the hold
+    stays one that a later word corrects. `until` itself is compared exactly: a reading can have moved the hold to a
+    reset some seconds before the true one, and the refusal that names the true one must count. A hold that ends those
+    seconds early costs a refused turn, which holds the account again. One up to READING_AHEAD seconds off the nearer
+    reset moves the hold to it, and a later reading still corrects that one.
+    A desktop's limit waits its hour, because no reading ends its hold. The hold of the
+    agent's own route holds all of its work; the hold of its screen route only its screen tasks (needs_limit). When a
+    hold ends, all the work that it held goes on: no task is tried before the others, because one that fails for a
+    reason of its own would then keep them waiting. And a task whose limit comes back while no other work meets it
+    waits alone (hold_task).
+
+    `at`: the time of the session's record. One from before readings ended a hold of this account is of that hold,
+    however late it comes (its machine was offline, or its helper started again), and starts none (late_limit), also
+    when its own reset has passed. Nor does one from before a later word corrected the reset that was brought back, when
+    it names a reset that the hold gave up then (limit_late): it makes no hold longer either. The two clocks are
+    compared as they are, though a helper's can be a minute off. One that is some seconds slow drops each refusal of
+    that many seconds after the end, and the first one after them holds the account again; time added for it would drop
+    those refusals for a clock that is right too.
     The manager's own limit is shown to the owner by the manager flag, because the manager cannot act on it."""
     t0 = now()
+    route = task_route(task_id)
+    account = route_account(agent, route)
+    freed = limit_freed(account)
+    if limit_late(freed, resets_at, at):
+        return late_limit(agent, task_id, at, t0)
     if resets_at is not None and resets_at <= t0:
         return
-    route = task_route(task_id)
     lim = active_limit(agent, route)
     if lim:
-        if resets_at and resets_at > lim["until"]:
+        if lim["reset_known"] == 2:
+            # the reset that was brought back, also when a reading has moved the hold to a nearer one since
+            old = limit_freed(lim["account"]) or (0, lim["until"])
+            new = resets_at and abs(resets_at - old[1]) > READING_AHEAD and resets_at != lim["until"]
+        else:
+            new = resets_at and resets_at > lim["until"]
+        if new:
             # Every agent this episode holds waits for one reset, so a later reset time moves all of them: the
             # reported row and each row derived from it, whichever of the two this report came in on. An earlier one
-            # changes nothing: a second report never makes a hold shorter.
+            # changes nothing: a second report never makes a hold shorter. The one exception is a hold that has the
+            # reset of the hold before it (`reset_known` 2): the first report that gives another one says when it ends.
             root = lim["cause"] or lim["id"]
-            q("UPDATE agent_limits SET until=?, reset_known=1 WHERE ended IS NULL AND (id=? OR cause=?)",
-              (resets_at, root, root))
+            known = 2 if lim["reset_known"] == 2 and abs(resets_at - lim["until"]) <= READING_AHEAD else 1
+            limit_corrected(lim, resets_at, known, t0)
+            q("UPDATE agent_limits SET until=?, reset_known=?, span=? WHERE ended IS NULL AND (id=? OR cause=?)",
+              (resets_at, known, limit_span(route_reading(agent, route), resets_at), root, root))
         return
-    account, until, known, alone = route_account(agent, route), resets_at, 1, False
+    until, known, alone = resets_at, 1, False
     if not resets_at:
         if task_id and own_limit(task_id):
             return          # it waits already
-        freed = limit_freed(account, t0)
-        if freed and t0 - freed[0] < LIMIT_HOUR and freed[1] > t0:
-            until = freed[1]
+        if route == "primary" and freed and t0 - freed[0] < LIMIT_HOUR and freed[1] > t0:
+            until, known = freed[1], 2
         else:
             floor, alone = limit_floor(agent, task_id, route, account, t0)
             if alone and task_id:
@@ -2774,8 +2802,9 @@ def start_limit(agent, resets_at, task_id=None):
     # holds all of its work, of every route. A hold of the other route that is still open keeps its own resume.
     q(f"UPDATE agent_limits SET resumed=? WHERE agent=? AND resumed IS NULL AND ended IS NOT NULL AND "
       f"(?='primary' OR {LIMIT_ROUTE_SQL}=?)", (t0, agent, route, route))
-    cause = ins("INSERT INTO agent_limits(agent,since,until,reset_known,task,route,account) VALUES(?,?,?,?,?,?,?)",
-                (agent, t0, until, known, task_id, route, account))
+    cause = ins("INSERT INTO agent_limits(agent,since,until,reset_known,task,route,account,span) "
+                "VALUES(?,?,?,?,?,?,?,?)", (agent, t0, until, known, task_id, route, account,
+                                            limit_span(route_reading(agent, route), until) if known else None))
     if task_id:
         limit_said(agent, task_id, until, known, t0)
     also, why_not = spread_limit(agent, route, cause, until, known, t0) if not alone else \
@@ -2817,11 +2846,64 @@ def start_limit(agent, resets_at, task_id=None):
         (f"; so are {', '.join(names)}, on the same account" if also else ""))
 
 
-def limit_freed(account, t0):
-    """[when, the reset that it had] of the hold of this account that readings ended before its reset (limit_reading)
-    in the last LIMIT_FREE_EVERY seconds, or None."""
+def late_limit(agent, task_id, at, t0):
+    """A refusal of `at` that is late (limit_late) starts no hold (start_limit), so no reset resumes what it cut. The
+    turn-end check lets a task's session go on. A conversation has no such check, so the message that the refusal cut
+    goes on here as at a reset. One that a hold holds now waits for its end, and one whose turn still runs for the end
+    of that turn (resume_held, late_limit_end)."""
+    t = q1("SELECT * FROM tasks WHERE id=?", (task_id,)) if task_id else None
+    # One time: a session read the message before the refusal, by a helper's clock that can be READING_AHEAD slow. One
+    # that this resume or the end of a hold brought back is unread, or was read again after that.
+    if is_conversation_task(t) and q1("SELECT 1 FROM conversation_messages WHERE id=? AND read_at<=?",
+                                      (conversation_left(t)["message"], at + READING_AHEAD)):
+        with transaction():
+            resume_held({"agent": agent, "route": "task", "task": task_id}, t0)
+
+
+def late_limit_end(agent, task_id, session, t0):
+    """A turn of this conversation task ended, and its refusal came in an earlier request, while the turn still ran. If
+    that refusal is late now, no hold's end resumes the message that it cut: a hold that stood then ended while the
+    turn ran. So the message goes on here (late_limit)."""
+    refused = q1("SELECT ts, json_extract(data, '$.resets_at') resets_at FROM thread_events WHERE task=? AND session=? "
+                 "AND type='error' AND json_extract(data, '$.code')='usage_limit' ORDER BY seq DESC LIMIT 1",
+                 (task_id, session))
+    if refused and limit_late(limit_freed(route_account(agent, task_route(task_id))),
+                              refused["resets_at"], refused["ts"]):
+        late_limit(agent, task_id, refused["ts"], t0)
+
+
+def limit_freed(account):
+    """(when, the reset that it had, `day`, `corrected`, `gave`) of the last hold of this account that readings ended
+    before its reset, or None. `day`: when they ended the first of the holds that they ended within LIMIT_FREE_EVERY
+    seconds from then (limit_reading). An earlier release kept no `day`, because it ended one. `corrected`: when a later
+    word last corrected a hold since then that had this reset again, or 0, and `gave`: the resets that it gave up then
+    (limit_corrected)."""
     freed = json.loads(kv_get(f"limit_freed:{account}") or "null") if account else None
-    return freed if freed and t0 - freed[0] < LIMIT_FREE_EVERY else None
+    return (*freed, *(freed[0], 0, [])[len(freed) - 2:]) if freed else None
+
+
+def limit_corrected(lim, until, known, t0):
+    """Before hold `lim` takes the reset `until`. With `known` 1 that corrects one that was brought back (`reset_known`
+    2), and the account keeps the time and the resets that the hold gives up: the old one, and the nearer one of an
+    early reading. One up to READING_AHEAD seconds off `until` is none of them."""
+    freed = limit_freed(lim["account"])
+    if freed and lim["reset_known"] == 2 and known == 1:
+        gave = [r for r in (freed[1], lim["until"]) if abs(r - until) > READING_AHEAD]
+        kv_set(f"limit_freed:{lim['account']}", json.dumps([*freed[:3], t0, gave]))
+
+
+def limit_late(freed, resets_at, at):
+    """True when a refusal of `at` that gives `resets_at` says nothing of the account of `freed` (limit_freed) now: it
+    is from before readings ended a hold, or from before a correction and names a reset that was given up then."""
+    return bool(freed) and at is not None and (at <= freed[0] or at <= freed[3] and resets_at is not None and
+                                               any(abs(resets_at - r) <= READING_AHEAD for r in freed[4]))
+
+
+def limit_span(reading, until):
+    """The seconds of the window that ran out, by the account's reading at that time: the longest one that resets at
+    `until`. None when it names none, or gives no length."""
+    return max((60 * w["window_minutes"] for w in (reading or {}).get("windows") or [] if w.get("window_minutes")
+                and abs((w.get("resets_at") or 0) - until) <= READING_AHEAD), default=None)
 
 
 def limit_open(lim, reading):
@@ -2830,25 +2912,37 @@ def limit_open(lim, reading):
     READING_AHEAD), with every window under 100%, and one of them shows it: the window that the hold waits for, or a
     window that began after the account first met this limit and lasts past that reset. A window with no use and no
     reset begins at its next use. So a part of the account's windows says nothing: a new window of 5 hours is no word
-    about a week, and a week that began before the hold is no word about the 5 hours that ran out in it."""
+    about a week, and a week that began before the hold is no word about the 5 hours that ran out in it. Nor is a
+    window that is shorter than the one that ran out (limit_span; where the hub does not know that one, it lasts from
+    the limit to the reset at least), or one with no length, which does not say when it began.
+
+    The account first met this limit at the start of its first hold with this reset, or with one up to READING_AHEAD
+    seconds off: two readings of one window can differ by some seconds."""
     if not lim["account"] or not reading or reading.get("error") or reading.get("account_key") != lim["account"]:
         return False
     windows, collected = reading.get("windows") or [], reading.get("collected_at") or 0
     if collected <= lim["since"] + READING_AHEAD or any(w.get("used_percent", 100) >= 100 for w in windows):
         return False
-    met = q1("SELECT MIN(since) m FROM agent_limits WHERE account=? AND until=? AND reset_known=1",
-             (lim["account"], lim["until"]))["m"]
+    first = q1("SELECT MIN(since) met, MAX(span) span FROM agent_limits WHERE account=? AND abs(until-?)<=? AND "
+               "reset_known>0", (lim["account"], lim["until"], READING_AHEAD))
+    began, least = first["met"] - READING_AHEAD, first["span"] or lim["until"] - first["met"] - READING_AHEAD
     for w in windows:
         length = (w.get("window_minutes") or 0) * 60
         reset = w.get("resets_at") or (0 if w.get("used_percent", 100) else collected + length)
-        if abs(reset - lim["until"]) <= READING_AHEAD or \
-                reset > lim["until"] and reset - length >= met - READING_AHEAD:
+        same = abs(reset - lim["until"]) <= READING_AHEAD
+        if not length:
+            if same and not first["span"]:
+                return True
+        elif length >= least and (same or reset > lim["until"] and reset - length >= began):
             return True
     return False
 
 
 def limit_reading(agent, reading, t0, prior=None):
-    """A usage limit that came with no reset time ends at the first usage reading that says more (plan C9): one that
+    """True when this reading ended a hold before its reset: the caller resumes the held work in the same LOCK
+    (end_limits), or a step of the pass that runs between the two (liveness) sees held work with no hold.
+
+    A usage limit that came with no reset time ends at the first usage reading that says more (plan C9): one that
     gives a reset sets it, and one that shows every window open ends the hold now. Without a reading it keeps
     its time. The whole episode moves together, as in start_limit. Open windows end only a hold of the first hour: when
     the limit came back for another task (limit_floor), they were open and the work met it all the same, so that
@@ -2863,7 +2957,15 @@ def limit_reading(agent, reading, t0, prior=None):
     next reading. `collected_at` is the time of the helper's clock, which the hub takes up to READING_AHEAD seconds
     ahead of its own (validate_usage): a reading from just before the limit, of a clock that is ahead, has a time
     after the hold began. So a reading is from after the hold only when its time is that much after it. And a reading
-    of another account says nothing of this one: limit_account ends this agent's own hold for it.
+    of another account says nothing of this one: limit_account ends this agent's own hold for it. The reset that a
+    refusal with none brought back (`reset_known` 2) is corrected by a full reading from after that refusal. One that
+    can be from before it, and so of the hold that ended, only moves the hold to a nearer reset, and `reset_known`
+    stays 2, so a later word still corrects it. It can be the only reading that shows the window that ran out: when
+    that one opens some minutes later, the next reading shows open windows, which end no hold under the brake. Nearer
+    is more than READING_AHEAD seconds before `until`, because the old reset can come back some seconds off, and also
+    before the brake ends (below). From then on good readings end the hold with the old reset, but not one that moved:
+    limit_open finds no earlier hold with its reset, and a new week that began before this one says nothing of it. With
+    no later reading the old reset stays.
 
     **A hold with a known reset ends before it when two readings in a row show room (limit_open)**: `reading` and
     `prior`, the one that the hub kept before it. A provider can give an account a new week early, and on 28 December
@@ -2874,11 +2976,15 @@ def limit_reading(agent, reading, t0, prior=None):
     at least, because a helper that starts again reads at once. An answer that stays wrong shows itself only at the
     first turn: that one is refused, and its report holds the account again.
 
-    The brake: readings end one hold of an account in LIMIT_FREE_EVERY seconds (limit_freed, which a restart keeps).
-    After such an end the next hold keeps its time, also one that came with no reset. And a refusal with no reset in
-    the hour after it, as a provider gives whose readings are wrong, brings back the reset that the hold had
-    (start_limit). So "free, held" is one refused turn for each held task in a day, and no loop. `until` stays as it
-    was, because helper_limit knows an episode by it; end_limits resumes the held work in its next pass."""
+    The brake: a hold that began after such an end keeps its time for LIMIT_FREE_EVERY seconds from that end
+    (limit_freed, which a restart keeps), also one that came with no reset. The other holds of the account began
+    before it, where each refused agent has its own (one_allowance), and as the manager's always is: they end at the
+    same readings. Those seconds run from the first of these ends. If a later one moved them, two such agents would
+    free each other's new holds in turn, for ever. And a refusal with no reset in the hour after an end, as a provider
+    gives whose readings are wrong, brings back the reset that the hold had (start_limit). So "free, held" is one
+    refused turn for each held task in a day, and no loop. The edge of that day is fixed, so an account can see two
+    early ends inside 24 hours, one on each side of it. `until` stays as it was, because helper_limit knows an episode
+    by it."""
     lim = active_limit(agent)
     if not lim or not reading or reading.get("error") or limit_route(lim) != "primary":
         return
@@ -2887,24 +2993,29 @@ def limit_reading(agent, reading, t0, prior=None):
         return
     if lim["account"] and (reading.get("account_key") or lim["account"]) != lim["account"]:
         return
-    braked = limit_freed(lim["account"], t0) is not None
-    if lim["reset_known"]:
+    freed = limit_freed(lim["account"])
+    brake = freed[2] + LIMIT_FREE_EVERY if freed else 0         # when it ends
+    day = freed[2] if t0 < brake else t0
+    braked = lim["since"] >= day
+    resets = [w["resets_at"] for w in windows if w.get("used_percent", 0) >= 100 and (w.get("resets_at") or 0) > t0]
+    root, later = lim["cause"] or lim["id"], collected > lim["since"] + READING_AHEAD
+    if lim["reset_known"] and not (lim["reset_known"] == 2 and resets and (
+            later or max(resets) < min(lim["until"] - READING_AHEAD, brake))):
         if not braked and limit_open(lim, prior) and limit_open(lim, reading) and \
                 collected - prior["collected_at"] >= LIMIT_APART:
-            root = lim["cause"] or lim["id"]
             with transaction():
-                kv_set_rows(f"limit_freed:{lim['account']}", json.dumps([t0, lim["until"]]))
+                kv_set_rows(f"limit_freed:{lim['account']}", json.dumps([t0, lim["until"], day]))
                 q("UPDATE agent_limits SET ended=? WHERE ended IS NULL AND (id=? OR cause=?)", (t0, root, root))
             log("hub", f"{agent}'s usage limit ends before its reset at {clock(lim['until'])}: two readings show room")
+            return True
         return
-    resets = [w["resets_at"] for w in windows if w.get("used_percent", 0) >= 100 and (w.get("resets_at") or 0) > t0]
-    root = lim["cause"] or lim["id"]
     if resets:
-        q("UPDATE agent_limits SET until=?, reset_known=1 WHERE ended IS NULL AND (id=? OR cause=?)",
-          (max(resets), root, root))
+        known = 2 if lim["reset_known"] and not later else 1
+        limit_corrected(lim, max(resets), known, t0)
+        q("UPDATE agent_limits SET until=?, reset_known=?, span=? WHERE ended IS NULL AND (id=? OR cause=?)",
+          (max(resets), known, limit_span(reading, max(resets)), root, root))
         log("hub", f"{agent}'s usage limit resets at {clock(max(resets))}, as its reading says")
-    elif not braked and collected > lim["since"] + READING_AHEAD and \
-            all(w.get("used_percent", 0) < 100 for w in windows):
+    elif not braked and later and all(w.get("used_percent", 0) < 100 for w in windows):
         if lim["until"] - lim["since"] > LIMIT_HOUR + 1:
             return
         q("UPDATE agent_limits SET until=? WHERE ended IS NULL AND (id=? OR cause=?)", (t0, root, root))
@@ -3198,7 +3309,7 @@ def end_limits(t0):
     One episode of one account is one reported row and a row for each other agent it holds (account_limits), and it
     ends as one thing: every agent's work resumes exactly once, and the manager reads one message for the episode
     and not one for each agent. The rows of an episode carry one `until`, which start_limit moves together. An episode
-    that readings ended before its reset (limit_reading) resumes here too, in the next pass.
+    that readings ended before its reset (limit_reading) resumes here too, in the request of the reading that ended it.
 
     The resumes of one held agent and the marks `resumed` of all its rows that this pass ends are one transaction
     (resume_agents). A stop of the hub, or a fault at one of its tasks, came between them before, and the next pass

@@ -3037,7 +3037,7 @@ class HelperRoutes:
                     if seq <= last:
                         continue
                     if kind == "error" and data["code"] == "usage_limit":
-                        limits.append(data)
+                        limits.append((data, ts))
                     if kind == "error" and data["code"] == AUTH_FAILED:
                         signed_out = True
                     taken.append((seq, ts, kind, data))
@@ -3058,8 +3058,8 @@ class HelperRoutes:
             if stored and attempt == t["attempt"] and t["state"] not in TERMINAL:
                 with area("activity"):
                     activity(tid)
-            for data in limits:
-                start_limit(agent, data["resets_at"], tid)
+            for data, ts in limits:
+                start_limit(agent, data["resets_at"], tid, ts)
             if attempt == t["attempt"] and t["state"] not in TERMINAL:
                 sign_in_refusal_note(tid, attempt, taken, now(), agents()[agent].get("runtime"))
             if own_runtime_task(agents()[agent], t["needs"]):
@@ -3115,15 +3115,17 @@ class HelperRoutes:
             # helper's 15-minute age test, which dropped a limit the helper saw late). With no reset time nothing names
             # the episode: its report starts nothing while its hold is open (start_limit), and the helper sends such a
             # record only while it is less than 900 seconds old (fleet.py, report_limit). So one case starts a second
-            # hold of an hour: a usage reading ended the hold early, and the helper started again in that time. The
-            # next reading that shows the windows open ends that hold too (limit_reading). And an episode can end before
-            # its reset (limit_reading, leave_limit): a turn refused after that end, by the time of its record (`at`;
-            # an earlier helper sends none), is a new limit with the same reset, and holds the agent again.
-            seen = reset is not None and q1("SELECT 1 FROM agent_limits WHERE agent=? AND until=? AND reset_known=1 "
+            # hold of an hour: a usage reading ended a hold of the first hour, and the helper started again in that
+            # time. The next reading that shows the windows open ends that hold too, except under the brake, in the day
+            # after readings ended a hold of the account before its reset (limit_reading). And an episode can end
+            # before its reset (limit_reading, leave_limit): a turn refused after that end, by the time of its record
+            # (`at`; an earlier helper sends none), is a new limit with the same reset, and holds the agent again. One
+            # refused before the end that readings gave starts nothing, whatever reset it names (start_limit).
+            seen = reset is not None and q1("SELECT 1 FROM agent_limits WHERE agent=? AND until=? AND reset_known>0 "
                                             f"AND {LIMIT_ROUTE_SQL}='primary' AND (ended IS NULL OR ? IS NULL OR "
                                             "ended>=?)", (agent, reset, at, at))        # its own route
             if (runtime is None or runtime == agents()[agent].get("runtime")) and not seen:
-                start_limit(agent, reset)
+                start_limit(agent, reset, at=at)
             lim = active_limit(agent)
         return self.json(200, {"ok": True, "until": lim["until"] if lim else None})
 

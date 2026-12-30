@@ -326,8 +326,11 @@ def migrate(schema_stepped=False):
         # that spends from that account, which a derived row cannot read from a task of its own, or "task" for a hold
         # of its one task and of no route (hold_task). `account` is the key
         # of the account that reached the limit (route_account), so a reading that names another one ends this
-        # agent's hold (limit_account); null where nothing named it then.
-        "agent_limits": {"cause": "INTEGER", "route": "TEXT", "account": "TEXT"},
+        # agent's hold (limit_account); null where nothing named it then. `span` is the seconds of the window that ran
+        # out, where the account's reading named it (limit_span). And `reset_known` is 2 where `until` is the reset of
+        # the hold before it, which a refusal with no reset brought back, or a nearer one from a reading that can be
+        # older than that refusal: a later reading (limit_reading) or refusal (start_limit) can correct it.
+        "agent_limits": {"cause": "INTEGER", "route": "TEXT", "account": "TEXT", "span": "INTEGER"},
         # Wave 2B: owner knowledge files default to customer_visible=0 (internal-only for inherited shares, V5-M1)
         "owner_knowledge": {"customer_visible": "INTEGER NOT NULL DEFAULT 0"},
         # plan C1: the attempt's turn state, as JSON (turn_state), kept from every record the helper sends

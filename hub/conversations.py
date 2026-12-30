@@ -1531,7 +1531,7 @@ def conversation_records(agent, cid, generation, attempt, session, events):
     if not q1("SELECT 1 FROM conversations WHERE id=? AND agent=?", (cid, agent)) or str(attempt) != str(cid):
         return 409, {"error": "no such conversation of this agent"}
     records = [r for r in (clean_record(e) for e in events) if r]
-    stored, limits, t0 = 0, [], now()
+    stored, limits, ended, t0 = 0, [], [], now()
     with LOCK:
         tasks = q("SELECT id, attempt, state, created FROM tasks WHERE source_conversation=? AND owner=? AND "
                   "source_message IS NOT NULL ORDER BY created, id", (cid, agent))
@@ -1554,9 +1554,12 @@ def conversation_records(agent, cid, generation, attempt, session, events):
                 if state != before:
                     DB.execute("UPDATE attempts SET turn=? WHERE task=? AND attempt=?",
                                (json.dumps(state), tid, t["attempt"]))
+                if before and before.get("session") == session and before.get("running") and before.get("limited") and \
+                        not state["running"]:
+                    ended.append(tid)       # its refusal came in an earlier request
                 for seq, ts, kind, data in batch:
                     if kind == "error" and data["code"] == "usage_limit":
-                        limits.append((data, tid))
+                        limits.append((data, tid, ts))
                     kept = json.dumps(stored_step((tid, t["attempt"], session), seq, kind, data))
                     if DB.execute("INSERT OR IGNORE INTO thread_events(task,attempt,session,seq,ts,type,data,created) "
                                   "VALUES(?,?,?,?,?,?,?,?)", (tid, t["attempt"], session, seq, ts, kind,
@@ -1566,8 +1569,10 @@ def conversation_records(agent, cid, generation, attempt, session, events):
             if t["state"] not in TERMINAL:
                 with area("activity"):
                     activity(tid)
-        for data, tid in limits:
-            start_limit(agent, data["resets_at"], tid)
+        for data, tid, ts in limits:
+            start_limit(agent, data["resets_at"], tid, ts)
+        for tid in ended:
+            late_limit_end(agent, tid, session, t0)
         if conversation_runtime(agent, cid) == (agents().get(agent) or {}).get("runtime"):
             taken = sorted((r for _, (_, b) in groups.items() for r in b), key=lambda r: r[0])
             account_refusal_note(agent, taken, t0)
