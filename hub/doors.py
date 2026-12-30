@@ -2,9 +2,9 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds the door and server
 # access; health and backups; one copy of this fleet, and the way back.
 
-import contextlib, diagnostics, fcntl, functools, google, hashlib, ipaddress, json, lifecycle, os, platform, re
+import contextlib, fcntl, functools, google, hashlib, ipaddress, json, lifecycle, os, re
 import refusal_words, releases, secrets, shutil, sqlite3, threading, time, urllib.error, urllib.parse, urllib.request
-import base64, collections, concurrent.futures, math, uuid, zlib
+import base64, collections, concurrent.futures, itertools, math, uuid, zlib
 
 try:
     import lzma
@@ -3430,6 +3430,8 @@ BACKUP_DB = "fleet.sqlite3"         # the members of the copy, by name
 BACKUP_MANIFEST = "fleet.json"
 BACKUP_CONFIG = "config/"           # the owner's own files, under the paths CONFIG_FILES allows
 RESTORE_SUFFIX = ".restore"         # a copy waiting beside the database for the next start to take it
+# how the one small file of a restore begins (bundle_staged), and what follows RESTORE_SUFFIX in the name of its copy
+RESTORE_BEGINS, RESTORE_COPY = re.compile(rb'\{"id": "[0-9a-f]{32}", "fleet_id": '), re.compile("-[0-9a-f]{32}")
 REFUSED_SUFFIX = ".restore-refused"     # a copy that a start did not take, which no later start tries again
 RESTORE_TRIES = (5, 600)            # seconds between two tries of a step that the disk refuses: first, and at most
 # What a restore takes of a copy (read_bundle), whatever the copy states, and the backup serves no copy that is more
@@ -4957,7 +4959,7 @@ def restored_team(bundle, reset=None):
 
 
 OWN_SUFFIX = ".restore.own.json"    # beside the database: this machine's own records, of the copy that waits there
-OWN_TAKEN = ".restored.own.json"    # the same file, from the moment that a start takes that copy (take_restore)
+OWN_TAKEN = ".restored.own.json"    # the same file of a copy that an older hub's start took (own_left)
 
 
 def own_vault_store(team, reset):
@@ -4999,19 +5001,32 @@ def own_vault_store(team, reset):
                 reset.append(name)
 
 
+OWN_ROWS = {        # {the field of this machine's own records: (its table, that table's key, the columns)}
+    # each version of a table has had these columns: a table that lacks one is damaged
+    "server": ("server_keys", "server", ("sha256", "created")),
+    "reading": ("server_status", "server", ("data", "reported")),
+    "first_store": ("first_stores", "machine", ("key", "at", "closed")),
+    "agents": ("agent_keys", "agent", ("sha256", "created", "source"))}
+OWN_KIT = {"kit_own": KIT_OWN, "kit_restores": KIT_RESTORES, "kit_passed": KIT_PASSED,
+           "kit_restore_pending": KIT_RESTORE_PENDING}
+
+
 def own_server_records(restored, reset=()):
     """What of this hub's records is its own server's and no fleet's, read before a copy replaces the records
-    (stage_restore), for the start that takes the copy (keep_own_server_records): {"machine", "server", "reading",
-    "agents", "first_store", "vault_reset"}.
+    (stage_restore), for the start that takes the copy: {"machine", "server", "reading", "agents", "first_store",
+    "here", "vault_reset"}. That start reads the same rows again from the records that it replaces (replaced_own),
+    because this hub runs on until then, and takes from here what they do not say.
 
     `server`: the record of the key of the server service of the hub's own server (sha256, created), or None. Only a
     hub whose own server takes agents has one (hub_shared), and only its installer writes it (hubsetup.hub_server):
     the hub refuses a join from its own address. The key is a file of this machine.
     `reading`: that service's newest reading (data, reported), or None: what this machine said of itself.
-    `agents`: the agent key (sha256, created, source) of each agent that runs on the hub's own server now and also in
-    the team of the copy. Its key is a file in that agent's home on this machine.
+    `here`: each agent that runs on the hub's own server now and also in the team of the copy.
+    `agents`: the agent key (sha256, created, source) of each of them that has one. Its key is a file in that agent's
+    home on this machine.
     `first_store`: the first vault key that the hub kept for this machine (first_stores), or None.
     `vault_reset`: the agents of this server whose vault the copy's team lost on its way here (own_vault_store).
+    bundle_staged adds the `id` of the restore and `of`, the db_id of these records (replaced_own).
 
     A copy's records hold these rows as its own hub had them. On the machine that the copy came from they are the
     same. On a new machine they are of the machine that is gone: until 15 November 2026 a restore there left the new
@@ -5019,185 +5034,352 @@ def own_server_records(restored, reset=()):
     key that the hub refused, until root ran the installer again."""
     machine = (TEAM.get("hub") or {}).get("machine")
     here = set(server_agents(machine)) & set(server_agents(machine, restored)) if machine else set()
-    row = q1("SELECT sha256, created FROM server_keys WHERE server=?", (machine,)) if machine else None
-    reading = q1("SELECT data, reported FROM server_status WHERE server=?", (machine,)) if machine else None
-    first = q1("SELECT key, at, closed FROM first_stores WHERE machine=?", (machine,)) if machine else None
-    keys = {r["agent"]: {"sha256": r["sha256"], "created": r["created"], "source": r["source"]}
-            for r in q("SELECT agent, sha256, created, source FROM agent_keys") if r["agent"] in here}
-    return {"machine": machine, "server": dict(row) if row else None, "reading": dict(reading) if reading else None,
-            "agents": keys, "first_store": dict(first) if first else None, "vault_reset": sorted(reset)}
+    own = {field: own_rows_of(field, machine, here, q) for field in OWN_ROWS}
+    return dict(own, machine=machine, here=sorted(here), vault_reset=sorted(reset))
 
 
-def keep_own_server_records(own):
-    """At the start that took a copy (restored_own): the records of the hub's own server are this machine's again
-    (keep_own_rows), and then the floor of the hub's own commits (keep_own_floor), last: a fault of git there raises,
-    so that restored_own keeps the file and the next start decides the floor again, with each other step done now
-    (my reader of rounds 15 and 16: they waited, and the hub ran on the copy's server records until its next start).
-    Returns the words for the log, or None."""
-    rows = own.get("id") if isinstance(own, dict) else None
-    # this machine's rows once for each file (KIT_OWN_ROWS): a start after a floor's fault takes them again from the
-    # file's old values over what the hub wrote since (Door's readers of rounds 17 and 18)
-    said = None if rows and kv_get(KIT_OWN_ROWS) == rows else keep_own_rows(own)
-    if rows:
-        kv_set(KIT_OWN_ROWS, rows)
+def own_rows_of(field, machine, here, read):
+    """The `field` of this machine's own records, which `read` gives from its table: the row of the machine or None, and
+    of `agents` the row of each agent of `here` that has one."""
+    table, key, columns = OWN_ROWS[field]
+    of = "" if field == "agents" else f" WHERE {key}=?"
+    rows = {r[key]: {c: r[c] for c in columns}
+            for r in read(f"SELECT {key}, {', '.join(columns)} FROM {table}{of}", (machine,) if of else ())}
+    return rows.get(machine) if of else {name: row for name, row in rows.items() if name in here}
+
+
+def own_file(path):
+    """What the file of this machine's own records at `path` says, always with an id: a file without one gets its
+    checksum as its id, and one that is damaged gives that alone, with `damaged`. None where no file is there; an
+    OSError where the disk does not give it, which never counts as "none"."""
     try:
-        keep_own_floor(own)
-    except KitFloorUnclear:
-        # the floor reads as unread until the next start decides it (kit_floor_line): the copy's, which waits, makes
-        # no commit the hub's own meanwhile (Door's readers of rounds 17 and 18)
-        with area("quiet"):
-            kv_set(KIT_FLOOR_WAITS, "1")
-        raise
-    with area("quiet"):
-        kv_set(KIT_FLOOR_WAITS, None)
-    return said
+        with open(path, "rb") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return None
+    id = hashlib.sha256(text).hexdigest()
+    try:
+        own = json.loads(text)
+        for field, (_table, _key, columns) in OWN_ROWS.items():     # only the columns, whatever else it says
+            if field in own:
+                rows = own[field] if field == "agents" else {"": own[field]}
+                rows = {name: row and {c: row[c] if c != "source" else row.get(c) or "helper" for c in columns}
+                        for name, row in rows.items()}
+                own[field] = rows if field == "agents" else rows[""]
+        return dict(own, id=str(own.get("id") or id), vault_reset=list(own.get("vault_reset") or ()),
+                    **{"here": list(own["here"])} if "here" in own else {})
+    except (ValueError, RecursionError, TypeError, AttributeError, KeyError):
+        return {"id": id, "damaged": True}
 
 
-KIT_OWN_ROWS = "restore_own_rows"   # kv: the id of the restored file whose rows keep_own_rows put back
-KIT_FLOOR_WAITS = "kit_own_floor_waits"     # kv: a copy's floor waits for the next start's answer of git
+WITHHELD = {        # {SQLite's code of an error by which the disk or another program did not give the bytes: its words}
+    5: "database is locked", 6: "database table is locked", 7: "out of memory",
+    8: "attempt to write a readonly database", 10: "disk i/o error", 13: "database or disk is full",
+    14: "unable to open database", 15: "locking protocol"}
 
 
-class KitFloorUnclear(RuntimeError):
-    """keep_own_floor's fault: git gave no clear answer about the copy's floor of the hub's own commits."""
+def withheld(e):
+    """Whether the error `e` of a read says that its bytes did not come: the disk, its room, its rights, the memory or
+    another program's lock kept them (WITHHELD). Only for that does a start wait, and it never counts as "none". Every
+    other error is about bytes that came: they are damaged, and no wait mends them. SQLite's code says which it is from
+    Python 3.11 on. Before it, and where an error has no code, its words do: SQLite has one text for each code."""
+    if not isinstance(e, sqlite3.Error):
+        return isinstance(e, (OSError, MemoryError))
+    code = getattr(e, "sqlite_errorcode", None)
+    return str(e).lower().startswith((*WITHHELD.values(), "database schema is locked")) if code is None else \
+        code & 0xff in WITHHELD             # an extended code has its first one in the last byte
 
 
-def keep_own_floor(own):
-    """keep_own_server_records's last step: this machine's floor, or the copy's where git here has it and it is
-    this machine's or below it (or this machine has none). A RuntimeError when git gives no clear answer."""
-    if isinstance(own, dict) and "kit_own_floor" in own:
-        # this machine's floor, or the copy's where git here has it and it is this machine's or below it (or this
-        # machine has none): a fresh install's first start sets its floor at a commit that holds what the copy's
-        # restores covered, and that higher floor made each of those commits the hub's own (Door's readers of round 12).
-        # A copy's floor of another history counts for nothing (my reader of round 11)
-        mine = own["kit_own_floor"]
-        mine = mine if isinstance(mine, str) and COMMIT_ID.fullmatch(mine) else None
-        theirs = kv_get(KIT_OWN_FLOOR)
-        known = kit_floor_known(theirs) if theirs else False
-        below = None if not known else True if not mine or theirs == mine else \
-            git_kit("merge-base", "--is-ancestor", theirs, mine)
-        if known is None or isinstance(below, tuple) and not (below[0] == 0 or below[0] == 1 and not below[2]):
-            # git gave no clear answer: the floor moves nowhere now, and the next start decides again (restored_own
-            # keeps the file): one fault wrote this machine's higher floor for good (Door's readers of rounds 13 and
-            # 14)
-            raise KitFloorUnclear("git gave no clear answer about the copy's floor of the hub's own commits")
-        if not (below is True or isinstance(below, tuple) and below[0] == 0):
-            with area("quiet"):
-                kv_set(KIT_OWN_FLOOR, mine)
+def replaced_own(db_path, own):
+    """At the start that takes a copy: this machine's own records as the records at `db_path`, which the copy replaces,
+    hold them now, in the form of own_server_records, with their `db_id`. They are newer than `own`, the restore's file:
+    the hub ran on after it was written. What is damaged in them (withheld) gives nothing, so the file's counts, and
+    `damaged` names it; so does a table that is not there. FileNotFoundError where no records are there, and another
+    OSError where the disk does not give them.
+
+    `unread`: they are a copy that an older hub's start left, so their `db_id` can still be the one of the server that
+    it came from, and proves nothing about one more copy of that server (copy_made_ready). Their mark of the repository
+    writers says so from the start that found that hub's file on (own_left), or the file is still there.
+
+    A row that is not there was removed after the staging, and is None. But the hub can have started empty meanwhile,
+    because the old records and the copy were away: then these are `other` records than the ones that the restore was
+    staged from (`of` in its file, their db_id), and what they have not says nothing. A file from an earlier version of
+    the hub has no `of` and counts as one of these records."""
+    os.stat(db_path)
+    machine = own["machine"] if "machine" in own else (TEAM.get("hub") or {}).get("machine")
+    had = own.get("agents", {})
+    here = own.get("here", had if "agents" in own else server_agents(machine))
+    found, damaged, kit = {"machine": machine}, [], {}
+
+    def field_of(table, read):
+        try:
+            return read()
+        except Exception as e:
+            if withheld(e):
+                raise
+            damaged.append(table)
+    try:
+        with contextlib.closing(opened_there(db_path)) as old:
+            old.row_factory = sqlite3.Row
+            tables = {r["name"] for r in old.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            marks = (*OWN_KIT.values(), KIT_OWN_FLOOR, KIT_FLOOR_WAITS, REPO_WRITERS_MARK, "db_id", "restore_own")
+            kv = field_of("kv", lambda: {r["k"]: r["v"] for r in old.execute(
+                f"SELECT k, v FROM kv WHERE k IN ({','.join('?' * len(marks))})", marks)} if "kv" in tables else {})
+            hurt = {k for k, v in (kv or {}).items() if isinstance(v, bytes)}
+            damaged += sorted(hurt)
+            other = isinstance(own.get("of"), str) and kv is not None and "db_id" not in hurt and \
+                own["of"] != kv.get("db_id") and kv.get("restore_own") != own["id"]
+            for field, (table, key, _columns) in OWN_ROWS.items():
+                read = field_of(table, lambda: (own_rows_of(field, machine, here, old.execute), {
+                    type(r[0]) for r in old.execute(f"SELECT {key} FROM {table}")})) if table in tables else None
+                if read is None:
+                    continue
+                rows, nameless = read[0] or {}, bytes in read[1]        # a damaged name can be any row's
+                if field != "agents":
+                    rows = {machine: rows} if rows else {}
+                names = {*(had if field == "agents" else (machine,))}
+                whole = {name: row for name, row in rows.items() if bytes not in map(type, row.values())}
+                gone = set() if nameless or other else names - {*rows}
+                if len(whole) < len(rows) or nameless and not names <= {*whole}:
+                    damaged.append(table)
+                if field == "agents":
+                    found[field] = {**({} if other else had), **dict.fromkeys(gone), **whole}
+                elif whole or gone:
+                    found[field] = whole.get(machine)
+    except Exception as e:
+        if withheld(e):     # the disk, or a program that holds them: not that they have none
+            raise e if isinstance(e, OSError) else OSError(errno.EIO, str(e)) from None
+        return {"machine": machine, "damaged": ["their file"], "other": False}
+    # a write whose fast-forward failed after the restore's commit, or a release push whose follow failed, stays the
+    # hub's own, and the next write does not restore over it
+    kv = {k: v for k, v in (kv or {}).items() if k not in hurt}
+    for field, key in OWN_KIT.items():
+        if key not in hurt:
+            try:
+                kit[field] = json.loads(kv.get(key) or "null")
+            except (ValueError, RecursionError):
+                damaged.append(key)
+    # an empty hub's first start set its floor where the configuration was then (kit_floor_kept), above this machine's
+    if not hurt & {KIT_OWN_FLOOR, KIT_FLOOR_WAITS} and not (other and own.get("kit_own_floor")):
+        waits = kit_floor_waits(kv)
+        kit["kit_own_floor"] = waits["mine"] if waits else kv.get(KIT_OWN_FLOOR)
+    unread = kv.get(REPO_WRITERS_MARK) == REPO_WRITERS_NONE or lies_at(db_path + OWN_TAKEN)
+    return dict(found, **kit if any(kit.values()) else {}, db_id=kv.get("db_id"), unread=unread, damaged=damaged,
+                other=other)
 
 
-def keep_own_rows(own):
-    """keep_own_server_records's steps but the floor. Each step can run again after a stop in the middle.
+def keep_own_server_records(db, own):
+    """Put this machine's own records of its server, `own`, into the records of a copy that `db` has open, inside its
+    caller's transaction. Returns the words for the log, a list.
 
     The server service: this machine's record of its key takes the place of the copy's, and so does this machine's
     reading of itself: the copy's is the reading of a machine that can be gone, and the watch would read that
     machine's facts as this server's (server_watch_sweep). An agent of this server: its key of this machine takes the
     place of the copy's, and the copy's session credentials of it stop. The first vault key of this machine: this
-    machine's, or none. An agent whose vault the copy's team lost on its way here gets the hub's default again.
-    Returns the words for the log, or None.
+    machine's, or none. An agent whose vault the copy's team lost on its way here gets the hub's default again. The
+    hub's own commits (kit_own_kept). A field that `own` has not leaves the copy's."""
+    tables = "|".join(table for table, _key, _columns in OWN_ROWS.values())
+    for step in sql_steps(SCHEMA):          # a copy from an older version can lack one, and its schema steps come later
+        if re.match(rf"CREATE TABLE IF NOT EXISTS ({tables})\b", step):
+            db.execute(step)
+    kit_own_kept(db, own)
+    machine, said = own.get("machine"), []
+    if not machine:
+        return said
 
-    It writes as it goes, so a fault of the records in a later step raises after the steps before it wrote: the file's
-    id is then not marked (keep_own_server_records), and the next start takes every step again from the file, which
-    puts this machine's values of the copy's time back over what the hub wrote since in those rows. Only a pass to its
-    end marks the file, and no later start takes its rows again (Door's readers of round 19)."""
-    if isinstance(own, dict) and isinstance(own.get("kit_own"), list):
-        # this machine's record of the hub's own commits, beside the copy's (KIT_OWN), in one write
-        kit_mark_own(*(c for c in own["kit_own"] if isinstance(c, str) and COMMIT_ID.fullmatch(c)))
-        kit_own_prune()
-    pending = own.get("kit_restore_pending") if isinstance(own, dict) else None
-    if isinstance(pending, dict) and isinstance(pending.get("commit"), str) and COMMIT_ID.fullmatch(pending["commit"]):
-        # this machine's pending restore, still pending: the settle decides whether it landed (Door's readers of round
-        # 11). With none here, the copy's own stays for the settle: one of another history is dropped there
-        pending = {"commit": pending["commit"], "names": [c for c in pending.get("names") or []
-                                                          if isinstance(c, str) and COMMIT_ID.fullmatch(c)]}
-        with LOCK.lock, area("quiet"):
-            kv_set(KIT_RESTORE_PENDING, json.dumps(pending))
-    for field, key in (("kit_restores", KIT_RESTORES), ("kit_passed", KIT_PASSED)) if isinstance(own, dict) else ():
-        # this machine's restores and what they passed, beside the copy's: a restore made after the copy is the hub's
-        # own, and an old forged gift line stays passed (Door's readers of round 7)
-        mine = [c for c in own.get(field) or [] if isinstance(c, str) and COMMIT_ID.fullmatch(c)]
-        if mine:
-            with LOCK, area("quiet"):
-                theirs = [c for c in kit_record(key, list) or [] if isinstance(c, str)]
-                held = set(theirs)
-                kv_set(key, json.dumps(theirs + [c for c in mine if c not in held]))
-    if not isinstance(own, dict) or not own.get("machine"):
-        return None
-    machine, service, said = own["machine"], own.get("server"), []
-    had = q1("SELECT sha256 FROM server_keys WHERE server=?", (machine,))
-    if (had["sha256"] if had else None) != (service["sha256"] if service else None):
-        q("DELETE FROM server_keys WHERE server=?", (machine,))
-        if service:
-            q("INSERT INTO server_keys(server,sha256,created) VALUES(?,?,?)",
-              (machine, service["sha256"], service["created"]))
-        said.append(f"the server service of {machine} is this machine's own again" if service else
-                    f"the copy's record of a server service of {machine} went: this machine has none")
+    def replaced(field, name, new):
+        """The row of `name` is `new` or gone. The row that was there, {} for none."""
+        table, key, columns = OWN_ROWS[field]
+        had = db.execute(f"SELECT * FROM {table} WHERE {key}=?", (name,)).fetchone()
+        if had and bytes in map(type, tuple(had)):
+            said.append(f"the row of {name} in {table} was damaged and counts as none")
+        db.execute(f"DELETE FROM {table} WHERE {key}=?", (name,))
+        if new:
+            db.execute(f"INSERT INTO {table}({key},{','.join(columns)}) VALUES(?{',?' * len(columns)})",
+                       (name, *(new[c] for c in columns)))
+        return had or {}
+
+    def other(had, new, what):
+        return (had[what] if had else None) != (new[what] if new else None)
+    if "server" in own:
+        service = own["server"]
+        if other(replaced("server", machine, service), service, "sha256"):
+            said.append(f"the server service of {machine} is this machine's own again" if service else
+                        f"the copy's record of a server service of {machine} went: this machine has none")
     if "reading" in own:        # this machine's own reading of itself, or none: never the copy's
-        reading = own["reading"]
-        q("DELETE FROM server_status WHERE server=?", (machine,))
-        if reading:
-            q("INSERT INTO server_status(server,data,reported) VALUES(?,?,?)",
-              (machine, reading["data"], reading["reported"]))
+        replaced("reading", machine, own["reading"])
     for agent, key in sorted((own.get("agents") or {}).items()):
-        had = agent_key(agent)
-        if (TEAM.get("agents") or {}).get(agent, {}).get("machine") != machine or \
-                (had and had["sha256"] == key["sha256"]):
+        if (TEAM.get("agents") or {}).get(agent, {}).get("machine") != machine:
             continue
-        with transaction():         # as each change of an agent's key: the copy's session credentials of it stop
-            DB.execute("INSERT INTO agent_keys(agent,sha256,created,source) VALUES(?,?,?,?) ON CONFLICT(agent) DO "
-                       "UPDATE SET sha256=excluded.sha256, created=excluded.created, source=excluded.source",
-                       (agent, key["sha256"], key["created"], key.get("source") or "helper"))
-            revoke_sessions(agent, now())
-        said.append(f"{agent} on {machine} has the agent key of this machine again")
+        if other(replaced("agents", agent, key), key, "sha256"):
+            # as each change of an agent's key (revoke_sessions): the copy's session credentials of it stop
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='session_credentials'").fetchone():
+                db.execute("UPDATE session_credentials SET revoked=? WHERE agent=? AND revoked IS NULL", (now(), agent))
+            said.append(f"{agent} on {machine} has the agent key of this machine again" if key else
+                        f"the copy's agent key of {agent} on {machine} went: it was removed on this machine")
     if "first_store" in own:
-        first, had = own["first_store"], q1("SELECT key FROM first_stores WHERE machine=?", (machine,))
-        if (had["key"] if had else None) != (first["key"] if first else None):
+        first = own["first_store"]
+        if other(replaced("first_store", machine, first), first, "key"):
             said.append(f"the first vault key of {machine} is this machine's own again" if first and first["key"] else
                         f"the copy's first vault key of {machine} went: it was of another machine")
-        q("DELETE FROM first_stores WHERE machine=?", (machine,))
-        if first:
-            q("INSERT INTO first_stores(machine, key, at, closed) VALUES(?,?,?,?)",
-              (machine, first["key"], first["at"], first["closed"]))
     for agent in own.get("vault_reset") or []:      # the default was given on the machine that is gone: it is open again
-        if kv_get(f"default_vault:{agent}"):
-            kv_set(f"default_vault:{agent}", None)
+        kv_put(db, f"default_vault:{agent}", None)
         said.append(f"{agent} on {machine} gets its vault again when this machine's vault has reported")
-    return "after the copy, " + "; ".join(said) if said else None
+    return said
 
 
-def restored_own(db_path):
-    """At each start, after the records are open: this machine's own records of its server, which a restore kept in
-    a file beside the database (stage_restore), go back into the records that the start now has, and the file goes.
-    Only the file of a copy that a start took (OWN_TAKEN, which take_restore names so in front of the copy's move
-    into place): a file of a copy that still waits, or that was never taken, is not read, because its records can be
-    older than what this hub wrote since. A start that stopped between the copy's move and this step finds the file
-    at the next start. The records keep the file's id (`restore_own`), so a file that could not be removed is read
-    once. It raises nothing: a hub that cannot start cannot be reached. A file that cannot be read or put back
-    stays, and the log says so at each start. Returns the words for the log, or None."""
+def kv_put(db, k, v):
+    """kv_set_rows on the connection `db`, inside its transaction: of records that no hub runs on yet."""
+    db.execute("DELETE FROM kv WHERE k=?", (k,))
+    if v is not None:
+        db.execute("INSERT INTO kv(k,v) VALUES(?,?)", (k, str(v)))
+
+
+def damaged_gone(db):
+    """Before a start writes this machine's own records into the ones that `db` has open (copy_made_ready, own_left):
+    each mark in kv that is about them and whose text is no UTF-8 counts as none and goes. The start replaces most of
+    them, and the hub could read none. Returns the words for the log, a list."""
+    marks = (*OWN_KIT.values(), KIT_OWN_FLOOR, KIT_FLOOR_WAITS, REPO_WRITERS_MARK, "db_id", "restored_at",
+             "restore_own", "restore_own_rows", "backup_served", "bridge_key_sha256", "bridge_key_rotate")
+    hurt = sorted(r["k"] for r in db.execute(f"SELECT k, v FROM kv WHERE k IN ({','.join('?' * len(marks))})", marks)
+                  if isinstance(r["v"], bytes))
+    for k in hurt:
+        kv_put(db, k, None)
+    return [f"these marks in the records were damaged and count as none: {', '.join(hurt)}"] if hurt else []
+
+
+def copy_begins(db, replaced):
+    """In the transaction that makes a copy this hub's records (waiting_taken): a new generation, because these records
+    came from somewhere else: no helper, session or app state from before the restore may act on them. The fleet id
+    comes with the copy and is the one thing kept. So no start finds a copy that looks like this server's own records
+    of before: their mark of the repository writers is of another db_id, which proves nothing (repo_writers_mark).
+
+    But a copy of the very records that it replaces (`replaced`, their db_id, None where that proves nothing) is back on
+    the server that wrote the later history, so its mark holds on under the new id and the next fill reads what the
+    copy lacks."""
+    held = dict(tuple(r) for r in db.execute("SELECT k, v FROM kv WHERE k IN ('db_id','restored_at',?)",
+                                             (REPO_WRITERS_MARK,)))
+    generation = uuid.uuid4().hex[:12]
+    if replaced and replaced == held.get("db_id"):
+        with contextlib.suppress(WritersUnread):
+            commit = repo_writers_mark(held.get(REPO_WRITERS_MARK), held.get)
+            kv_put(db, REPO_WRITERS_MARK, json.dumps({"commit": commit, "db": generation}))
+    for k, v in (("db_id", generation), ("backup_served", None), ("bridge_key_sha256", None),
+                 ("bridge_key_rotate", "1"), ("restored_at", now())):
+        kv_put(db, k, v)
+
+
+def own_left(db_path):
+    """What an older hub's start left beside the records at `db_path`: it gave this machine's own records a file
+    (OWN_TAKEN) and put them back in a step after the copy's move, so a stop between the two, or a fault, left the
+    file. Here they go into the records in one transaction, with the file's id (`restore_own`), and then the file goes.
+    A file whose id is in them already only goes. Where such a hub put back all but the floor of the hub's own commits
+    (`restore_own_rows`), only the floor is left to do. A damaged file stays, for a person.
+
+    Every row of the file goes in, whatever the times and the log in the records say: they can be of the copy's old
+    server, whose clock was another one. So nothing in the records proves that such a hub ran on after that step failed,
+    and where one did, this machine's older rows go over the newer ones that it wrote.
+
+    The records keep the generation that the older start left them, a new one or still the copy's: one more would end
+    the turn of a session that runs, and lose what a person typed in an app while the hub was away. So where something
+    of the file goes in, their mark of the repository writers counts as unread from then on, whatever its db_id
+    (REPO_WRITERS_NONE): it can be the copy's.
+
+    Returns the words for the log, a list. Nothing where no records are there: then the file is of the copy that waits
+    (own_waiting). An OSError or an sqlite3.Error where it cannot be done now: the file stays."""
     path = db_path + OWN_TAKEN
-    if not os.path.exists(path):
-        if kv_get(KIT_FLOOR_WAITS):
-            # a copy's floor waited for a file that went another way: no start decides it now, and an unread floor
-            # would stop the pool seed, the team plans and skill_took_last for good (my reader of round 19)
-            with area("quiet"):
-                kv_set(KIT_FLOOR_WAITS, None)
-        return None
-    try:
-        with open(path, encoding="utf-8") as f:
-            own = json.load(f)
-        said = None
-        if not isinstance(own, dict) or not own.get("id") or kv_get("restore_own") != own["id"]:
-            said = keep_own_server_records(own)
-            if isinstance(own, dict) and own.get("id"):
-                kv_set("restore_own", own["id"])
-    except KitFloorUnclear:
-        return (f"after the copy, this hub's own records of its server are back, and git gave no clear answer about "
-                f"the floor of its own commits, which the next start decides; {os.path.basename(path)} stays for it")
-    except Exception as e:
-        return (f"after the copy, this hub's own records of its server could not be put back ({type(e).__name__}); "
-                f"{os.path.basename(path)} stays for the next start")
+    own = own_file(path)
+    if own is None or not lies_at(db_path):
+        return []
+    with contextlib.closing(opened_there(db_path)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='kv'").fetchone():
+            return []                   # an empty database, which a stop in a first start left
+        said = damaged_gone(db)
+        held = dict(tuple(r) for r in db.execute("SELECT k, v FROM kv WHERE k IN ('restore_own','restore_own_rows')"))
+        if held.get("restore_own") != own["id"]:
+            kv_put(db, REPO_WRITERS_MARK, REPO_WRITERS_NONE)
+            if held.get("restore_own_rows") == own["id"]:
+                kit_own_kept(db, {k: v for k, v in own.items() if k == "kit_own_floor"})
+            else:
+                said += keep_own_server_records(db, own)
+            restored_id(db, own["id"])
+        db.commit()
+    if own.get("damaged"):
+        return [f"{os.path.basename(path)}, in which an older version of the hub kept this machine's own records, is "
+                f"damaged, so nothing of it could be put back; it stays until a person removes it"]
     with contextlib.suppress(OSError):
         os.remove(path)
     return said
+
+
+def restored_id(db, id):
+    """The records that `db` has open hold this machine's own records of the file with the id `id` (`restore_own`), and
+    no mark of an older hub's own two steps (own_left)."""
+    for k, v in (("restore_own", id), ("restore_own_rows", None), ("kit_own_floor_waits", None)):
+        kv_put(db, k, v)
+
+
+def own_waiting(db_path):
+    """For the copy that waits beside `db_path` (waiting_taken): (this machine's own records, the words for the log).
+
+    Where each of them has two sources, the records that the copy replaces count, because they are the newer one
+    (replaced_own), and then the restore's file. That is OWN_SUFFIX, or OWN_TAKEN when an older hub's start stopped
+    after it had given it that name and before the copy had its place. What such a start left to do for the records at
+    `db_path` themselves goes into them first (own_left). `replaced` says whether there are records to replace. Where
+    these are of a hub that started empty meanwhile (`other`), they have only what it got itself, and `file` is the
+    restore's file, which counts for the rest. An OSError where the disk does not give one of them now, and never
+    FileNotFoundError, which is about the copy."""
+    said = []
+    try:
+        said = own_left(db_path)
+    except FileNotFoundError:                           # OWN_TAKEN: a person took it away in this moment
+        pass
+    except Exception as e:
+        if withheld(e):
+            raise e if isinstance(e, OSError) else OSError(errno.EIO, str(e)) from None
+        said.append(f"the records that the copy replaced could not take in what an older start had left for them "
+                    f"({type(e).__name__})")            # damaged records: replaced_own says what they still give
+    own = own_file(db_path + OWN_SUFFIX) or own_file(db_path + OWN_TAKEN) or {}
+    try:
+        old = dict(replaced_own(db_path, own), replaced=True)
+    except FileNotFoundError:
+        old = {"replaced": False, "damaged": [], "other": False}
+    if own.get("damaged"):
+        said.append("the file in which the restore kept this machine's own records is damaged" + (
+            ", and nothing else holds them" if not old["replaced"] else
+            ", so the records that the copy replaced gave them" if not old["damaged"] else ""))
+    if old["damaged"]:
+        said.append(f"the records that the copy replaced are damaged ({', '.join(old['damaged'])}), so this machine's "
+                    f"own records " + ("are as they were when the restore was staged" if own and not own.get("damaged")
+                                       else "that they held are gone, and the copy's stay"))
+    return {"id": None, **({"id": own["id"], "file": own} if old["other"] else own), **old}, said
+
+
+def restored_own(db_path):
+    """At each start, after the records are open: what a restore left to do for this machine's own records. A copy
+    has them in it when it gets its place (waiting_taken), so this is only what an older hub's start left (own_left),
+    and the floor of the hub's own commits where git gave no clear answer (kit_floor_settled). It raises nothing: a hub
+    that cannot start cannot be reached. What cannot be done now stays for the next start, and the log says so at each
+    one. Returns the words for the log, or None."""
+    said = []
+    try:
+        said += own_left(db_path)
+    except Exception as e:
+        said.append(f"this hub's own records of its server could not be put back ({type(e).__name__}); "
+                    f"{os.path.basename(db_path + OWN_TAKEN)} stays for the next start")
+        with contextlib.suppress(Exception):        # that mark of own_left still: this hub runs on until then
+            if lies_at(db_path + OWN_TAKEN):
+                kv_set(REPO_WRITERS_MARK, REPO_WRITERS_NONE)
+    try:
+        kit_floor_settled()
+    except KitFloorUnclear:
+        said.append("git gave no clear answer about the floor of this hub's own commits, which the next start decides")
+    except Exception as e:
+        said.append(f"the floor of this hub's own commits could not be decided ({type(e).__name__}); the next start "
+                    f"tries again")
+    return "after the copy, " + "; ".join(said) if said else None
 
 
 def restore_settled(request_id, asked, client, replace):
@@ -5223,14 +5405,42 @@ def stage_restore(path, db_path, commit, replace=False):
     and checks them there, before anything else is written; then the configuration goes, through the same path that
     every owner write uses, so a checkout that is not in order refuses the whole restore before the records have their
     name. Each refusal removes the part file."""
-    part = db_path + RESTORE_SUFFIX + ".part"
-    bundle = read_bundle(path, part)
+    bundle = bundle_unpacked(path, db_path)
     try:
         return bundle_staged(bundle, db_path, commit, replace)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(part)
-        raise
+    finally:
+        part_gone(db_path)
+
+
+def bundle_unpacked(path, db_path):
+    """read_bundle for a restore: the records of the copy at `path`, in `<database>.restore.part`. An earlier restore
+    that has not given its files their names yet does that first (restore_filled), because that name is its own. What
+    is left of one that cannot goes aside (unpublished_aside)."""
+    try:
+        restore_filled(db_path)
+        for copy in restore_copies(db_path):
+            with contextlib.suppress(FileNotFoundError):
+                lines_told(unpublished_aside(db_path, copy), lambda line: log("hub", line))
+    except OSError as e:
+        raise not_cleared(e) from None
+    return read_bundle(path, db_path + RESTORE_SUFFIX + ".part")
+
+
+def part_gone(db_path):
+    """The end of a restore, and of what a start does for one: the records that it unpacked go, unless they have their
+    name already, and so does its small file. While a copy lies there under the id of its restore, both small files
+    stay: they alone say what belongs to it (restore_published, unpublished_aside)."""
+    with contextlib.suppress(OSError):
+        if not restore_copies(db_path):
+            for left in (db_path + RESTORE_SUFFIX + ".part", db_path + OWNER_RESTORED + ".part"):
+                with contextlib.suppress(OSError):
+                    os.remove(left)
+
+
+def not_cleared(e):
+    """The refusal of a restore on a disk that does not let the hub settle what an earlier one left."""
+    return Refusal(503, f"Founderizer cannot clear what an earlier restore left on its disk ({e.strerror or e}), so it "
+                        f"restores no copy now. Repair the disk of its server, then restore this copy again.")
 
 
 def lies_at(path):
@@ -5242,69 +5452,203 @@ def lies_at(path):
     return True
 
 
-def refused_name(db_path):
-    """The first name of a refused copy (REFUSED_SUFFIX, then with -2, -3 and so on) with nothing under it, and nothing
-    under the names of the files beside such a copy: what gets it takes the place of no earlier file."""
-    aside, n = db_path + REFUSED_SUFFIX, 1
-    while any(lies_at(aside + beside) for beside in ("", ".json", *SQLITE_SIDE)):
-        n += 1
-        aside = f"{db_path}{REFUSED_SUFFIX}-{n}"
-    return aside
+def numbered(first):
+    """`first`, and then `first` with -2, -3 and so on: the names of the refused copies (REFUSED_SUFFIX), and of the
+    records that a copy replaced (REPLACED_SUFFIX)."""
+    yield first
+    for n in itertools.count(2):
+        yield f"{first}-{n}"
 
 
-def restore_name_cleared(staged, say=print):
+def unused_name(first):
+    """The first of the names numbered(first) with nothing under it, and nothing under the names of the files beside
+    such a file: what gets it takes the place of no earlier file."""
+    return next(name for name in numbered(first)
+                if not any(lies_at(name + beside) for beside in ("", ".json", *SQLITE_SIDE)))
+
+
+def written_whole(path, what):
+    """The file `path` holds `what` as JSON, on the disk, in one step: a stop leaves it as it was or whole, and so does
+    a disk that refuses it."""
+    fd = os.open(path + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(what, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(path + ".part", path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.remove(path + ".part")
+        raise
+
+
+def restore_copies(db_path):
+    """The copies of restores under a name with the restore's own id (bundle_staged)."""
+    folder, base = os.path.split(os.path.abspath(db_path))
+    return [os.path.join(folder, name) for name in os.listdir(folder)
+            if name.startswith(base + RESTORE_SUFFIX) and RESTORE_COPY.fullmatch(name, len(base + RESTORE_SUFFIX))]
+
+
+def small_summed(says):
+    """What a restore writes in its small file (bundle_staged): `says`, and a checksum over all of it."""
+    return dict(says, sha256=hashlib.sha256(json.dumps(says).encode()).hexdigest())
+
+
+def small_file(path):
+    """What the small file of a restore at `path` says, when each byte of it is as bundle_staged wrote it, else None: it
+    is damaged or gone, or other bytes have its name. An OSError says that the disk does not give it."""
+    with contextlib.suppress(FileNotFoundError, ValueError, RecursionError), open(path, "rb") as f:
+        if RESTORE_BEGINS.match(f.read(64)):        # not the records that a restore unpacks: they can be large
+            f.seek(0)
+            whole = f.read()
+            says = json.loads(whole)
+            says.pop("sha256", None)
+            if json.dumps(small_summed(says)).encode() == whole:
+                return says
+    return None
+
+
+def restore_published(db_path):
+    """(what the small file of a restore says, the path of its copy) while the copy of a published restore has not the
+    name yet that a start takes, else None. An OSError says that the disk does not tell; a file that it does not give,
+    with no such copy beside it, is only a write that did not finish."""
+    try:
+        says = small_file(db_path + RESTORE_SUFFIX + ".part")
+        copy = says and f"{db_path}{RESTORE_SUFFIX}-{says['id']}"
+        return (says, copy) if copy and lies_at(copy) else None
+    except OSError:
+        if restore_copies(db_path):
+            raise
+        return None
+
+
+def unpublished_aside(db_path, copy):
+    """What is left of a restore whose copy lies at `copy`, under the restore's id, and which no whole small file
+    publishes (restore_published). The lines for the hub's log come back.
+
+    It can be the last copy of a fleet: the small file was damaged, a person moved it or the copy, an older hub removed
+    it, or a stop came right in front of the one step of the restore (bundle_staged). So no copy goes here: it goes
+    aside as each refused one does (refused_aside). Its marker, for a person to read, is what the small file is by now:
+    the damaged one, or the whole one that names this copy and did not get its name."""
+    os.stat(copy)       # FileNotFoundError: it has the name that a start takes by now, or a person took it away
+    small, unfinished = db_path + RESTORE_SUFFIX + ".part", db_path + OWNER_RESTORED + ".part"
+    with contextlib.suppress(OSError):      # one that the disk does not give shows nothing
+        if (small_file(unfinished) or {}).get("id") == copy[-32:]:
+            small = unfinished
+    with contextlib.suppress(FileNotFoundError):
+        with open(small, "rb") as f:
+            begins = f.read(16)
+        if begins not in (b"", b"SQLite format 3\0"):       # not the records that an older hub's restore began to unpack
+            os.replace(small, (unused_name(db_path + REFUSED_SUFFIX) if lies_at(copy + ".json") else copy) + ".json")
+    why = f"the hub cannot tell what belongs to it: {os.path.basename(db_path)}{RESTORE_SUFFIX}.part is damaged or gone"
+    return [not_taken("unknown", why, refused_aside(db_path, copy), "it took the place of no copy and of no records")]
+
+
+def restore_filled(db_path):
+    """What is left of a restore after its one step (bundle_staged): its copy and the files beside it get the names that
+    a start reads. The restore does it at once. Where a stop or the disk ends it, the next start does it, or the next
+    restore before it unpacks its own copy, from the start of it: each step gives the same again. The copy that waited
+    goes first, so at no moment does a copy lie beside the files of another one, also for an older hub, which does not
+    know the small file and removes it. An OSError says that something is left."""
+    found = restore_published(db_path)
+    if found:
+        says, copy = found
+        staged = db_path + RESTORE_SUFFIX
+        with contextlib.suppress(FileNotFoundError):
+            gone = os.stat(staged).st_mtime_ns
+            os.remove(staged)
+            with contextlib.suppress(Exception), open(db_path + OWN_SUFFIX, encoding="utf-8") as f:
+                own = json.load(f)
+                if own["copy"] == gone:     # the copy that went is its own, and not one that a person put there
+                    os.remove(texts_list(own["id"]))
+        lone_files_aside(staged, db_path + REFUSED_SUFFIX)
+        written_whole(db_path + OWNER_RESTORED, says["knowledge"])
+        written_whole(staged + ".json",
+                      {key: says[key] for key in ("fleet_id", "made_at", "keep_replaced", "asked_at")})
+        written_whole(db_path + OWN_SUFFIX, dict(says["own"], copy=os.stat(copy).st_mtime_ns))
+        os.replace(copy, staged)
+        with contextlib.suppress(OSError):      # with no copy under its id it says nothing, and the next start
+            os.remove(staged + ".part")         # clears it
+
+
+def lone_files_aside(path, first, say=None):
+    """What SQLite kept beside a file that is gone from the name `path` gets a free name (unused_name of `first`), and
+    so does the marker that lies there with it. Nothing here is removed: a person may have moved the file a moment ago,
+    and it is not whole without its journal. The marker goes first, so a stop between the moves leaves the journal for
+    the next look. A marker alone stays. When the disk refuses a move, what moved gets its old name again, and the
+    OSError goes on. There is one line for each file that has a new name, with both names (lines_told)."""
+    moved = []
+    try:
+        left = [path + side for side in (".json", *SQLITE_SIDE) if lies_at(path + side)]
+        if left not in ([], [path + ".json"]):
+            aside = unused_name(first)
+            for old in left:
+                new = aside + old.removeprefix(path)
+                os.replace(old, new)
+                moved.append((old, new))
+    except OSError:
+        for old, new in moved[::-1]:
+            with contextlib.suppress(OSError):
+                os.replace(new, old)
+                moved.remove((old, new))
+        raise
+    finally:                    # also a file that did not get its old name again
+        lines_told([f"A file that an earlier copy left beside the records has a new name: {os.path.abspath(old)} is "
+                    f"now {os.path.abspath(new)}." for old, new in moved], say)
+
+
+def lines_told(lines, say=None):
+    """Each of `lines`: all in the service's output first, and then each to `say`. One that cannot be written stops
+    nothing (the log on a full disk)."""
+    for tell in filter(None, (functools.partial(print, flush=True), say)):
+        for line in lines:
+            with contextlib.suppress(Exception):
+                tell(line)
+
+
+def restore_name_cleared(staged, say=None):
     """Before a restore writes anything: nothing that SQLite kept beside an earlier copy stays beside the name
     `staged`, or SQLite would play it back into the copy that gets the name. When that copy still waits, a start was
     stopped in its own write, and only the two together are whole: neither is touched, and the restore is refused
     until a start has settled them. One start does, also for a copy that it cannot take (take_restore: it goes aside,
     or that start waits for the disk and says why). A disk that does not say what is there refuses the restore too.
 
-    When that copy is gone, nothing here removes what it left: a person may have moved the copy a moment ago, and it is
-    not whole without its journal. It gets a free name (refused_name), together with the marker of that copy, and `say`
-    gets one line for each file, with both names. The marker goes first, so a stop between the moves leaves the journal
-    for the next restore. A disk that refuses a move refuses the restore, and what moved gets its old name again. A
-    marker alone stays, and the one of this restore takes its place."""
-    moved = []
+    When that copy is gone, what it left gets a free name (lone_files_aside), and a disk that refuses that refuses the
+    restore. A marker alone stays, and the one of this restore takes its place."""
     try:
-        left = [staged + side for side in SQLITE_SIDE if lies_at(staged + side)]
+        left = any([lies_at(staged + side) for side in SQLITE_SIDE])
         waits = lies_at(staged)
         if left and not waits:
-            aside = refused_name(staged.removesuffix(RESTORE_SUFFIX))
-            for path in ([staged + ".json"] if lies_at(staged + ".json") else []) + left:
-                new = aside + path.removeprefix(staged)
-                os.replace(path, new)
-                moved.append((path, new))
+            lone_files_aside(staged, staged.removesuffix(RESTORE_SUFFIX) + REFUSED_SUFFIX, say)
     except OSError as e:
-        for path, new in moved[::-1]:
-            with contextlib.suppress(OSError):
-                os.replace(new, path)
-                moved.remove((path, new))
-        raise Refusal(503, f"Founderizer cannot clear what an earlier restore left on its disk ({e.strerror or e}), so "
-                           f"it restores no copy now. Repair the disk of its server, then restore this copy "
-                           f"again.") from None
-    finally:                    # also a file that did not get its old name again
-        for path, new in moved:
-            say(f"A file that an earlier copy left beside the records has a new name: {os.path.abspath(path)} is now "
-                f"{os.path.abspath(new)}.")
+        raise not_cleared(e) from None
     if waits and left:
         raise Refusal(503, "Founderizer was stopped while it took an earlier copy, and that copy still waits. Start "
                            "Founderizer again, then restore this copy.")
 
 
 def bundle_staged(bundle, db_path, commit, replace):
-    """stage_restore's work after read_bundle, which leaves the part file to stage_restore on a refusal."""
-    def say(line):
-        """In the hub's log, and in the service's output or on the terminal of a restore by hand: that log goes with the
-        records when the next start takes the copy."""
-        print(line, flush=True)
-        log("hub", line)
-    restore_name_cleared(db_path + RESTORE_SUFFIX, say)
+    """stage_restore's work after bundle_unpacked, which leaves the part file to its caller on a refusal (part_gone).
+
+    A copy that waits, with the files beside it, stays as it is until the one step that publishes this restore: the
+    copy has a name with the restore's own id by then, which no start takes, and one small file, renamed into place,
+    says all that belongs to it. A stop in front of that step leaves the next start the copy that waited, and one after
+    it this copy (restore_filled). Only the configuration is not in that step, because it goes to the repository: a stop
+    between its commit and that step leaves this copy's configuration with the records that the next start has, and the
+    same restore again, or one of the copy that waited, puts both right."""
+    # in the hub's log too, which goes with the records when the next start takes the copy
+    restore_name_cleared(db_path + RESTORE_SUFFIX, lambda line: log("hub", line))
     files, reset = dict(bundle["config"]), []
     files["team.json"] = restored_team(bundle, reset)
-    # Before anything is written: this machine's own records of its server, for the start (restored_own). Records
+    # Before anything is written: this machine's own records of its server, for the start (own_waiting). Records
     # that cannot be read now refuse the whole restore, as each read of this function does.
-    own = dict(own_server_records(json.loads(files["team.json"]), reset), id=uuid.uuid4().hex)
+    # `of` is read as bytes, because a db_id that is no UTF-8 is no reason to refuse a restore.
+    of = q1("SELECT CAST(v AS BLOB) AS v FROM kv WHERE k='db_id'")
+    own = dict(own_server_records(json.loads(files["team.json"]), reset), id=uuid.uuid4().hex,
+               of=of["v"].decode(errors="replace") if of and of["v"] else None)
     here = owner_files(copy=False)      # a file of the store that cannot be read now is one that the copy replaces
+    on_ref = owner_checkout_files()
     try:        # the same team written out again is not a change: keep this checkout's own bytes and commit none
         if json.loads(here.get("team.json") or b"null") == json.loads(files["team.json"]):
             files["team.json"] = here["team.json"]
@@ -5321,51 +5665,46 @@ def bundle_staged(bundle, db_path, commit, replace):
     # catalog all the same. Before the configuration moves, so that a list that cannot be written refuses the whole
     # restore.
     kept_staged(db_path, json.loads(files["team.json"]).get("logins"), now())
+    # R15: the copy's own knowledge files, for the store of the records that the next start takes
+    owner = {path: data for path, data in bundle["config"].items() if owner_store_path(path)}
+    copy = f"{db_path}{RESTORE_SUFFIX}-{own['id']}"
     # A copy from after step (c) closes the configuration before it reaches the ref, and opens it again when the
     # staging does not finish and the copy's configuration did not reach the ref (config_keyed_restoring)
-    with config_keyed_restoring(bundle["records"], bundle["manifest"]["fleet_id"], now()) as note:
-        if changed or gone:
-            first = "team.json" if "team.json" in changed else (written or sorted(gone))[0]
-            body = changed.pop(first) if first in changed else gone.pop(first)
-            note(commit(first, body, "Owner restored this fleet from a copy", dict(changed, **gone), pushing=note),
+    with config_keyed_restoring(bundle["records"], bundle["manifest"]["fleet_id"], now()) as note, \
+            texts_listed(own["id"], owner.values(), copy):
+        # The owner's knowledge files are the store's, and not of this commit, but for one that the checkout still
+        # holds: this server keeps its own until a start takes the copy (owner_restored), or a restore that stops here
+        # would leave the records that run on without them, and no other copy of them is there.
+        writes = {path: body for path, body in {**changed, **gone}.items()
+                  if not owner_store_path(path) or path in on_ref}
+        if writes:
+            first = "team.json" if "team.json" in writes else min(writes)
+            note(commit(first, writes.pop(first), "Owner restored this fleet from a copy", writes, pushing=note),
                  "landed")
-        # R15: the copy's owner's knowledge files, for the store of the records that the next start takes
-        # (owner_restored): their bytes in the hub's store now, and their list beside the records
-        owner = {path: data for path, data in bundle["config"].items() if owner_store_path(path)}
+        # the copy's own: their bytes in the hub's store now, and their list in this restore's small file
         try:
             listed = {path: {"sha256": blob_put(data), "bytes": len(data)} for path, data in sorted(owner.items())}
         except BlobFault as e:
             raise Refusal(e.status if e.status >= 500 else 503, f"the hub cannot keep the copy's knowledge files now: "
                                                                 f"{e}") from None
-        fd = os.open(db_path + OWNER_RESTORED + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        # What a start reads beside the copy: what the owner asked (keep_replaced), without which it does not know if
+        # the old records may go, this machine's own records and the list of the knowledge files. It is whole on the
+        # disk before the copy has a name, and its own name is the unpacked records': a start of any release removes a
+        # file there that it does not know, so an older hub takes no restore that is half published. Its checksum shows
+        # a start that it is still as it was written here (small_file).
+        part, says = bundle["records"], db_path + OWNER_RESTORED + ".part"
+        what = {"id": own["id"], "fleet_id": bundle["manifest"]["fleet_id"],        # RESTORE_BEGINS
+                "made_at": bundle["manifest"].get("made_at"), "keep_replaced": bool(replace), "asked_at": now(),
+                "own": own, "knowledge": listed}
+        fd = os.open(says, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(listed, f)
+            json.dump(small_summed(what), f)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(db_path + OWNER_RESTORED + ".part", db_path + OWNER_RESTORED)
-        # The records were unpacked to one side (read_bundle, which syncs them to the disk) and are moved into place, so
-        # `<database>.restore` exists only when the whole copy is on the disk: the next start replaces the records with
-        # whatever is under that name, and a hub that died halfway through this write must not leave it half a database
-        # to take.
-        staged, part = db_path + RESTORE_SUFFIX, bundle["records"]
-        # The marker in one step over the one of an earlier copy that still waits: a start that finds half of it would
-        # take that copy without what the owner asked (keep_replaced), and remove the old records.
-        fd = os.open(staged + ".json.part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"fleet_id": bundle["manifest"]["fleet_id"], "made_at": bundle["manifest"].get("made_at"),
-                       "keep_replaced": bool(replace), "asked_at": now()}, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(staged + ".json.part", staged + ".json")
-        # This machine's own records, whole before the copy has its name, and in one step over the file of an earlier
-        # copy that still waits: the start that takes the copy reads them.
-        fd = os.open(db_path + OWN_SUFFIX + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(own, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(db_path + OWN_SUFFIX + ".part", db_path + OWN_SUFFIX)
-        os.replace(part, staged)
+        os.replace(part, copy)              # read_bundle synced it to the disk
+        os.replace(says, part)              # the one step: where it fails, the copy goes (texts_listed)
+    with contextlib.suppress(OSError):      # a disk that stops this does not undo the restore: the next start goes on
+        restore_filled(db_path)
     return {"fleet_id": bundle["manifest"]["fleet_id"], "made_at": bundle["manifest"].get("made_at"),
             "records_bytes": bundle["records_bytes"], "files": sorted(files), "changed": written,
             "removed": sorted(gone), "keep_replaced": bool(replace)}
@@ -5381,6 +5720,7 @@ def once_the_disk_does(step, staged, why):
     FileNotFoundError ends the wait: no copy is there, or a person took it away."""
     wait, most = RESTORE_TRIES
     folder, name = os.path.split(os.path.abspath(staged))
+    small = f"the file {name[:-33]}.part, which belongs to it, and " if RESTORE_COPY.fullmatch(name[-33:]) else ""
     while True:
         try:
             return step()
@@ -5389,19 +5729,19 @@ def once_the_disk_does(step, staged, why):
         except OSError as e:
             if wait in RESTORE_TRIES:
                 print(" ".join(f"The hub does not start yet: {why} ({e.strerror or e}). The copy is the file {name} in "
-                               f"the folder {folder}, with the files that have .json, {', '.join(SQLITE_SIDE)} after "
-                               f"its name. Nothing is lost: that copy and the hub's own records stay as they are. If "
-                               f"the hub ran now, a later start could put that copy in the place of newer work. What "
-                               f"you can do: repair the disk or make room on it, or let the hub write in that folder "
-                               f"again, or move the copy with all its files to another folder. The hub tries again by "
-                               f"itself, at most {most // 60} minutes apart, and then starts. Remove the copy only "
-                               f"when nobody needs it.".splitlines()), flush=True)
+                               f"the folder {folder}, with {small}the files that have .json, {', '.join(SQLITE_SIDE)} "
+                               f"after its name. Nothing is lost: that copy and the hub's own records stay as they "
+                               f"are. If the hub ran now, a later start could put that copy in the place of newer "
+                               f"work. What you can do: repair the disk or make room on it, or let the hub write in "
+                               f"that folder again, or move the copy with all its files to another folder. The hub "
+                               f"tries again by itself, at most {most // 60} minutes apart, and then starts. Remove "
+                               f"the copy only when nobody needs it.".splitlines()), flush=True)
         time.sleep(wait)
         wait = min(2 * wait, most)
 
 
 def name_beside(path, name):
-    """refused_aside: the file at `path` has the name `name` too, whole on the disk; nothing where there is no such file.
+    """moved_whole: the file at `path` has the name `name` too, whole on the disk; nothing where there is no such file.
     A disk that knows no second names, and the system for a file of another user (a restore that somebody ran as root),
     get a copy of it, of mode 600: neither is a fault of the disk that a hub should wait for."""
     with contextlib.suppress(FileNotFoundError):
@@ -5414,67 +5754,166 @@ def name_beside(path, name):
                 os.fsync(to.fileno())
 
 
-def refused_aside(db_path):
-    """Move the copy that waits, which this start does not take, to a name that no start takes, and return that name.
-    Each such copy has a name of its own (refused_name), so none takes the place of an earlier one, which can be the
-    better of the two. What is beside the copy has both names when the copy moves (name_beside), so a stop anywhere here
-    leaves each of them beside it: its marker, without which a start does not know what the owner asked (keep_replaced),
-    and the journal that a stop in a start's own write left, without which the copy is not whole. A marker that this hub
-    may not read told the start nothing, so it only moves, after the copy. An OSError leaves the copy as it was;
-    FileNotFoundError says that a person took it away. No step here removes the only name of a file."""
-    staged, sides, aside = db_path + RESTORE_SUFFIX, (".json", *SQLITE_SIDE), refused_name(db_path)
+def moved_whole(path, to, sides):
+    """The file at `path` moves to the free name `to`, which this returns, with its files of `sides`. What is beside it
+    has both names when it moves (name_beside), so a stop anywhere here leaves each of them beside it. An OSError leaves
+    it as it was; FileNotFoundError says that a person took it away. No step here removes the only name of a file: a
+    second name that this made goes only while the file has its own one, and what a person took away in between leaves
+    its second names to that person (refused_said names them)."""
     try:
         for beside in sides:
             try:
-                name_beside(staged + beside, aside + beside)
-            except PermissionError:
-                if beside != ".json":
+                name_beside(path + beside, to + beside)
+            except PermissionError:     # a marker that this hub may not read told the start nothing: it only moves,
+                if beside != ".json":   # after the copy
                     raise
-        os.replace(staged, aside)
+        os.replace(path, to)
     except OSError:
-        os.stat(staged)                     # a person may have taken the copy away and left its journal, say
-        for beside in sides:                # the copy has its own name still: these are the second names of its files
-            with contextlib.suppress(OSError):
-                os.remove(aside + beside)
+        for beside in sides:
+            with contextlib.suppress(OSError):      # samefile: a file that has its own name no more keeps this one
+                if os.path.samefile(path + beside, to + beside) or lies_at(path):
+                    os.remove(to + beside)
+        os.stat(path)                       # a person may have taken it away and left its journal, say
         raise
-    for beside in sides:                    # SQLite would play a journal back into the next copy here: one that
-        with contextlib.suppress(OSError):  # stays gets a free name at the next restore (restore_name_cleared)
-            os.replace(staged + beside, aside + beside)     # which does nothing where both are names of one file, so
-            os.remove(staged + beside)      # the old one goes here; a file whose move failed keeps it
+    for beside in sides:                    # SQLite would play a journal back into the next file here: one that stays
+        with contextlib.suppress(OSError):  # gets a free name before that comes (lone_files_aside)
+            os.replace(path + beside, to + beside)      # which does nothing where both are names of one file, so the
+            os.remove(path + beside)        # old one goes here; a file whose move failed keeps it
     for beside in ("", *sides):             # they stay until a person removes them: for the hub's own user alone
         with contextlib.suppress(OSError):
-            os.chmod(aside + beside, 0o600)
-    return aside
+            os.chmod(to + beside, 0o600)
+    return to
+
+
+def refused_aside(db_path, staged):
+    """Move the copy at `staged`, which this start does not take, to a name that no start takes, and return that name.
+    Each such copy has a name of its own (unused_name), so none takes the place of an earlier one, which can be the
+    better of the two. Its marker, without which a start does not know what the owner asked (keep_replaced), and the
+    journal that a stop in a start's own write left, without which the copy is not whole, go with it (moved_whole)."""
+    os.stat(staged)                         # a copy that is gone gets no second names for what it left
+    return moved_whole(staged, unused_name(db_path + REFUSED_SUFFIX), (".json", *SQLITE_SIDE))
+
+
+def not_taken(fleet, why, aside, kept):
+    """The line of a copy that went aside, to the name `aside` (refused_aside)."""
+    return " ".join((f"a copy of fleet {fleet} was waiting beside these records and was not taken, because {why}. It "
+                     f"is now at {os.path.basename(aside)}, and no later start takes it; {kept}. To take that copy, "
+                     f"restore again from your own file, and keep a second copy of that file in another folder until "
+                     f"the restore has gone through.").splitlines())
 
 
 def refused_said(db_path):
     """At every start (main): one line for each refused copy beside the records (refused_aside), with its size and the
-    time of its file. Nothing in the hub removes one, so each start says what a person can remove. A line for each copy,
-    because the hub's log cuts a long one (LOG_MOST)."""
+    time of its file, and one for the files of a copy that is not with them (moved_whole, lone_files_aside). Nothing in
+    the hub removes one, so each start says what a person can remove. A line for each copy, because the hub's log cuts
+    a long one (LOG_MOST)."""
     folder, base = os.path.split(os.path.abspath(db_path))
-    name, lie = re.compile(re.escape(base + REFUSED_SUFFIX) + "(?:-([0-9]+))?"), []
+    name = re.compile(re.escape(base + REFUSED_SUFFIX) + r"(?:-([0-9]+))?(\.json|-journal|-wal|-shm)?")
+    copies, beside = {}, {}
     try:
         with os.scandir(folder) as there:
             for file in there:
-                if found := name.fullmatch(file.name):
+                if (found := name.fullmatch(file.name)) and found[2]:
+                    beside.setdefault((int(found[1] or 1), file.path.removesuffix(found[2])), []).append(found[2])
+                elif found:
                     st = file.stat(follow_symlinks=False)
                     when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(st.st_mtime))
-                    lie.append((int(found[1] or 1), f"{file.path} ({size_words(st.st_size)}, {when})"))
+                    copies[int(found[1] or 1), file.path] = f"{size_words(st.st_size)}, {when}"
     except (OSError, OverflowError, ValueError) as e:       # lines for a person: no fault here may stop the start
         return [f"the hub could not see which refused copies of a fleet lie in {folder}: {e}."]
-    return [f"a copy of a fleet that no start took is at {copy}. It stays until a person removes it, with the files "
-            f"that have .json, {', '.join(SQLITE_SIDE)} after its name." for _n, copy in sorted(lie)]
+    return [f"a copy of a fleet that no start took is at {at[1]} ({copies[at]}). It stays until a person removes it, "
+            f"with the files that have .json, {', '.join(SQLITE_SIDE)} after its name." for at in sorted(copies)] + [
+            f"a copy of a fleet that is gone left files that it can need to be whole: {at[1]} with "
+            f"{', '.join(sorted(beside[at]))} after that name. They stay until a person removes them."
+            for at in sorted(beside) if at not in copies]
+
+
+def opened_there(path):
+    """The SQLite database at `path`, to read and to write, and never a new one: where nothing has that name, a
+    connection by the path alone makes an empty file and removes the journal beside it, and a person who moved the
+    database a moment ago still needs that journal.
+
+    A text in it that is no UTF-8 comes as its bytes: sqlite3's own reading raises an OperationalError there, as for a
+    disk that does not answer, and the caller tells the two apart (withheld)."""
+    def text(raw):
+        try:
+            return raw.decode()
+        except UnicodeDecodeError:
+            return raw
+    db = sqlite3.connect(f"file://{urllib.parse.quote(os.fsencode(os.path.abspath(path)))}?mode=rw", uri=True)
+    db.text_factory = text
+    return db
+
+
+def records_aside(db_path, kept, sides, sure):
+    """take_restore, in front of the copy's move: the old records get the free name `kept` (REPLACED_SUFFIX), and keep
+    their own name too, where the disk knows second names, until the copy takes it. Records with a journal (`sides`)
+    that SQLite could not take back only move, with it. An empty `.json` beside the name says that nobody could read
+    what the owner asked (not `sure`): no later replacement writes over them (replaced_settled)."""
+    if not sure:
+        os.close(os.open(kept + ".json", os.O_WRONLY | os.O_CREAT, 0o600))
+    with contextlib.suppress(OSError):
+        if not sides:
+            return os.link(db_path, kept)
+    moved_whole(db_path, kept, sides)
+
+
+def records_back(db_path, kept):
+    """take_restore, when the copy did not take the place: the old records have only their own name again. Where another
+    file has that name by now, they stay at `kept`, their only one."""
+    with contextlib.suppress(FileNotFoundError):        # they did not get the name `kept`
+        if not lies_at(db_path):
+            moved_whole(kept, db_path, SQLITE_SIDE)
+        elif os.path.samefile(kept, db_path):
+            os.remove(kept)                             # their second name
+        else:
+            return
+    with contextlib.suppress(OSError):
+        os.remove(kept + ".json")
+
+
+def records_removed(path):
+    """A set of old records goes, with what is beside it."""
+    for beside in (*SQLITE_SIDE, ""):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path + beside)
+
+
+def replaced_settled(db_path, kept):
+    """take_restore, once the copy has its place: the old records at `kept`, which the owner asked to keep, get the
+    first name of REPLACED_SUFFIX that no records in doubt have (records_aside), in the place of the ones that an
+    earlier replacement put there. Returns their name."""
+    name = next(name for name in numbered(db_path + REPLACED_SUFFIX) if not lies_at(name + ".json"))
+    if name == kept:
+        return kept
+    if lies_at(name):
+        records_removed(name)
+    lone_files_aside(name, db_path + REPLACED_SUFFIX)
+    return moved_whole(kept, name, SQLITE_SIDE)
+
+
+def replaced_newest(db_path):
+    """The file name of the last old records that a replacement put aside, for a line of the log, or None."""
+    names = [None, *itertools.takewhile(os.path.exists, numbered(db_path + REPLACED_SUFFIX))]
+    return names[-1] and os.path.basename(names[-1])
 
 
 def take_restore(db_path):
     """Before the database is opened: a copy that a restore left beside it takes its place. Returns
     (whether it was taken, the line that says what happened); (False, None) when nothing was waiting.
 
+    A restore that stopped after its one step (bundle_staged) goes on first (restore_filled). What one that stopped
+    before that step left goes, but for a copy that has its restore's id already: that one goes aside, and so does a
+    published one whose small file is damaged or gone (unpublished_aside).
+
     This is the one moment a hub's records can be replaced, because nothing holds them yet. The replaced file is
     kept as `<database>.replaced` only when the owner asked to replace a fleet that had work — he asked for that
     copy, so the rule about copies on hosts is met — and is removed otherwise, because a fresh hub's empty
     database is worth nothing and the rule says leave nothing behind. It holds the one previous set and not a
-    history: a second replacement writes over it, so two in a row leave only what the second replaced.
+    history: a second replacement writes over it, so two in a row leave only what the second replaced. A marker that
+    is missing, unreadable or not one says nothing about that, so the replaced file is kept too, and no later
+    replacement writes over that one: the next gets `<database>.replaced-2`, and so on (records_aside). The old records
+    go only when the copy has its place, and where the copy is gone before that they stay as they were.
 
     A copy that does not pass the check here goes aside at once, with its marker (refused_aside): this hub runs on with
     its own records, so no later start may put the copy in the place of the work since then. It can be the last one that
@@ -5482,19 +5921,50 @@ def take_restore(db_path):
     needs it, and each start names it (refused_said). When the disk does not let it go aside, or does not say whether a
     copy waits, the start waits for the disk (once_the_disk_does): with no hub there is no work that a later start could
     lose."""
-    staged, marker = db_path + RESTORE_SUFFIX, db_path + RESTORE_SUFFIX + ".json"
-    with contextlib.suppress(OSError):              # a write that did not finish: it is not a copy, so it goes
-        os.remove(db_path + RESTORE_SUFFIX + ".part")
+    staged, copies, said = db_path + RESTORE_SUFFIX, [], []
+    unsaid = "the disk does not say whether a copy of a fleet waits beside its records"
+    with contextlib.suppress(OSError):          # what this start does not see stays for the next one
+        copies = sorted(restore_copies(db_path))
+    if found := once_the_disk_does(lambda: restore_published(db_path), copies[0] if copies else staged, unsaid):
+        def filled():
+            try:
+                restore_filled(db_path)
+            except FileNotFoundError as e:
+                if lies_at(found[1]):       # only a file beside it went, and that copy still waits
+                    raise OSError(str(e)) from None
+                raise
+        with contextlib.suppress(FileNotFoundError):        # a person took that copy away
+            once_the_disk_does(filled, found[1],
+                               f"a copy of fleet {found[0]['fleet_id']} waits beside its records, and the disk does "
+                               f"not let the hub make it ready")
+    for copy in copies:
+        with contextlib.suppress(FileNotFoundError):        # it has the name that a start takes, or a person took it
+            said += once_the_disk_does(functools.partial(unpublished_aside, db_path, copy), copy,
+                                       "a copy of a fleet waits beside its records, the hub cannot tell what belongs "
+                                       "to it, and the disk does not let the hub move it aside")
+    part_gone(db_path)
+    taken, line = waiting_taken(db_path, staged, unsaid)
+    if said:
+        line, *own = (line or "").split("\n")
+        line = "\n".join(["; ".join(one.removesuffix(".") for one in (line, *said) if one), *own])
+    return taken, line
+
+
+def waiting_taken(db_path, staged, unsaid):
+    """take_restore, once what an earlier restore left is settled: the copy at `staged`, the name that a start takes."""
+    marker = staged + ".json"
     try:                            # not os.path.exists, which says "no" for each fault of the disk
-        once_the_disk_does(lambda: os.stat(staged), staged,
-                           "the disk does not say whether a copy of a fleet waits beside its records")
+        once_the_disk_does(lambda: os.stat(staged), staged, unsaid)
     except FileNotFoundError:       # what lies beside that name stays: a person may be moving the copy with all its
         return False, None          # files, and the next restore gives a journal another name (restore_name_cleared)
     try:
         with open(marker, encoding="utf-8") as f:
             asked = json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         asked = {}
+    asked = asked if isinstance(asked, dict) else {}
+    sure = type(asked.get("keep_replaced")) is bool
+    keep = asked["keep_replaced"] if sure else True
     # The last gate before a move that cannot be undone. The records passed this check on the way in (read_bundle)
     # and nothing should have touched them since, so a failure here means the disk did, and the hub keeps what it
     # has and says so rather than putting a broken database in its place. It is that whole check, with the fleet id: an
@@ -5502,107 +5972,118 @@ def take_restore(db_path):
     # And the copy's record of the secrets that its catalog has had (catalog_record) goes before the copy moves. It is
     # about the copy's own time and counts for the generation that the copy has until this start gives it a new one: a
     # hub that stops between the two would have the central vault remove by it. A copy that keeps it is not taken.
+    # The same write puts this machine's own records of its server into the copy, with the id of their file, and makes
+    # the copy this hub's records of a new generation (copy_begins). So the one move that follows brings all of it or
+    # nothing: after it nothing of this machine's own waits in a second file, and a stop before it leaves the old
+    # records whole. The next start writes the same again. What the disk does not give now is not "none": the start
+    # waits for it (own_waiting). A copy that does not pass the check gets none of that, and the old records stay as
+    # they were.
+    fleet = asked.get("fleet_id") or "unknown"
     why = "it does not pass SQLite's own check"
     try:
-        waiting = sqlite3.connect(staged)
+        waiting = opened_there(staged)
         with contextlib.closing(waiting):
             bad = [str(r[0]) for r in waiting.execute("PRAGMA quick_check")]
             if bad == ["ok"]:
                 why = "it does not hold the records of a fleet"
                 row = waiting.execute("SELECT v FROM kv WHERE k='fleet_id'").fetchone()
-                if not row or not row[0]:
+                if not row or not row[0] or isinstance(row[0], bytes):
                     raise sqlite3.DatabaseError("no fleet id")
                 why = "the hub could not make it ready"
+                own, own_said = once_the_disk_does(
+                    lambda: os.stat(staged) and own_waiting(db_path), staged,
+                    f"a copy of fleet {fleet} waits beside its records, and the disk does not give the hub this "
+                    f"machine's own records, which go into that copy: they are in {os.path.basename(db_path)}, and "
+                    f"those of the time of the restore in {os.path.basename(db_path + OWN_SUFFIX)}")
                 mode = waiting.execute("PRAGMA journal_mode=DELETE").fetchone()[0]     # the change is in the file
                 if mode != "delete":                                                   # that moves, not beside it
                     raise sqlite3.OperationalError(f"its journal mode stays {mode}")
-                waiting.execute("DELETE FROM kv WHERE k=?", (CATALOG_HAD,))
-                waiting.commit()
-    except sqlite3.Error as e:
-        bad = [str(e)]
+                own_said += copy_made_ready(waiting, own)
+    except FileNotFoundError:               # a person took the copy away while this start waited
+        return take_restore(db_path)
+    except Exception as e:                  # also a fault of this code: no start may end here, again and again
+        bad = [str(e) or type(e).__name__]
     if bad != ["ok"]:                       # it can fail once, on a disk that did not answer, and pass at the next start
         check = " ".join("; ".join(bad[:3]).split())        # SQLite says some faults in more than one line
-        fleet = asked.get("fleet_id") or "unknown"
         try:
-            aside = once_the_disk_does(lambda: refused_aside(db_path), staged,
+            aside = once_the_disk_does(lambda: refused_aside(db_path, staged), staged,
                                        f"a copy of fleet {fleet} waits beside its records, {why} ({check}), and the disk "
                                        f"does not let the hub move it aside")
         except FileNotFoundError:           # a person took the copy away while this start waited
             return take_restore(db_path)
         kept = "this hub kept its own records"
         if not os.path.exists(db_path):         # an earlier start stopped after they went and before the copy came
-            aged = db_path + REPLACED_SUFFIX
-            kept = "this hub starts with no records" + (
-                f", and the ones that it had are at {os.path.basename(aged)}"
-                if asked.get("keep_replaced") and os.path.exists(aged) else "")
-        return False, " ".join((f"a copy of fleet {fleet} was waiting beside these records and was not taken, because "
-                                f"{why}: {check}. It is now at {os.path.basename(aside)}, and no later start takes "
-                                f"it; {kept}. To take that copy, restore again from your own file, and keep a second "
-                                f"copy of that file in another folder until the restore has gone "
-                                f"through.").splitlines())
+            aged = replaced_newest(db_path) if keep else None
+            kept = "this hub starts with no records" + (f", and the ones that it had are at {aged}" if aged else "")
+        return False, not_taken(fleet, f"{why}: {check}", aside, kept)
+
+    def left_gone():
+        if lies_at(db_path + OWN_SUFFIX):   # else it is the file of this copy, and a later start knows its id
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(db_path + OWN_TAKEN)
+    once_the_disk_does(left_gone, staged,
+                       f"a copy of fleet {fleet} waits beside its records, and the disk does not let the hub remove "
+                       f"{os.path.basename(db_path + OWN_TAKEN)}, whose older values would go into that copy later")
     # A stop in the middle of a commit (the restore's own restart can be one) leaves the old records' rollback journal
     # beside them, and SQLite plays a journal back into whatever file has its name when it is next opened: the copy
-    # moved in under that name took the old pages and was a malformed database. So the old records take their own
-    # journal back first, and what is still beside them goes where they go.
-    keep = bool(asked.get("keep_replaced")) and os.path.exists(db_path)
-    records = {}                # this machine's records of the hub's own commits, restores and what they passed
-    if os.path.exists(db_path):
-        with contextlib.suppress(sqlite3.Error):
-            with contextlib.closing(sqlite3.connect(db_path)) as old:
-                old.execute("SELECT count(*) FROM sqlite_master").fetchone()
-                for key in (KIT_OWN, KIT_RESTORES, KIT_PASSED, KIT_RESTORE_PENDING):
-                    with contextlib.suppress(sqlite3.Error, ValueError, TypeError):
-                        row = old.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
-                        records[key] = json.loads(row[0]) if row and row[0] else []
-                with contextlib.suppress(sqlite3.Error):   # this machine's floor (kit_floor_kept), as plain text
-                    row = old.execute("SELECT v FROM kv WHERE k=?", (KIT_OWN_FLOOR,)).fetchone()
-                    records[KIT_OWN_FLOOR] = row[0] if row and isinstance(row[0], str) else None
-    for side in SQLITE_SIDE:
-        if keep:            # a journal of the file an earlier replacement put aside would pair with this one
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(db_path + REPLACED_SUFFIX + side)
-        if os.path.exists(db_path + side):
-            if keep:
-                os.replace(db_path + side, db_path + REPLACED_SUFFIX + side)
-            else:
-                os.remove(db_path + side)
-    if os.path.exists(db_path):
-        if keep:
-            os.replace(db_path, db_path + REPLACED_SUFFIX)
-        else:
-            os.remove(db_path)
-    # This machine's own records go with the copy that is taken, under the name that the start reads (restored_own),
-    # in front of the copy's move: a stop between the two leaves the copy waiting, and the next start goes on here.
-    if any(records.values()) and os.path.exists(db_path + OWN_SUFFIX):
-        # kept with this machine's own records: a write whose fast-forward failed after the restore's commit, or a
-        # release push whose follow failed, stays the hub's own, and the next write does not restore over it
-        with contextlib.suppress(OSError, ValueError):
-            with open(db_path + OWN_SUFFIX, encoding="utf-8") as f:
-                own = json.load(f)
-            for key, field in ((KIT_OWN, "kit_own"), (KIT_RESTORES, "kit_restores"), (KIT_PASSED, "kit_passed")):
-                kept = [c for c in records.get(key) if isinstance(c, str)] if isinstance(records.get(key), list) else []
-                own[field] = kept
-            # a pending restore (kit_restore_pending) stays pending: the settle after the start decides whether it
-            # landed, so a push that failed is never recorded as the hub's own (Door's readers of round 11)
-            pending = records.get(KIT_RESTORE_PENDING)
-            own["kit_restore_pending"] = pending if isinstance(pending, dict) and \
-                isinstance(pending.get("commit"), str) else None
-            # this machine's floor: the start keeps the copy's where git here has it and it is the lower one, and
-            # never one of another history (my reader of round 11, Door's readers of round 12)
-            own["kit_own_floor"] = records.get(KIT_OWN_FLOOR)
-            with open(db_path + OWN_SUFFIX + ".part", "w", encoding="utf-8") as f:
-                json.dump(own, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(db_path + OWN_SUFFIX + ".part", db_path + OWN_SUFFIX)
-    with contextlib.suppress(FileNotFoundError):
-        os.replace(db_path + OWN_SUFFIX, db_path + OWN_TAKEN)
-    os.replace(staged, db_path)
+    # moved in under that name took the old pages and was a malformed database. So the old records took their own
+    # journal back first (own_waiting), and what is still beside them goes where they go (records_aside).
+    kept = None
+    try:
+        # A journal of the old records would be played back into the copy, and without it they are not whole, so where
+        # one is left they go aside with it, also when nobody asked to keep them, until the copy has its place.
+        sides = [side for side in SQLITE_SIDE if lies_at(db_path + side)]
+        if (keep or sides) and lies_at(db_path):
+            kept = unused_name(db_path + REPLACED_SUFFIX)
+            records_aside(db_path, kept, sides, sure)
+        lone_files_aside(db_path, db_path + REPLACED_SUFFIX)    # a journal of records that are gone, or that stayed
+        os.replace(staged, db_path)
+    except OSError as e:            # no copy came: this hub has its own records again, under their own name
+        if kept:
+            records_back(db_path, kept)
+        if isinstance(e, FileNotFoundError):        # a person took the copy away after its check
+            return take_restore(db_path)
+        raise
+    for file in (OWN_SUFFIX, OWN_TAKEN):    # the copy has its id: one that stays says nothing at a later start
+        with contextlib.suppress(OSError):
+            os.remove(db_path + file)
+    with contextlib.suppress(OSError):
+        if kept and sure:
+            kept = replaced_settled(db_path, kept) if keep else records_removed(kept)
     with contextlib.suppress(OSError):
         os.remove(marker)
-    return True, (f"this hub took a copy of fleet {asked.get('fleet_id') or 'unknown'} in place of its own "
-                  f"records" + (f"; the records it replaced are in {os.path.basename(db_path) + REPLACED_SUFFIX}"
-                                if asked.get("keep_replaced") else ""))
+    aged = os.path.basename(kept) if kept else replaced_newest(db_path) if keep else None
+    line = f"this hub took a copy of fleet {fleet} in place of its own records" + \
+           (f"; the records it replaced are in {aged}" if aged else "")
+    return True, line + ("\nafter the copy, " + "; ".join(own_said) if own_said else "")
+
+
+def copy_made_ready(db, own):
+    """waiting_taken, in one transaction: the copy that `db` has open becomes this hub's records of a new generation
+    (copy_begins), with this machine's own records in them, `own` (own_waiting). Returns the words for the log.
+
+    What waited in the records of its old server, for a file or for git, is not of this machine and goes. A copy with
+    the id of `own` went through here before, at a start that stopped: it keeps its generation, and where the records
+    that it replaces are away already, also what it got from them: then the records at that place, if any, are of a hub
+    that started empty meanwhile, and only what that one got itself goes over it. A copy of the very records that run
+    now can have that id too, and with it their db_id: that one is new."""
+    db.row_factory = sqlite3.Row
+    db.execute("BEGIN IMMEDIATE")
+    db.execute("DELETE FROM kv WHERE k=?", (CATALOG_HAD,))
+    said = damaged_gone(db)
+    held = dict(tuple(r) for r in db.execute("SELECT k, v FROM kv WHERE k IN ('restore_own','db_id')"))
+    again = held.get("restore_own") == own["id"] is not None and held.get("db_id") not in (None, own.get("db_id"))
+    if not again:
+        copy_begins(db, None if own.get("unread") else own.get("db_id"))
+    if own["replaced"] or not again:
+        if not (again and own["other"]):
+            kv_put(db, KIT_FLOOR_WAITS, None)
+            if own["other"]:
+                said += keep_own_server_records(db, own["file"])
+        said += keep_own_server_records(db, own)
+        restored_id(db, own["id"])
+    db.commit()
+    return list(dict.fromkeys(said))
 
 
 def restore_by_hand(path, db_path):
@@ -5627,6 +6108,12 @@ def restore_by_hand(path, db_path):
         except BlockingIOError:
             print(f"The hub service runs on {db_path}, so the copy was not put back: stop it first (systemctl --user "
                   f"stop fleet-hub), then run this again.", flush=True)
+            return 1
+        if lies_at(db_path + RESTORE_SUFFIX) and not lies_at(db_path):
+            # a start stopped between the move of the old records and the copy's: only that copy has this machine's own
+            # records now, and new empty ones here would give this restore none (own_server_records)
+            print("Founderizer was stopped while it took an earlier copy, and that copy still waits. Start Founderizer "
+                  "again, then restore this copy.", flush=True)
             return 1
         DB = sqlite3.connect(db_path, check_same_thread=False)
         DB.row_factory = sqlite3.Row
@@ -5779,349 +6266,5 @@ def integrity_sweep(t0):
             print_fault()
     thread = INTEGRITY_RUN["thread"] = threading.Thread(target=run, name="integrity-check", daemon=True)
     thread.start()
-
-
-def applied_release():
-    """(revision, version) of the release that this hub runs: its newest applied one, the newest done row of its
-    releases records; (None, None) before the first."""
-    row = q1("SELECT revision, version FROM releases WHERE state=? ORDER BY finished DESC, id DESC LIMIT 1",
-             (releases.DONE,))
-    return (row["revision"], row["version"]) if row else (None, None)
-
-
-def start_refused(record, revision, stale, desired, applied):
-    """Whether a machine's last start check (start_check_status) says that the release that this hub runs did not start
-    there: its `record` says `refused` for `applied`, that release's revision (applied_release), and the machine does
-    not run the hub's code (its reported `revision` against `desired`: same_code; a machine that names no revision is
-    not refused, as the owner's words could name no release that it keeps). The one decision of a release that
-    did not start, by release, for the machines page, the servers page and the health page: no update state and no
-    clock. So a refusal shows whatever the update's state (a request after a change of the owner's files puts it at
-    requested or waiting_idle while a turn runs), a record of an older release shows nothing, and so does a machine
-    that is stale, whose last word is no fact of now."""
-    return not stale and isinstance(applied, str) and isinstance(revision, str) and bool(REVISION.match(revision)) and \
-        isinstance(record, dict) and record.get("result") == "refused" and record.get("revision") == applied and \
-        not same_code(revision, desired)
-
-
-def release_named(commit):
-    """The version of the release that `commit` carries in the hub's repository (its release.json), as the owner reads
-    it, else the first 12 characters of the commit."""
-    if isinstance(commit, str) and COMMIT_ID.fullmatch(commit):
-        code, out, _ = git_kit("cat-file", "blob", f"{commit}:{lifecycle.RELEASE_FILE}")
-        version = lifecycle.released(out)[1] if code == 0 else None
-        if isinstance(version, str) and releases.VERSION.fullmatch(version):
-            return version
-    return str(commit or "")[:12]
-
-
-def refused_starts(machines):
-    """{server: the owner's words} of each server where the release that this hub runs did not start (start_refused:
-    a helper's row of machine_rows, `release_refused`, or the reading of its server service), for the health page, in
-    the owner's words of 20 November 2026. Both releases are named from the hub's own records and never from what a
-    machine wrote: the one that did not start by its revision in the releases records, the one that the server keeps
-    by the release that a refusing machine's reported revision carries in the hub's repository (release_named), of the
-    first such machine of that server: its helpers in team.json order, then its service."""
-    revision, version = applied_release()
-    if not revision:
-        return {}
-    kept = {}
-    for m in machines:
-        if m["release_refused"] and m["machine"] and m["machine"] not in kept:
-            kept[m["machine"]] = m["revision"]
-    desired = kit_revision()
-    for name in server_names():
-        reading = server_reading(name, [])          # its service's own reading: no agent stands in for it
-        if name not in kept and reading and \
-                start_refused(reading["start_check"], reading["revision"], reading["stale"], desired, revision):
-            kept[name] = reading["revision"]
-    named = version if isinstance(version, str) and releases.VERSION.fullmatch(version) else revision[:12]
-    return {server: f"{server} keeps release {release_named(commit)}, because release {named} did not start there. "
-                    f"It takes the next release that starts there by itself." for server, commit in kept.items()}
-
-
-# While automatic releases are on, two states of an update that pass by themselves are not said (health_view).
-# Seconds after a release in which a machine that still runs what the release replaced is not said to be behind, as
-# VAULT_SETTLES for a vault: the hub's checkout moves before the release asks the machines (finish_release).
-UPDATE_SETTLES = 900
-# Seconds of silence, after offline_after, in which a helper whose machine updates is not said to be silent: its own
-# restart ends the silence, which it gives up on after lifecycle.RESTART_GRACE (120).
-UPDATE_QUIET = 300
-
-
-def health_view(kinds_seen=None):
-    """Everything the owner needs to see that the hub, its database, its backup and every machine are in order.
-
-    `kinds_seen`, when it is a list, gets one (kind, server) for each warning, for the error report
-    (error_warnings_now): the server that the warning is about, by the agent that it names when it names no server,
-    else None. Never its words: they hold names, a program's lines and the owner's times.
-
-    **Every warning carries the way out.** A screen that says something is wrong and offers nothing leaves the
-    owner where he was (his words, 19 October 2026), so each warning has `agent`, the agent it is about when it is
-    about one, and the app draws the one button that settles it from `kind` and `agent`. `fix` is the one line that
-    button does not say itself, the same rule `verify` follows for a machine, and `None` where the button says it
-    all ("Save a copy", "Open Mini").
-
-    **In his voice and in few words** (T-37, 28 October 2026): the app's title names who and what, so `detail` says
-    the one fact behind it ("Silent since 14:53."), with times in the fleet's own zone, and never "UTC" or "the
-    owner"."""
-    t0 = now()
-    desired, machines = machine_rows()
-    warnings = []
-    manager = shown_role(manager_name())       # the manager as he reads it, in the lines below
-    # The agent on the hub's own machine: the disk that runs low is that machine's disk, so its page is where that
-    # warning leads. None on a hub whose machine carries no agent, and then the warning carries no agent either.
-    hub_machine = (TEAM.get("hub") or {}).get("machine")
-    on_the_hub = next((m["agent"] for m in machines if m["machine"] and m["machine"] == hub_machine), None)
-
-    def warn(kind, detail, fix, agent=None, server=None):
-        warnings.append(dict({"agent": agent} if agent else {}, kind=kind, detail=detail, fix=fix))
-        if kinds_seen is not None:      # a name of its own: `seen` is a helper's last time below
-            if server is None and agent:
-                server = (agents().get(agent) or {}).get("machine")
-            kinds_seen.append((kind, server))
-
-    # `backup` is the newest copy that carries the fleet's access key (copy_confirmed), and only it answers the two
-    # warnings (G7 H4, the audit's finding 1): a copy of the records alone cannot give a new Mac its servers back.
-    # `copies` is the newest confirmed copy of each maker, with or without the key.
-    # A stored time that is no finite number is no time (stored_time): a maker's copy keeps its line with `at` and
-    # `age` None, and a `backup` that the apps would refuse is none (stored_backup).
-    backup = stored_backup(t0)
-    copies = {}
-    for maker, one in copy_makers().items():
-        at = stored_time(one.get("at"))
-        copies[maker] = dict(one, at=at, age=None if at is None else t0 - at)
-    if backups_enabled() and not backup:
-        # the title: No copy of your fleet; the button: Save a copy
-        warn("backup_missing", "Your copies hold your records, but none holds the key to your servers." if copies
-             else "None saved yet.", None)
-    elif backups_enabled() and backup["age"] > BACKUP_WARN:
-        warn("backup_old", f"The last copy with the key to your servers is {span(backup['age'])} old.",
-             "Save a new copy on your own Mac.")
-    integrity = {"result": kv_get("integrity"), "at": stored_time(kv_get("integrity_at"))}
-    if integrity["result"] not in (None, "ok"):
-        warn("integrity", "The database check found: " + integrity["result"],
-             "Tell us. Nothing on your side repairs these records, and a copy of records that fail this check is "
-             "refused by a restore.")
-    schema = json.loads(kv_get("schema_problems") or "[]")      # what this database refused at the last start
-    if schema:
-        warn("schema", f"This database refused {len(schema)} schema step(s) at the last start, and the hub runs "
-                       f"without them: " + " | ".join(schema[:3]),
-             "Tell us, with the step above. This hub answers without it until a release your records accept.")
-    # The sweeper's own sweeper (tick_heartbeat). The hub answers every request while its timers are stopped, so
-    # without this line the fleet looks well on every screen and nothing is nudged, restarted or reported. The key
-    # is written at the hub's start and then at the end of each complete pass, so this reads as a question only
-    # when a pass is genuinely overdue, and a hub with no timers thread at all (every test) is asked nothing.
-    beat = stored_time(kv_get("tick_ok"))      # a beat that is no finite number above 0 is none: owner_clock raises
-    if beat is not None and beat > 0 and t0 - beat > TICK_WARN:
-        # In his words (T-37): since when, and what it costs him. A restart of the hub's server frees a pass that is
-        # stuck (its page, which the button opens, has Restart); a pass that fails on a record fails again after it,
-        # and the hub's own log (journalctl --user -u fleet-hub) holds the error for whoever he tells.
-        warn("timers_stalled", f"Since {owner_clock(beat, t0)}, no stuck task or session is restarted.",
-             "Restart the hub's server, and tell us if this comes back.", agent=on_the_hub)
-    # The lane "Bug reports" (the owner's yes of 14 November 2026 to the picture E1): the hub's own faults of the
-    # code that runs now, while one is recent. The app's title is "The hub hit an error", and its button is Report
-    # a problem, which carries them (GET /ui/diagnostics). Only while no error report can go (error_reports_go:
-    # reports off, or a release channel that is not our site): with them on, the faults go to us by themselves
-    # (fault_flush asks for an early report for one that our side has not received), and no app shows them, also
-    # not a fault from before his yes, which never goes. The owner, 25 November 2026, of this card: "if telemetry is
-    # ON, we need to share it automatically and the user sholdn't even see anything!"
-    try:        # a database that refused the table at the start (build_schema) keeps the rest of this page
-        recent = None if error_reports_go() else q1(
-            "SELECT SUM(count) AS n, MIN(first) AS since FROM faults WHERE kind='fault' AND code=? AND last>=?",
-            (diagnostics.code_id(), t0 - FAULT_WARN_HOURS * 3600))
-    except sqlite3.Error:
-        recent = None
-    if recent and recent["n"]:
-        since = owner_clock(recent["since"], t0)
-        warn("hub_fault", f"{recent['n']} times since {since}." if recent["n"] > 1 else f"Once at {since}.", None)
-    helpers, heals = [], releases_automatic()
-    updating = {m["agent"] for m in machines if heals and m["update"]["state"] == "updating"}
-    for name in agents():
-        if unplaced(name):          # no server yet, so no helper that could be silent (manager_server)
-            continue
-        row = q1("SELECT last_seen FROM agents WHERE name=?", (name,))
-        seen = row["last_seen"] if row else None
-        offline = not seen or quiet_for(seen, t0) > CFG.get("offline_after", 90)
-        helpers.append({"agent": name, "last_seen": seen, "offline": offline})
-        restarts = name in updating and seen and quiet_for(seen, t0) <= CFG.get("offline_after", 90) + UPDATE_QUIET
-        if offline and not restarts:        # the app's title names the agent, and its button opens it
-            warn("helper_offline", f"Silent since {owner_clock(seen, t0) if seen else 'the hub started'}.", None,
-                 agent=name)
-    # A release that did not start on a server (lifecycle.start_problem) is one fact for its agents and its service: one
-    # warning for each server, in the owner's words of 20 November 2026, and no "update failed" for those agents, whose
-    # helpers refuse the same release again at once, so Update cannot help: neither machine_failed nor machine_behind.
-    # Decided by release from each machine's record (start_refused), never from the words of an update's detail.
-    refused = refused_starts(machines)
-    # what each release of UPDATE_SETTLES replaced, and one whose run still has to ask the machines: a machine that runs
-    # anything else was behind before it, and is said at once
-    left = [row["pinned"] for row in q(
-        "SELECT pinned FROM releases WHERE reached IS NOT NULL AND pinned IS NOT NULL AND (finished IS NULL AND "
-        "state='updating' OR ? - finished BETWEEN 0 AND ?)", (t0, UPDATE_SETTLES))] if heals else []
-    for m in machines:
-        if m["stale"]:
-            warn("machine_stale", "No status for ten minutes.", None, agent=m["agent"], server=m["machine"])
-        elif m["release_refused"]:
-            continue                                            # said once for its server below (machine_refused)
-        elif m["update"]["state"] == "behind" and any(same_code(m["revision"], rev) for rev in left):
-            continue                                            # it takes the release by itself (UPDATE_SETTLES)
-        elif m["update"]["state"] in ("behind", "failed"):      # the app's button: Update <Agent>
-            warn("machine_" + m["update"]["state"],
-                 "It still runs the version it had." if m["update"]["state"] == "failed" else
-                 "It runs an older version than the hub.", None, agent=m["agent"], server=m["machine"])
-    for server, words in refused.items():       # the app's title: A release did not start; its button: Report a problem
-        warn("machine_refused", words, None, agent=next((m["agent"] for m in machines if m["machine"] == server), None),
-             server=server)
-    # The vault broker is the one piece of the fleet that a release does not reach by itself: it runs a root-owned
-    # copy of vault.py outside every checkout a helper updates, and `lifecycle.OWNER_ONLY` lets a commit that
-    # changes only that file count as taken, so a machine reports "current" whatever its broker runs. The broker
-    # says what its own program hashes to and the hub compares it with its own vault.py, because nothing else can.
-    #
-    # Each machine catches its own broker up: its server service reads the installed program, which is
-    # world-readable, and where it differs from the vault.py of its checkout it asks the one root command the
-    # installers put in place for it (`hubsetup.vault_program_script`), which fetches the program from the
-    # configuration ref itself and restarts the broker, and it tries again every ten minutes (server.VAULT_EVERY).
-    # So a warning that stays says that the catch-up could not happen: a machine with a broker and no server
-    # service, a machine whose installers are older than that root command, no route to the ref, or a new program
-    # the broker did not come up on, which keeps the one that was serving.
-    #
-    # **In his words** (T-37): the server and what did not happen, and the one way on, with no revision, path or
-    # command. The steps by hand -- that root command, and `hubsetup.py agent-helper` where it is not there -- are
-    # WORKER-INSTALL.md's "When a release changes vault.py", for whoever he tells; `journalctl -u fleet-vault` on
-    # that server says which cause it is. Never the join line: `new_join_code` refuses a name the fleet has.
-    #
-    # A machine that is stale or behind is left out: it has not taken the release at all, its own warning already
-    # carries that, and two lines for one cause say less than one.
-    #
-    # **A broker in the middle of its own catch-up is not said** (VAULT_SETTLES): one that runs the vault.py that a
-    # release of that time replaced, read at the revision the release left (`pinned`). A release that changed vault.py
-    # raised this warning on every Linux server at once, for the six minutes that their own catch-up took, in orange
-    # and with the dot on Settings, over a release that had gone well: the owner pressed Update on 14 November 2026
-    # and wrote "seems stuck, not a great ux". A broker that runs anything else was behind before that release, and is
-    # said at once, however often releases come.
-    want = vault_source(desired)
-    held = {m["machine"] for m in machines if m["stale"] or m["update"]["state"] != "current"}
-    replaced = {vault_source(row["pinned"]) for row in q(
-        "SELECT pinned FROM releases WHERE reached IS NOT NULL AND pinned IS NOT NULL AND finished IS NOT NULL AND "
-        "? - finished BETWEEN 0 AND ?", (t0, VAULT_SETTLES))} - {None}
-    for machine, broker in (broker_programs(t0).items() if want else ()):
-        if machine in held or broker["source"] == want or broker["source"] in replaced:
-            continue
-        warn("vault_behind", f"The vault on {machine} has not taken the last update.",
-             "It updates itself within ten minutes; tell us if it does not.", agent=broker["agent"], server=machine)
-    # Package 4 of the vault's gates (C5): the owner's trust in a server's vault, the kept pin that each handover to it
-    # needs, ends 90 days after the owner's app signed it, and the app signs it again after 7 days while it runs. So a
-    # warning 30 days before the end, for each machine whose vault takes copies (pin_ends): the app's title names the
-    # agent's server, and its button opens it.
-    for entry in pin_ends(t0):
-        kind, detail, fix = pin_end_words(entry, t0)
-        warn(kind, detail, fix, agent=entry["carrier"], server=entry["machine"])
-    if manager_hub_user():
-        # One OS user for each agent: a manager that runs as the hub's own user account can ask the hub's vault for
-        # every login. It is never held, so the owner hears it here; its way out is its own move_agent, to the
-        # server that the owner picks in its Needs-you item. The app titles every manager_ kind and opens the manager.
-        warn("manager_hub_user", "The manager runs as the hub's own user account, which can read every login.",
-             "Pick a server of its own in its Needs-you item.", agent=manager_name())
-    flag = manager_warning()
-    if flag:
-        # A session that is not running: its helper starts it again by itself, so no fix of the owner's puts it right,
-        # and the owner's apps give its warning Report a problem (the owner's choice of 16 November 2026). Its detail
-        # is why its helper's own start failed, in the helper's own words, when the helper said so: that day tmux
-        # refused every start with "command too long", and the warning said only that the session was not running.
-        # The others — a usage limit, a question on its own screen, a silence, a switch that has not finished — are
-        # put right where its session is.
-        # The reason lives until a window list shows the session again, so after a rename, a move or a runtime switch
-        # of a session that never came back it can be the earlier helper's, until the new helper says its own.
-        why = (kv_get("mgr_start_failed_why") or "").rstrip(". ") \
-            if kv_get("mgr_flag") == MANAGER_NOT_RUNNING and kv_get("mgr_start_failed") else ""
-        warn("manager_" + flag["kind"],
-             f"Its server's helper could not start it, twice in a row: {why}." if why else kv_get("mgr_flag"),
-             None if flag["kind"] == "down" else
-             f"Open {manager} and sign it in." if flag["kind"] == "signed_out" else
-             "Open its session and answer the question." if flag["kind"] == "screen" else
-             # runtime gaps C1: a helper with stuck_screens starts a session that shows the limit menu again itself
-             ("If its session shows a limit menu, answer it there."
-              if STUCK_SCREENS not in helper_features(manager_name()) else None) if flag["kind"] == "limited" else
-             f"Open {manager}, where its session and its server are.", agent=manager_name())
-    # An allowance that is gone, or will be gone before it resets. One line per provider account and not per agent,
-    # because the allowance belongs to the account and several agents can share one.
-    #
-    # The gate is the hold and not the state. account_state calls an account "limited" the moment its reading says
-    # 100%, but the owner's banner is built from active_limit, and that hold is written only when a session is
-    # actually refused and its helper reports it. The two do not arrive together, and this said nothing at 100%
-    # because it assumed they did: between the reading and the first refusal nothing held and nothing warned, so a
-    # fleet whose week was gone answered ok with no warnings at all (his own words, 21 October 2026: "manager is
-    # NOT at 97% - not updated! it is concerning"). That span is what allowance_spent is for. Once a hold exists
-    # this falls silent again: the manager banner above and the agent's own start text carry it, and a third voice
-    # saying the same thing is noise.
-    #
-    # **Only the manager's own account** (the account of its own runtime, not of its screen route): there the step is
-    # his, because his own sessions spend it and a manager whose allowance is gone can neither act nor ask. A worker's
-    # account is the manager's to manage (allowance_sweep tells it, once for each window): it moves the work or lets
-    # it wait, and asks him only for money or a new account. Until 24 November 2026 a worker's account was a row here
-    # whose way on was "Tell Manager what must not wait.", and the owner: "it needs to MANAGE the team, not ask me to
-    # send a message".
-    for g in sorted(account_groups(t0).values(), key=lambda x: x["key"]):
-        if g["holds"] or g["state"]["state"] == "unknown":
-            continue        # a reading the hub cannot trust says nothing of its own; the fleet invents no reading
-        found = allowance_worth_saying(g["reading"], t0)
-        if not found:
-            continue
-        spenders = account_spenders(g)
-        if (manager_name(), True) not in spenders:
-            continue        # a worker's account, or one that the manager's own runtime no longer names
-        w, _pace, why = found
-        spent = why == "spent"
-        # In his voice and in few words (T-37): the app's title names the agent ("Nova nears its usage limit"), so
-        # the line says how much of which limit is used and when that matters, and never a provider's own name of
-        # its window. An account that several agents share names them first, each by the route that spends it
-        # ("Manager, and Nova's desktop tasks"; spender_words). Spent carries no projection -- there is nothing left
-        # to project -- and its reset says how far off it is, because there the reset is the decision: waiting out
-        # seven hours and waiting out thirty-one are not the same answer.
-        minutes = w.get("window_minutes") or 0
-        length = (f"{minutes // 1440}-day " if minutes % 1440 == 0 else f"{minutes // 60}-hour "
-                  if minutes % 60 == 0 else "usage ") if minutes else "usage "
-        limit = ("its " if len(spenders) == 1 else "their ") + length + "limit"
-        left = max(0, (w["resets_at"] or 0) - t0)
-        hours, mins = int(left // 3600), max(1, int(left // 60))       # "1 hour", never "1 hours" (review A11)
-        resets = (f"; it resets in {hours} hour{'' if hours == 1 else 's'}." if left >= 5400 else
-                  f"; it resets in {mins} minute{'' if mins == 1 else 's'}.") if w["resets_at"] else "."
-        said = (f"All of {limit} is used" + resets if spent else
-                f"{w['used_percent']:g}% of {limit} is used; it runs out before "
-                f"{owner_clock(w['resets_at'], t0)}." if why == "pace" else
-                f"{w['used_percent']:g}% of {limit} is used" + resets)
-        if len(spenders) > 1:
-            said = f"{spender_words(spenders, shown_role)}: {said}"
-        # The manager's way out: keeping his own sessions off the account saves what is left of a window, and a spent
-        # one has nothing left to save.
-        fix = (f"Sign {manager} in to another account." if spent else
-               "Keep your own sessions off this account until it resets.")
-        warn("allowance_spent" if spent else "allowance_pace", said, fix, agent=manager_name())
-    # No row for the findings of the fleet's own sweeps (owner API 1.331). The hub tells the manager, once, of work
-    # that runs in circles (circle_sweep), of a stuck task that it gave (stuck_told) and of a report that waits for its
-    # decision (requester_chase); a lead hears of its own, and what it leaves unread goes to the manager
-    # (lead_unread_sweep). The owner, 24 November 2026: "The manager should proactively know and ASK me ONLY when it
-    # has a question that's important, but it needs to MANAGE the team, not ask me to send a message." Before, a row
-    # asked him to tell the manager what to do with them.
-    free = total = None
-    try:
-        st = os.statvfs(os.path.dirname(CFG.get("db_path") or ".") or ".")
-        free, total = st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
-    except OSError:
-        pass
-    if free is not None and free < DISK_LOW:
-        warn("disk_low", f"The hub disk has {free // 1024 ** 2} MiB free.",
-             (f"Open {shown_role(on_the_hub)} and free space on the hub's own server." if on_the_hub
-              else "Free space on the hub's own server."), agent=on_the_hub)
-    pages = q1("PRAGMA page_count")[0] * q1("PRAGMA page_size")[0]
-    return {"ok": not warnings, "time": t0, "revision": desired, "backups_enabled": backups_enabled(),
-            # The owner, 4 November 2026: "it is also not clear what Free Space means, and how much we're using, and
-            # where it is": the disk's size beside what is free, and the server it is on.
-            # C-M10: the owner's and the devices' cloud certificates that end soon (no row of `warnings`: a new
-            # line on the owner's screen waits for his yes, and the apps renew by themselves before this)
-            "cloud_certs_ending": cloud_cert_expiry_warnings(t0) if CFG.get("cloud_ca_dir") else [],
-            "hub": {"started_at": STARTED, "python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
-                    "db_bytes": pages, "disk_free_bytes": free, "disk_total_bytes": total, "machine": hub_machine,
-                    "integrity": integrity, "schema": schema},
-            "backup": backup, "copies": copies, "helpers": helpers, "warnings": warnings}
 
 

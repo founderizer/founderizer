@@ -2882,23 +2882,61 @@ def kit_fetched_lacks(commit, branch):
     return code == 1 and not err
 
 
-def kit_own_prune():
-    """After a copy restore (keep_own_server_records): each id of the record of the hub's own commits that git here
-    still lacks after a fetch leaves the record. It never landed on this ref, and another program that built its bytes
-    later would have its commit taken in as the hub's own (Door's readers of round 12). A fetch or a read that fails
-    changes nothing."""
-    listed = kit_own_listed()
+def kit_own_lacks(listed):
+    """Those of the ids `listed` that git here lacks after a fetch, a set. Such a commit never landed on this ref, and
+    another program that built its bytes later would have its commit taken in as the hub's own (Door's readers of round
+    12). The set is empty after a fetch or a read that fails."""
     if not listed or git_kit("fetch", "-q", "origin", timeout=60)[0] != 0:
-        return
+        return set()
     try:
         kinds = subprocess.run([*GIT_PLAIN, "-C", kit_dir(), "cat-file", "--batch-check"],
                                input="".join(c + "\n" for c in listed), capture_output=True, text=True, timeout=120,
                                env=git_who_env())
     except (OSError, subprocess.TimeoutExpired):
-        return
-    if kinds.returncode != 0:
-        return
-    kit_unmark_own(*(line.split()[0] for line in kinds.stdout.splitlines() if line.endswith(" missing")))
+        return set()
+    return {line.split()[0] for line in kinds.stdout.splitlines() if line.endswith(" missing")} \
+        if kinds.returncode == 0 else set()
+
+
+def kit_own_kept(db, own):
+    """keep_own_server_records's part for the records of the hub's own commits: this machine's, `own`, go into the ones
+    of the copy that `db` has open, inside its caller's transaction. Each of them is there beside the copy's:
+
+    - the commits of the hub (KIT_OWN), but for one that git here lacks (kit_own_lacks). A text of the copy's that does
+      not parse is a person's to read and stays (kit_mark_own);
+    - the restores and what they passed: a restore made after the copy is the hub's own, and an old forged gift line
+      stays passed (Door's readers of round 7).
+
+    Of the pending restore there is one, this machine's, still pending: the settle decides whether it landed (Door's
+    readers of round 11). With none here, the copy's own stays for the settle: one of another history is dropped there.
+
+    The floor (kit_floor_of): where git gives no clear answer, the copy's stays and reads as unread, with both in
+    KIT_FLOOR_WAITS until a start decides (kit_floor_settled)."""
+    held = {k: v for k, v in db.execute("SELECT k, v FROM kv WHERE k IN (?,?,?,?,?,'db_id')",
+                                        (KIT_OWN, KIT_RESTORES, KIT_PASSED, KIT_RESTORE_PENDING, KIT_OWN_FLOOR))}
+
+    def commits(listed):
+        return [c for c in listed if isinstance(c, str) and COMMIT_ID.fullmatch(c)] if isinstance(listed, list) else []
+
+    def joined(key, listed):
+        return list(dict.fromkeys(kit_own_parse(held.get(key))[1] + commits(listed)))
+    if isinstance(own.get("kit_own"), list) and kit_own_parse(held.get(KIT_OWN))[3]:
+        listed = joined(KIT_OWN, own["kit_own"])
+        lacks = kit_own_lacks(listed)
+        kv_put(db, KIT_OWN, json.dumps([c for c in listed if c not in lacks]))
+    for field, key in (("kit_restores", KIT_RESTORES), ("kit_passed", KIT_PASSED)):
+        if commits(own.get(field)):
+            kv_put(db, key, json.dumps(joined(key, own[field])))
+    pending = own.get("kit_restore_pending")
+    if isinstance(pending, dict) and commits([pending.get("commit")]):
+        kv_put(db, KIT_RESTORE_PENDING, json.dumps({"commit": pending["commit"],
+                                                    "names": commits(pending.get("names"))}))
+    if "kit_own_floor" in own:
+        mine, theirs = own["kit_own_floor"], held.get(KIT_OWN_FLOOR)
+        try:
+            kv_put(db, KIT_OWN_FLOOR, kit_floor_of(mine, theirs))
+        except KitFloorUnclear:
+            kv_put(db, KIT_FLOOR_WAITS, json.dumps({"mine": mine, "theirs": theirs, "db": held.get("db_id")}))
 
 
 KIT_OWN_READ = [(None, [], frozenset(), True)]  # the parse of KIT_OWN's text, one tuple replaced whole: (text, its
@@ -2972,7 +3010,7 @@ KIT_FLOOR_AGAIN = 60        # seconds before a floor's line that git could not r
 def kit_floor_line():
     """The commits that the floor (KIT_OWN_FLOOR) holds, read once for each floor id: the commits of a floor are fixed,
     and a floor moves only where kit_floor_kept sets it again (git here lacks it) or a copy restore keeps the copy's
-    lower one (keep_own_server_records), which is then another key. Empty with no floor, or one that git here does not
+    lower one (kit_floor_of), which is then another key. Empty with no floor, or one that git here does not
     give; a read that failed is read again after KIT_FLOOR_AGAIN, not at each call (up to 120 s, often under LOCK).
     Empty with no floor; None for a floor that is set and whose line is not read now (git gives no clear answer about
     it, git lacks it until the next start sets it again, or its rev-list failed): a reader that would decide for good
@@ -2981,7 +3019,7 @@ def kit_floor_line():
     floor = kv_get(KIT_OWN_FLOOR)
     if not floor:
         return frozenset()
-    if kit_floor_known(floor) is not True or kv_get(KIT_FLOOR_WAITS):   # a copy's floor that waits (Door, r17-18)
+    if kv_get(KIT_FLOOR_WAITS) or kit_floor_known(floor) is not True:   # a copy's floor that waits (Door, r17-18)
         return None
     key = (kit_dir(), floor)
     line = KIT_FLOOR_LINES.get(key)
@@ -3031,12 +3069,64 @@ def kit_floor_known(floor):
     return True
 
 
+KIT_FLOOR_WAITS = "kit_own_floor_of"    # kv: {"mine", "theirs", "db"}: the floors of this machine and of the copy whose
+#                                         records `db` are, until git says which of them holds (kit_floor_settled)
+
+
+class KitFloorUnclear(RuntimeError):
+    """kit_floor_of's fault: git gave no clear answer about the copy's floor of the hub's own commits."""
+
+
+def kit_floor_of(mine, theirs):
+    """The floor of the hub's own commits in the records of a copy that this machine took: the copy's, `theirs`, where
+    git here has it and it is this machine's, `mine`, or below it, or this machine has none; else this machine's. A
+    fresh install's first start sets its floor at a commit that holds what the copy's restores covered, and that higher
+    floor made each of those commits the hub's own (Door's readers of round 12). A copy's floor of another history
+    counts for nothing (my reader of round 11). KitFloorUnclear when git gives no clear answer: one fault of git wrote
+    this machine's higher floor for good (Door's readers of rounds 13 and 14)."""
+    mine = mine if isinstance(mine, str) and COMMIT_ID.fullmatch(mine) else None
+    known = kit_floor_known(theirs) if theirs else False
+    if known and mine and theirs != mine:
+        code, _, err = git_kit("merge-base", "--is-ancestor", theirs, mine)
+        known = True if code == 0 else False if code == 1 and not err else None
+    if known is None:
+        raise KitFloorUnclear("git gave no clear answer about the copy's floor of the hub's own commits")
+    return theirs if known else mine
+
+
+def kit_floor_waits(kv):
+    """KIT_FLOOR_WAITS as a dict where it is about the records whose rows `kv` holds, else None. Its floor is still the
+    one that the copy had at its move, and the records are those that got it: a floor that a hub wrote since stays, and
+    one that went into a copy of these records says nothing on another machine."""
+    try:
+        waits = json.loads(kv.get(KIT_FLOOR_WAITS) or "null")
+    except (ValueError, RecursionError):
+        return None
+    return waits if isinstance(waits, dict) and waits.get("db") == kv.get("db_id") and "mine" in waits and \
+        waits.get("theirs") == kv.get(KIT_OWN_FLOOR) else None
+
+
+def kit_floor_settled():
+    """At each start (restored_own): the floor that waits for git's answer about a copy is decided, in one write with
+    the end of its wait. KitFloorUnclear where git still gives none: it waits for the next start."""
+    kv = {k: kv_get(k) for k in (KIT_FLOOR_WAITS, KIT_OWN_FLOOR, "db_id")}
+    if not kv[KIT_FLOOR_WAITS]:
+        return
+    waits = kit_floor_waits(kv)
+    floor = kit_floor_of(waits["mine"], waits["theirs"]) if waits else kv[KIT_OWN_FLOOR]
+    with transaction(), area("quiet"):
+        kv_set_rows(KIT_OWN_FLOOR, floor)
+        kv_set_rows(KIT_FLOOR_WAITS, None)
+
+
 def kit_floor_kept():
     """At the hub's start: KIT_OWN_FLOOR, once, the commit that the hub checkout holds then. Every commit that it holds
     is the hub's own or was handled by the hub's writes before this code, which kept no record of them. A floor that git
     here does not have (the copy of another hub's records, or a repository of another history) is set again at HEAD
     (my reader of round 11), with a log line; one that git gives no clear answer about stays, and the next start asks
-    again (Door's readers of round 12)."""
+    again (Door's readers of round 12). So does a copy's floor that waits (KIT_FLOOR_WAITS)."""
+    if kv_get(KIT_FLOOR_WAITS):
+        return
     floor = kv_get(KIT_OWN_FLOOR)
     known = kit_floor_known(floor) if floor else False
     if known:

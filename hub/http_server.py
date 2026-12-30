@@ -3487,7 +3487,6 @@ def main():
     hub_lock(db_path)           # before anything that takes the records as this process's own
     copy_leftovers_gone(db_path)        # a copy's passing folder that a killed hub left: no copy stays on the host
     replaced_push = kit_push_row_of(db_path)    # a push of the records that a restore may replace now
-    replaced_db = repo_writers_db_of(db_path)   # the id of the same records (repo_writers_restored)
     restored, restore_says = take_restore(db_path)      # the one moment a hub's records can be replaced
     refused_says = refused_said(db_path)    # the copies that no start took, at each start until a person removes them
     kept_says = kept_restored(db_path, restored)        # a restore's kept secrets (design B1): taken or gone with it
@@ -3511,23 +3510,12 @@ def main():
         print(f"WARNING: the faults of one OS user for each agent could not be read: {e}")
     kv_set("schema_problems", json.dumps(schema_problems) if schema_problems else None)
     if restored:
-        # A new generation, because these records came from somewhere else: no helper, session or app state from
-        # before the restore may act on them. The fleet id comes with the copy and is the one thing kept.
-        generation = uuid.uuid4().hex[:12]
-        repo_writers_restored(replaced_db, generation)      # before the two values that it reads change
-        kv_set("db_id", generation)
-        kv_set("backup_served", None)
-        kv_set("bridge_key_sha256", None)
-        kv_set("bridge_key_rotate", "1")
-        kv_set("restored_at", now())
         capp_restored()         # the copy's tokens can be of a connection that the owner ended after the copy
         try:                    # the backlog's next pass takes the copy's attention as seen (spec A-204 4.4)
             backlog_restored()
         except Exception:
             print_fault()
-    else:
-        repo_writers_half_restored(db_path)     # before restored_own takes the file that it looks for
-    own_says = restored_own(db_path)        # after a restore: the hub's own server keeps this machine's own records
+    own_says = restored_own(db_path)        # what a copy still waits for, and what an older hub's start left
     if not kv_get("db_id"):
         kv_set("db_id", uuid.uuid4().hex[:12])      # helpers use it to notice a new or wiped database
     start_conversations()   # the first lines' marks of before; then plan P1, for a team.json with contacts.v2 on
@@ -3542,8 +3530,9 @@ def main():
         log("hub", "this database refused a schema step: " + says)
     if unwalled:
         log("hub", f"the records are not in WAL mode, so each read of the state holds the hub's lock: {unwalled}")
-    if restore_says:
-        log("hub", restore_says)
+    restore_says, *took_own = (restore_says or "").split("\n")      # the line of the copy, and of what went into it
+    for line in filter(None, (restore_says, *took_own)):
+        log("hub", line)
     for line in refused_says:
         log("hub", line)
     if kept_says:

@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import inspect
 import io
+import itertools
 import json
 import os
 import re
@@ -33,8 +34,10 @@ import tempfile
 import threading
 import time
 import tracemalloc
+import types
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -45,7 +48,7 @@ from unittest.mock import patch
 import hub
 import releases
 from test_servers import git_v2_session
-from test_ui_api import PATIENCE, OwnerAPI, parent_pipe
+from test_ui_api import PATIENCE, OwnerAPI, parent_pipe, quick
 from leftovers import ROOT
 
 KIT = ROOT
@@ -73,6 +76,12 @@ OTHER_BYTES = ("Your server's disk gave wrong data while Founderizer made this b
 # and the hub's log, whole: the file's name in the copy, its size on the disk, and the size that the disk gave
 OTHER_BYTES_LOG = ("WARNING: no copy of the fleet was made: the disk gave other bytes of {} than fleet.json states "
                    "(stated: {} bytes, read: {} bytes).\n")
+
+
+def start_sleeps(sleep):
+    """`sleep` in the place of the hub's own waits (once_the_disk_does), and not of the short ones in which subprocess
+    looks whether git has ended."""
+    return patch.object(hub, "time", types.SimpleNamespace(**{**vars(time), "sleep": sleep}))
 
 
 # What a used hub holds in `~/.fleet`, and what no copy of it may ever carry. Every one of these is the shape of
@@ -1958,7 +1967,10 @@ class Restore(Fixture):
         with open(self.path + hub.OWN_SUFFIX, encoding="utf-8") as f:
             own = json.load(f)
         self.assertRegex(own.pop("id"), "^[0-9a-f]{32}$")
-        self.assertEqual(own, {"machine": "hub", "server": {"sha256": here["server"], "created": 5.0},
+        self.assertEqual(own.pop("copy"), os.stat(self.path + hub.RESTORE_SUFFIX).st_mtime_ns)      # the one it is of
+        self.assertEqual(own.pop("of"), hub.kv_get("db_id"))        # and the records that it was staged from
+        self.assertEqual(own, {"machine": "hub", "here": ["manager"],
+                               "server": {"sha256": here["server"], "created": 5.0},
                                "reading": {"data": '{"os": {"name": "this machine"}}', "reported": 7.0},
                                "agents": {"manager": {"sha256": here["manager"], "created": 6.0, "source": "enrolled"}},
                                "first_store": {"key": here["store"], "at": 8.0, "closed": None},
@@ -1996,15 +2008,15 @@ class Restore(Fixture):
         proc.wait(timeout=20)
 
     def test_the_start_puts_this_machine_s_record_of_the_hub_s_own_commits_back(self):
-        """The other half of the record's way through a restore: the start that took the copy puts the live list back
-        beside the copy's, so the next write takes in the hub's own commit that waited on the ref; and its restores and
-        what they passed (Door's readers of round 7), so a restore made after the copy is no other writer's commit and
-        an old forged gift line stays passed. An id that git here still lacks after a fetch leaves the list: it never
-        landed here, and a commit that another program built with its bytes later would be the hub's own (Door's
-        readers of round 12). The floor: this machine's, or the copy's where git here has it and it is this machine's
-        or below it. A fresh install's first start set its floor at a commit that holds what the copy's restores
-        covered, and that higher floor made those commits the hub's own (Door's readers of round 12); a copy's floor of
-        another history counts for nothing (my reader of round 11)."""
+        """The other half of the record's way through a restore: the start that takes the copy puts the live list
+        beside the copy's in it, so the next write takes in the hub's own commit that waited on the ref; and its
+        restores and what they passed (Door's readers of round 7), so a restore made after the copy is no other
+        writer's commit and an old forged gift line stays passed. An id that git here lacks after a fetch leaves the
+        list: it never landed here, and a commit that another program built with its bytes later would be the hub's
+        own (Door's readers of round 12). The floor: this machine's, or the copy's where git here has it and it is
+        this machine's or below it. A fresh install's first start set its floor at a commit that holds what the copy's
+        restores covered, and that higher floor made those commits the hub's own (Door's readers of round 12); a
+        copy's floor of another history counts for nothing (my reader of round 11)."""
         def made(n):            # a commit that git here has, which no ref holds
             return git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", f"commit {n}", cwd=self.kit)
         mine, also, theirs = made(1), made(2), made(3)
@@ -2013,69 +2025,69 @@ class Restore(Fixture):
         hub.kv_set(hub.KIT_RESTORES, json.dumps(["d" * 40]))
         hub.kv_set(hub.KIT_OWN_FLOOR, "6" * 40)                             # the copy's floor, of another history
         hub.kv_set(hub.KIT_RESTORE_PENDING, json.dumps({"commit": "5" * 40, "names": []}))     # and its pending one
-        self.assertIsNone(hub.keep_own_server_records({"kit_own": [mine, also], "kit_restores": ["e" * 40],
-                                                       "kit_passed": ["f" * 40], "kit_own_floor": high,
-                                                       "kit_restore_pending": {"commit": "9" * 40,
-                                                                               "names": ["8" * 40]},
-                                                       "machine": None}))
+        self.assertEqual(self.keeps({"kit_own": [mine, also], "kit_restores": ["e" * 40], "kit_passed": ["f" * 40],
+                                     "kit_own_floor": high, "machine": None,
+                                     "kit_restore_pending": {"commit": "9" * 40, "names": ["8" * 40]}}), [])
         self.assertEqual(hub.kv_get(hub.KIT_OWN_FLOOR), high)               # this machine's (round 11)
         self.assertEqual(hub.kit_own_listed(), [theirs, mine, also])        # git lacks "a" * 40 (round 12)
         # this machine's pending restore, still pending: the next settle decides (Door's readers of round 11)
         self.assertEqual(hub.kit_restore_pending(), {"commit": "9" * 40, "names": ["8" * 40]})
         self.assertEqual((hub.kit_restores(), hub.kit_passed()), ({"d" * 40, "e" * 40, "9" * 40}, {"f" * 40, "8" * 40}))
-        for copy, here, kept in ((low, high, low), (high, low, low), (low, None, low)):
+        for copy, here, kept in ((low, high, low), (high, low, low), (low, None, low), (None, high, high)):
             with self.subTest(copy=copy, here=here):
                 hub.kv_set(hub.KIT_OWN_FLOOR, copy)                         # the copy's floor
-                hub.keep_own_server_records({"kit_own_floor": here, "machine": None})
+                self.keeps({"kit_own_floor": here, "machine": None})
                 self.assertEqual(hub.kv_get(hub.KIT_OWN_FLOOR), kept)
-        # git with no clear answer moves the floor nowhere: the start raises, restored_own keeps the file, and the
-        # next start decides again (Door's readers of rounds 13 and 14: one fault wrote the higher floor for good)
+        # git with no clear answer moves the floor nowhere: both floors wait in the records, and a later start decides
+        # (Door's readers of rounds 13 and 14: one fault wrote the higher floor for good). Nothing else waits with it
+        # (my reader and Door's readers of rounds 15 and 16)
         real = hub.git_kit
 
         def faulty(*args, **kw):
             return (128, "", "fatal: a fault of git") if args[:2] == ("merge-base", "--is-ancestor") else \
                 real(*args, **kw)
-        hub.kv_set(hub.KIT_OWN_FLOOR, low)
-        for n, fault in enumerate((patch.object(hub, "git_kit", faulty),
-                                   patch.object(hub, "kit_floor_known", return_value=None))):
+        faults = patch.object(hub, "git_kit", faulty), patch.object(hub, "kit_floor_known", return_value=None)
+        for n, fault in enumerate(faults):
             later = str(n) * 40         # a restore of this machine's, which the floor's fault holds back no more
-            with fault, self.assertRaises(RuntimeError):
-                hub.keep_own_server_records({"kit_own_floor": high, "kit_restores": [later], "kit_passed": [later],
-                                             "machine": None})
-            # the floor alone waits for the next start; this machine's records are back now (my reader and Door's
-            # readers of rounds 15 and 16: they waited behind the floor's fault)
+            hub.kv_set(hub.KIT_OWN_FLOOR, low)
+            with fault:
+                self.keeps({"kit_own_floor": high, "kit_restores": [later], "kit_passed": [later], "machine": None})
+                self.assertIn("which the next start decides", hub.restored_own(self.path))
             self.assertEqual((hub.kv_get(hub.KIT_OWN_FLOOR), later in hub.kit_restores(), later in hub.kit_passed()),
                              (low, True, True))
             self.assertIsNone(hub.kit_floor_line())     # the copy's floor reads as unread while it waits (r17-18)
-        # A file's rows go back once: a start after a floor's fault takes them again from the file's old values over
-        # what the hub wrote since (Door's readers of rounds 17 and 18)
-        own = {"id": "f" * 32, "kit_own_floor": high, "kit_restores": ["5" * 40], "machine": None}
-        with patch.object(hub, "git_kit", faulty), self.assertRaises(RuntimeError):
-            hub.keep_own_server_records(own)
-        hub.kv_set(hub.KIT_RESTORES, json.dumps([c for c in hub.kit_record(hub.KIT_RESTORES, list) if c != "5" * 40]))
-        with patch.object(hub, "git_kit", faulty), self.assertRaises(RuntimeError):
-            hub.keep_own_server_records(own)    # the next start, with git's fault still there
-        self.assertNotIn("5" * 40, hub.kit_restores())
-        self.assertIsNone(hub.kit_floor_line())
-        # a start that finds no such file (it went another way): nobody decides that floor now, so it waits no more,
-        # or the pool seed, the team plans and skill_took_last would wait for good (my reader of round 19)
-        self.assertFalse(os.path.exists(self.path + hub.OWN_TAKEN))
-        self.assertIsNone(hub.restored_own(self.path))
-        self.assertIsNotNone(hub.kit_floor_line())
-        with patch.object(hub, "git_kit", faulty), self.assertRaises(RuntimeError):
-            hub.keep_own_server_records(own)    # the file again, and git's fault again
-        self.assertIsNone(hub.kit_floor_line())
-        hub.keep_own_server_records(own)        # git answers: the floor is decided, and it reads again
-        self.assertEqual(hub.kv_get(hub.KIT_OWN_FLOOR), low)
-        self.assertIsNotNone(hub.kit_floor_line())
+            hub.kit_floor_kept()                        # and a start sets no other one
+            self.assertEqual(hub.kv_get(hub.KIT_OWN_FLOOR), low)
+            self.assertIsNone(hub.restored_own(self.path))      # git answers: it is decided, and it reads again
+            self.assertEqual((hub.kv_get(hub.KIT_OWN_FLOOR), hub.kv_get(hub.KIT_FLOOR_WAITS)), (low, None))
+            self.assertIsNotNone(hub.kit_floor_line())
+        # what waits says nothing about a floor that a hub wrote since, or in other records: it only goes, or the pool
+        # seed, the team plans and skill_took_last would wait for good (my reader of round 19)
+        for since in ({hub.KIT_OWN_FLOOR: low}, {"db_id": "of-another-machine"}):
+            hub.kv_set(hub.KIT_OWN_FLOOR, high)
+            with faults[0]:
+                self.keeps({"kit_own_floor": low, "machine": None})
+            for key, value in since.items():
+                hub.kv_set(key, value)
+            floor = hub.kv_get(hub.KIT_OWN_FLOOR)
+            self.assertIsNone(hub.kit_floor_line())
+            self.assertIsNone(hub.restored_own(self.path))
+            self.assertEqual((hub.kv_get(hub.KIT_OWN_FLOOR), hub.kv_get(hub.KIT_FLOOR_WAITS)), (floor, None))
+            self.assertIsNotNone(hub.kit_floor_line())
 
-    def test_a_start_that_stopped_before_its_own_records_were_back_puts_them_back_at_the_next_start(self):
-        """The copy's move into place and the step that puts this machine's own records back are two steps of one
-        start. A hub that stops between them (a kill, a power cut) has the copy's records and no staged copy. The
-        file with this machine's records has the name of a copy that was taken by then, so the next start reads it,
-        whether it took a copy or not. The file of a copy that still waits, or that no start took, is never read: its
-        records can be older than what this hub wrote since. A file is read once, also when it could not be
-        removed. A file that cannot be read stops no start: the hub says so and keeps it."""
+    @staticmethod
+    def keeps(own):
+        """What a start does with this machine's own records and a copy that it takes, here in the records that run."""
+        with hub.transaction():
+            return hub.keep_own_server_records(hub.DB, own)
+
+    def test_the_file_that_a_stopped_start_of_an_older_hub_left_goes_into_the_records_once(self):
+        """In an older hub, the copy's move into place and the step that puts this machine's own records back are two
+        steps of one start. One that stops between them (a kill, a power cut) has the copy's records and no staged
+        copy. The file with this machine's records has the name of a copy that was taken by then, so the next start
+        reads it. The file of a copy that still waits, or that no start took, is never read: its records can be older
+        than what this hub wrote since. A file is read once, also when it could not be removed. A damaged file stops no
+        start: the hub says so and keeps it."""
         hub.q("INSERT INTO server_keys(server,sha256,created) VALUES('hub',?,1)", ("a" * 64,))      # the copy's row
         own = {"id": "1" * 32, "machine": "hub", "server": {"sha256": "d" * 64, "created": 5.0}, "reading": None,
                "agents": {}, "first_store": None, "vault_reset": []}
@@ -2101,8 +2113,8 @@ class Restore(Fixture):
             with open(self.path + hub.OWN_TAKEN, "w", encoding="utf-8") as f:
                 f.write(broken)
             said = hub.restored_own(self.path)
-            self.assertIn("could not be put back", said)
-            self.assertIn("stays for the next start", said)
+            self.assertIn("could be put back", said)
+            self.assertIn("it stays until a person removes it", said)
             self.assertTrue(os.path.exists(self.path + hub.OWN_TAKEN))
         # and a real start, which took no copy, reads the file that the stopped start left
         with open(self.path + hub.OWN_TAKEN, "w", encoding="utf-8") as f:
@@ -2176,15 +2188,15 @@ class Restore(Fixture):
         # gone both go, so this machine's broker gets its first pin as on a new server
         hub.kv_set("default_vault:scout", 1)
         hub.q("INSERT INTO first_stores(machine, key, at, closed) VALUES('hub',?,1,2)", (gone,))
-        said = hub.keep_own_server_records({"machine": "hub", "server": None, "reading": None, "agents": {},
-                                            "first_store": None, "vault_reset": ["scout"]})
-        self.assertEqual(said, "after the copy, the copy's first vault key of hub went: it was of another machine; "
-                               "scout on hub gets its vault again when this machine's vault has reported")
+        said = self.keeps({"machine": "hub", "server": None, "reading": None, "agents": {}, "first_store": None,
+                           "vault_reset": ["scout"]})
+        self.assertEqual(said, ["the copy's first vault key of hub went: it was of another machine",
+                                "scout on hub gets its vault again when this machine's vault has reported"])
         self.assertIsNone(hub.kv_get("default_vault:scout"))
         self.assertIsNone(hub.first_store("hub"))
         kept = {"key": here, "at": 3.0, "closed": None}
-        hub.keep_own_server_records({"machine": "hub", "server": None, "reading": None, "agents": {},
-                                     "first_store": kept, "vault_reset": []})
+        self.keeps({"machine": "hub", "server": None, "reading": None, "agents": {}, "first_store": kept,
+                    "vault_reset": []})
         self.assertEqual(dict(hub.q1("SELECT key, at, closed FROM first_stores WHERE machine='hub'")), kept)
 
     def test_yesterday_s_copy_goes_back_onto_the_machine_it_came_from(self):
@@ -2537,17 +2549,18 @@ class Restore(Fixture):
             self.assertEqual(c.execute("SELECT count(*) FROM sqlite_master WHERE name='t'").fetchone(), (0,))
 
     def test_a_copy_that_waits_stays_whole_until_the_next_one_has_its_place(self):
-        """A copy waits, and the restore of another one fails on the disk. The bug: the copy that waited went before
-        the other one was in its place, so neither was left."""
-        _fleet, data = self.copy_of_a_fleet()
-        self.assertEqual(self.send(data, query="&replace=yes")[0], 200)
-        staged = self.path + hub.RESTORE_SUFFIX
-        marker, dump, replace = Path(staged + ".json"), json.dump, os.replace
-        with contextlib.closing(sqlite3.connect(staged)) as c:
-            c.execute("CREATE TABLE t(x TEXT)")
-            c.commit()
-        waits, before = Path(staged).read_bytes(), marker.read_bytes()
-        self.assertTrue(json.loads(before)["keep_replaced"])
+        """A copy waits, and the restore of another one fails on the disk. The bugs: the copy that waited went before
+        the other one was in its place, so neither was left; and it stayed with the files of the other one beside it.
+        A disk that stops the restore after its one step does not refuse it: the next start takes that copy whole."""
+        self.two_copies()
+        first, data = (Path(self.copies[word]).read_bytes() for word in "ab")
+        self.assertEqual(self.send(first, query="&replace=yes")[0], 200)
+        staged, dump, replace = self.path + hub.RESTORE_SUFFIX, json.dump, os.replace
+        hub.TEAM = json.loads(read(self.kit, "team.json"))      # as the hub's next round reads it
+        self.first = json.loads(Path(self.path + hub.OWN_SUFFIX).read_text())["id"]
+        beside = [staged, staged + ".json", self.path + hub.OWN_SUFFIX, self.path + hub.OWNER_RESTORED]
+        before = [Path(at).read_bytes() for at in beside]
+        self.assertTrue(json.loads(before[1])["keep_replaced"])
 
         def half(what, f, **how):
             if "keep_replaced" in what:
@@ -2561,14 +2574,180 @@ class Restore(Fixture):
             return replace(source, name)
         with patch.object(hub.json, "dump", half):          # half a marker would have a start remove the old records
             self.assertEqual(self.send(data, query="&replace=yes")[0], 500)
-        self.assertEqual((Path(staged).read_bytes() == waits, marker.read_bytes()), (True, before))
+        for at, was in zip(beside, before):
+            self.assertTrue(Path(at).read_bytes() == was, at)
         with patch.object(hub.os, "replace", stays):
-            self.assertEqual(self.send(data, query="&replace=yes")[0], 500)
-        self.assertTrue(os.path.exists(staged) and Path(staged).read_bytes() == waits)
-        self.assertTrue(json.loads(marker.read_bytes())["keep_replaced"])
-        self.assertEqual(self.send(data, query="&replace=yes")[0], 200)
+            code, answer = self.send(data, query="&replace=yes")
+        self.assertEqual((code, answer.get("fleet_id")), (200, "b" * 16), answer)
+        self.assertFalse(os.path.exists(staged))        # an older hub, which knows no other name, takes none
+        real, went = hub.lone_files_aside, [FileNotFoundError(errno.ENOENT, "No such file or directory")]
+
+        def moved(*args, **how):    # the start goes on with b, also when a file beside that copy goes in this moment
+            if went:
+                raise went.pop()
+            return real(*args, **how)
+        with patch.object(hub, "lone_files_aside", moved), patch.object(hub, "RESTORE_TRIES", (0, 600)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.all_of_one(), "b")
+
+    # ---- copy A waits, and a restore of copy B stops: the next start has all of A or all of B
+    def two_copies(self):
+        """Copies of two fleets, a and b, in files as a restore reads them, and this server with the work of a third
+        fleet, c. They differ in each part that a restore brings back: the records with the fleet's id, the
+        configuration with its catalog of secrets, and the owner's knowledge files. The catalog of b holds the secret of
+        c, and that of a does not. self.whole says what a start that took each copy leaves (next_start)."""
+        self.work()
+        with contextlib.redirect_stdout(io.StringIO()):
+            hub.settle_owner_knowledge()        # as each start does: the store holds the owner's knowledge files
+        catalogs = {"a": [KEPT_X], "b": [KEPT_Y, KEPT_Z], "c": [KEPT_Z]}
+        self.copies, self.whole, before = {}, {}, None
+        for word, refs in catalogs.items():
+            mine = f"knowledge/owner/only-in-{word}.md"
+            text = f"# Only in {word}\n".encode()
+            hub.blob_put(text)
+            hub.owner_store_write({mine: text, **({before: None} if before else {})}, "owner")
+            hub.kv_set("fleet_id", word * 16)
+            hub.q("UPDATE tasks SET title=? WHERE id=4", (f"the work of {word}",))
+            team, before = json.loads(json.dumps(OWNER)), mine
+            team["logins"] = {ref: {"title": f"The shop, {ref[6]}", "kind": "login"} for ref in refs}
+            self.whole[word] = {"fleet": word * 16, "work": f"the work of {word}", "knowledge": self.knowledge(),
+                                "own": word, "asked": word, "said": word * 16}
+            self.assertIn(mine, self.whole[word]["knowledge"])
+            if word == "c":
+                self.whole[word].update(own=None, asked="a", said=None)     # no start takes it: it is what runs
+                hub.TEAM = team
+                with hub.kit_lock():
+                    hub.commit_kit_file("team.json", json.dumps(team).encode(), "the catalog of c")
+                break
+            self.copies[word] = os.path.join(self.tmp.name, f"{word}.zip")
+            code, _headers, data = self.download()
+            self.assertEqual(code, 200, data)
+            Path(self.copies[word]).write_bytes(self.with_team(data, team))
+
+    @staticmethod
+    def knowledge():
+        """The owner's knowledge files that this hub holds now, each with its text."""
+        return {r["path"]: hub.blob_bytes(r["sha256"]) for r in hub.q("SELECT path, sha256 FROM owner_knowledge")}
+
+    def put_back(self, word, commit=None):
+        """A restore of the copy `word` in the hub that runs. The owner asked to keep the old records for b alone."""
+        with hub.kit_lock(), hub.CODE_KEYED_LOOK:
+            answer = hub.stage_restore(self.copies[word], self.path, commit or hub.commit_kit_file, word == "b")
+        hub.TEAM = json.loads(read(self.kit, "team.json"))
+        return answer
+
+    def machine(self, saved=None):
+        """All files of this server, saved for later, or as `saved` says. This process ran migrate() on the saved
+        records before they were saved, so their file only opens here; the next start runs it again."""
+        hub.DB.close()
+        if saved is None:
+            saved = tempfile.TemporaryDirectory()
+            self.addCleanup(saved.cleanup)
+            shutil.copytree(self.tmp.name, saved.name, symlinks=True, dirs_exist_ok=True)
+        else:
+            for name in os.listdir(self.tmp.name):
+                at = os.path.join(self.tmp.name, name)
+                shutil.rmtree(at) if os.path.isdir(at) else os.remove(at)
+            shutil.copytree(saved.name, self.tmp.name, symlinks=True, dirs_exist_ok=True)
+        hub.DB = quick(sqlite3.connect(self.path, check_same_thread=False))
+        hub.DB.row_factory = sqlite3.Row
+        hub._revision_cache.update(at=0.0, value=None)
+        hub.TEAM = json.loads(read(self.kit, "team.json"))
+        return saved
+
+    def stops(self, calls, step, fault, *also):
+        """The writes of a restore beside the records (and in the folders `also`), and the commit of the configuration,
+        each count into `calls`: a file that is opened for a write, a rename, a second name, a removal, and the moments
+        before and after the commit. The one of the number `step` does not happen. Stopped is the end of the process: no
+        later one happens either. An OSError is one refusal of the disk. Gives the commit for stage_restore."""
+        def counts(what):
+            calls.append(what)
+            if len(calls) == step or len(calls) > step and fault is Stopped:
+                raise fault
+
+        def counted(name, real):
+            def call(at, *args, **how):
+                if str(at).startswith((self.path + ".", *also)) and (name != "open" or args and args[0] & os.O_CREAT):
+                    counts(" ".join([name] + [os.path.basename(str(one)) for one in (at, *args[:name != "open"])]))
+                return real(at, *args, **how)
+            return call
+
+        def commit(*args, **how):
+            counts("commit")
+            done = hub.commit_kit_file(*args, **how)
+            counts("committed")
+            return done
+        both = contextlib.ExitStack()
+        for name in ("open", "replace", "link", "remove"):
+            both.enter_context(patch.object(hub.os, name, counted(name, getattr(os, name))))
+        both.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        return both, commit
+
+    def beside(self):
+        """What lies under the names that a start of any release reads, each part as the word of its copy: the copy, its
+        marker, this machine's own records and the list of the knowledge files. None when no copy waits."""
+        staged = self.path + hub.RESTORE_SUFFIX
+        if not os.path.exists(staged):
+            return None
         with contextlib.closing(sqlite3.connect(staged)) as c:
-            self.assertEqual(c.execute("SELECT count(*) FROM sqlite_master WHERE name='t'").fetchone(), (0,))
+            fleet = c.execute("SELECT v FROM kv WHERE k='fleet_id'").fetchone()[0]
+        marker, own, listed = (json.loads(Path(at).read_text()) for at in
+                               (staged + ".json", self.path + hub.OWN_SUFFIX, self.path + hub.OWNER_RESTORED))
+        return [fleet[0], marker["fleet_id"][0], "ab"[marker["keep_replaced"]], self.own_of(own),
+                *sorted(path[-4] for path in listed if "only-in" in path)]
+
+    def own_of(self, own):
+        return "a" if own["id"] == self.first else "b"
+
+    def next_start(self, waits=time.sleep):
+        """The steps of a start that a waiting copy has a part in (main): the records, the list of kept secrets, and the
+        owner's knowledge files. Returns what the hub holds then, each part on its own. `waits` runs in the place of the
+        wait of a start that the disk stops."""
+        hub.DB.close()
+        hub.TEAM = json.loads(read(self.kit, "team.json"))
+        with start_sleeps(waits):
+            taken, said = hub.take_restore(self.path)
+        self.said = said
+        hub.kept_restored(self.path, taken)
+        self.connect()
+        hub.settle_owner_knowledge(start=True, restored=taken)
+        hub.restored_own(self.path)
+        id = hub.kv_get("restore_own")
+        fleet = re.search("a copy of fleet ([a-z0-9]+) in place of its own", said or "")
+        return {"fleet": hub.kv_get("fleet_id"), "work": hub.q1("SELECT title FROM tasks WHERE id=4")["title"],
+                "knowledge": self.knowledge(), "own": id and self.own_of({"id": id}), "said": fleet and fleet[1],
+                "asked": "ab"[os.path.exists(self.path + hub.REPLACED_SUFFIX)]}
+
+    def all_of_one(self, *words, aside=False):
+        """The next start has all of a or all of b (of one of `words`), and no secret of the earlier catalogs (KEPT_Z of
+        c, and KEPT_X once copy a waited) is lost: each is in the catalog that runs now or in the list of kept secrets.
+        Nothing waits for a later start, but copy b lies `aside`, whole and with its marker, where the restore stopped
+        right in front of its one step: that start names it, and here a person removes it. The word of the copy."""
+        found = self.next_start()
+        self.assertIn(found, [self.whole[word] for word in words or "ab"])
+        word = found["fleet"][0]
+        catalog, kept = set(hub.TEAM["logins"]), self.kept_files()
+        self.assertLessEqual({KEPT_Z, *([KEPT_X] if self.first else [])}, catalog | set(kept[0] or ()))
+        self.assertIsNone(kept[1])
+        self.assertIn(catalog, [{KEPT_Y, KEPT_Z}] + {"a": [{KEPT_X}], "c": [{KEPT_Z}]}.get(word, []))
+        if aside:
+            copy, marker = (Path(self.path + hub.REFUSED_SUFFIX + one) for one in ("", ".json"))
+            self.assertEqual(self.waiting(), [copy.name, marker.name])
+            self.assertIn(f"is now at {copy.name}, and no later start takes it", self.said)
+            with contextlib.closing(sqlite3.connect(copy)) as c:
+                self.assertEqual(c.execute("SELECT v FROM kv WHERE k='fleet_id'").fetchone()[0],
+                                 json.loads(marker.read_text())["fleet_id"])
+            copy.unlink()
+            marker.unlink()
+        self.assertEqual(self.waiting(), [])
+        return word
+
+    def waiting(self):
+        """The files beside the records that a restore left and no start took, but for a half list of kept secrets,
+        which the next restore writes again."""
+        base = os.path.basename(self.path)
+        return sorted(name for name in os.listdir(self.tmp.name) if name.startswith(base + ".restore") and name not in
+                      (base + hub.RESTORE_KEPT, base + hub.RESTORE_KEPT + ".staged.part"))
 
     def test_what_a_refusal_could_not_clear_reaches_no_later_copy(self):
         """A start puts a copy aside with its marker and its journal, and the disk refuses once to take one old name
@@ -2586,7 +2765,7 @@ class Restore(Fixture):
         real, remove = sqlite3.connect, os.remove
 
         def no_answer(path, *args, **how):
-            if path == staged:
+            if opens(path, staged):
                 raise sqlite3.OperationalError("disk I/O error")
             return real(path, *args, **how)
 
@@ -2631,6 +2810,75 @@ class Restore(Fixture):
                     with contextlib.closing(sqlite3.connect(path)) as c:
                         self.assertEqual(c.execute("SELECT substr(x, 1, 5), count(*) FROM t GROUP BY 1").fetchall(),
                                          [("later", 4000)])
+
+    def test_a_marker_that_stays_behind_its_refused_copy_reaches_no_later_copy(self):
+        """Somebody ran the restore of copy a by hand as root, on a disk that knows no second names: its marker, which
+        this hub may not read, moves only after the copy, and the disk refuses that. The next restore is one of copy b,
+        and its own marker takes the place of the one that stayed: the start has all of b. The refused copy is whole
+        where it lies, and no start reads a marker there."""
+        if os.geteuid() == 0:
+            self.skipTest("no mode stops root")
+        self.two_copies()
+        self.put_back("a")
+        self.first = json.loads(Path(self.path + hub.OWN_SUFFIX).read_text())["id"]
+        staged, aside = self.path + hub.RESTORE_SUFFIX, self.path + hub.REFUSED_SUFFIX
+        waits, replace, left = Path(staged).read_bytes(), os.replace, [staged + ".json"]
+        os.chmod(staged + ".json", 0)
+
+        def stays(source, name):
+            if source in left:
+                left.remove(source)
+                raise OSError(errno.EIO, "Input/output error")
+            return replace(source, name)
+        with RecordsFile.no_answer(self), RecordsFile.no_links(), patch.object(hub.os, "replace", stays):
+            ran = self.next_start()
+        self.assertEqual((ran["fleet"], left), ("c" * 16, []))
+        self.assertEqual([os.path.exists(at) for at in (staged, staged + ".json", aside, aside + ".json")],
+                         [False, True, True, False])
+        self.put_back("b")
+        self.assertEqual(self.next_start(), self.whole["b"])
+        self.assertTrue(Path(aside).read_bytes() == waits)
+        self.assertEqual(self.waiting(), [os.path.basename(aside)])
+
+    def test_a_log_that_takes_no_line_stops_no_restore_and_hides_no_refusal(self):
+        """The disk is full, and the hub's log takes no line. A journal and a marker without their copy get other names
+        all the same, and the service's output has the line of each before the log gets the first. Where the disk
+        refuses a move and its way back, the answer is that refusal, with the line of the file that has another name
+        now. The bug: the first line that the log did not take ended the restore, without the second one and without the
+        words of the refusal."""
+        _fleet, data = self.copy_of_a_fleet()
+        staged, aside = self.path + hub.RESTORE_SUFFIX, self.path + hub.REFUSED_SUFFIX
+        log, replace = hub.log, os.replace
+
+        def full(agent, what):
+            if what.startswith(MOVED_NAME[:40]):
+                out.append(said.getvalue().count(MOVED_NAME[:40]))
+                raise sqlite3.OperationalError("database or disk is full")
+            return log(agent, what)
+
+        def stays(source, name):
+            if source == staged + "-journal" or name == staged + ".json" and source == aside + ".json":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return replace(source, name)
+        for sides, disk, code in ((("-journal", ".json"), contextlib.nullcontext(), 200),
+                                  ((".json",), patch.object(hub.os, "replace", stays), 503)):
+            with self.subTest(code=code):
+                for name in os.listdir(self.tmp.name):
+                    if name.startswith(os.path.basename(staged)):
+                        os.remove(os.path.join(self.tmp.name, name))
+                for side in ("-journal", ".json"):
+                    Path(staged + side).write_text(f"the {side} of a copy that is gone")
+                out = []
+                with patch.object(hub, "log", full), disk, contextlib.redirect_stdout(io.StringIO()) as said:
+                    got, answer = self.send(data, query="&replace=yes")
+                self.assertEqual(got, code, answer)
+                if code == 503:
+                    self.assertIn("Repair the disk of its server, then restore this copy again", answer["error"])
+                self.assertEqual(out, [len(sides)] * len(sides))
+                lines = said.getvalue().splitlines()
+                for side in sides:
+                    self.assertEqual(lines.count(MOVED_NAME.format(staged + side, aside + side)), 1, lines)
+                    self.assertEqual(Path(aside + side).read_text(), f"the {side} of a copy that is gone")
 
     def test_a_restore_between_the_moves_of_a_person_gives_the_journal_a_free_name_and_says_it(self):
         """A person moves a waiting copy to another folder, and the owner restores another copy after the move of the
@@ -2726,7 +2974,7 @@ class Restore(Fixture):
             self.assertEqual([at for at in before if after[at] != before[at]], [])
 
         def no_answer(at, *args, **how):
-            if at == staged:
+            if opens(at, staged):
                 raise sqlite3.OperationalError("disk I/O error")
             return connect(at, *args, **how)
 
@@ -3544,6 +3792,12 @@ class ByHand(Fixture):
 # The line for each file of an earlier copy that a restore gives another name (restore_name_cleared).
 MOVED_NAME = "A file that an earlier copy left beside the records has a new name: {} is now {}."
 
+
+def opens(given, path):
+    """Whether sqlite3.connect(given) opens the file at `path`: by its name, or as a file that must be there already."""
+    return given in (path, f"file://{urllib.parse.quote(path)}?mode=rw")
+
+
 # A process that dies in the middle of a write that has reached the file: what a stop in the middle of a commit leaves.
 CRASH = """
 import os, sqlite3, sys
@@ -3585,6 +3839,9 @@ class RecordsFile(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = os.path.join(self.tmp.name, "pilot.db")
+        team = patch.dict(hub.CFG, team_path=os.path.join(self.tmp.name, "team.json"))
+        team.start()                    # no checkout is there: a start asks git of this folder, and never of the code's
+        self.addCleanup(team.stop)
 
     @staticmethod
     def records(path, word, n):
@@ -3608,7 +3865,7 @@ class RecordsFile(unittest.TestCase):
         real = sqlite3.connect
 
         def connect(path, *args, **how):
-            if path == self.path + hub.RESTORE_SUFFIX:
+            if opens(path, self.path + hub.RESTORE_SUFFIX):
                 raise sqlite3.OperationalError("disk I/O error")
             return real(path, *args, **how)
         return patch.object(hub.sqlite3, "connect", connect)
@@ -3633,7 +3890,7 @@ class RecordsFile(unittest.TestCase):
             clock[0] = min(clock[0] + seconds, end)
             if clock[0] == end:
                 raise Stopped
-        return patch.object(hub.time, "sleep", sleep)
+        return start_sleeps(sleep)
 
     def files(self):
         return {name: Path(self.tmp.name, name).read_bytes() for name in os.listdir(self.tmp.name)}
@@ -3660,8 +3917,8 @@ class RecordsFile(unittest.TestCase):
     def test_the_record_of_the_hub_s_own_commits_goes_with_this_machine_s_records(self):
         """The copy's records take the place of the live ones, and with them the hub's record of its own commits
         (hub.KIT_OWN) is the copy's: a write whose fast-forward failed after the restore's own commit, or a release push
-        whose follow failed, would be another writer's to the next write. take_restore keeps the old records' list in
-        the file of this machine's own records, which the start reads (hub.keep_own_server_records)."""
+        whose follow failed, would be another writer's to the next write. take_restore writes the old records' list into
+        the copy before it moves (hub.kit_own_kept)."""
         own = "c" * 40
         c = sqlite3.connect(self.path)
         c.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)")
@@ -3679,11 +3936,13 @@ class RecordsFile(unittest.TestCase):
             json.dump({"id": "1" * 32, "machine": None}, f)
         taken, said = hub.take_restore(self.path)
         self.assertTrue(taken, said)
-        with open(self.path + hub.OWN_TAKEN, encoding="utf-8") as f:
-            kept = json.load(f)
-        self.assertEqual((kept["kit_own"], kept["kit_restores"], kept["kit_passed"], kept["kit_own_floor"],
-                          kept["kit_restore_pending"]),
-                         ([own], ["d" * 40], ["e" * 40], "7" * 40, {"commit": "9" * 40, "names": ["8" * 40]}))
+        with contextlib.closing(sqlite3.connect(self.path)) as c:
+            kept = dict(c.execute("SELECT k, v FROM kv").fetchall())
+        self.assertEqual([json.loads(kept[key]) for key in (hub.KIT_OWN, hub.KIT_RESTORES, hub.KIT_PASSED,
+                                                            hub.KIT_RESTORE_PENDING)],
+                         [[own], ["d" * 40], ["e" * 40], {"commit": "9" * 40, "names": ["8" * 40]}])
+        self.assertEqual(kept[hub.KIT_OWN_FLOOR], "7" * 40)
+        self.assertEqual(kept["restore_own"], "1" * 32)
 
     def test_the_copy_s_record_of_its_catalog_goes_before_the_copy_moves(self):
         """The record names what the catalog had in the copy's own time (hub.catalog_record), and the copy has its own
@@ -3712,7 +3971,8 @@ class RecordsFile(unittest.TestCase):
                     continue
                 self.assertEqual([side for side in hub.SQLITE_SIDE if os.path.exists(staged + side)], [])
                 with contextlib.closing(sqlite3.connect(self.path)) as c:
-                    self.assertEqual(c.execute("SELECT k FROM kv").fetchall(), [("fleet_id",)])
+                    self.assertEqual({k for k, in c.execute("SELECT k FROM kv")},      # and a new generation
+                                     {"fleet_id", "db_id", "bridge_key_rotate", "restored_at"})
                 os.remove(self.path)
 
     def test_a_copy_that_one_start_did_not_take_replaces_no_work_of_later(self):
@@ -3735,9 +3995,9 @@ class RecordsFile(unittest.TestCase):
         """Two restores left a copy each that the start did not take. Both stay, each with its own marker and journal
         under a name of its own, and the start that takes a third one leaves them as they are, also when it is stopped
         in front of any of its steps: only a person knows when nobody needs them. The bugs: the second replaced the
-        first; and the start that took a third removed both. A stop in front of the last step leaves the marker of the
-        third, which has its place: it belongs to no refused copy, so it gets no name of one, and the marker of the
-        next restore takes its place."""
+        first; and the start that took a third removed both. A stop in front of one of the last two steps, which come
+        after the move, leaves the marker of the third, which has its place: it belongs to no refused copy, so it gets
+        no name of one, and the marker of the next restore takes its place."""
         names = [self.path + ".restore-refused", self.path + ".restore-refused-2"]
         staged, stops, step, stopped, markers = self.path + hub.RESTORE_SUFFIX, 0, 0, True, []
         while stopped:
@@ -3775,7 +4035,8 @@ class RecordsFile(unittest.TestCase):
                     markers.append(calls[-1])
                 self.assertEqual(left, refused)
         self.assertGreater(stops, 3)
-        self.assertEqual(markers, [("remove", os.path.basename(staged) + ".json")])
+        self.assertEqual(markers, [("remove", "pilot.db" + hub.OWN_SUFFIX), ("remove", "pilot.db" + hub.OWN_TAKEN),
+                                   ("remove", os.path.basename(staged) + ".json")])
 
     def test_a_refused_copy_gets_a_free_name_and_only_the_hub_s_user_reads_it(self):
         """What lies under a name of a refused copy stays as it is, also one file that lost its copy: the next refused
@@ -3801,7 +4062,8 @@ class RecordsFile(unittest.TestCase):
     def test_each_start_names_every_refused_copy_with_its_size_and_date(self):
         """A refused copy stays until a person removes it, so the hub says at every start what lies there: a line for
         each copy with its name, its size and its date, and which files belong to it. One line for all would lose its
-        end in the hub's log. A folder that does not answer stops no start."""
+        end in the hub's log. Files of a copy that is not there have a line too: a person who took that copy away
+        needs its journal. A folder that does not answer stops no start."""
         self.records(self.path, "old", 1)
         self.assertEqual(hub.refused_said(self.path), [])
         aside = self.path + ".restore-refused"
@@ -3809,7 +4071,8 @@ class RecordsFile(unittest.TestCase):
             with open(name, "wb") as f:
                 f.truncate(size)
             os.utime(name, (when, when))
-        for other in (aside + ".json", aside + "-2-journal", aside + "-2x", self.path + ".restore-kept"):
+        others = [aside + ".json", aside + "-2-journal", aside + "-2x", self.path + ".restore-kept"]
+        for other in others:
             Path(other).touch()
         said = hub.refused_said(self.path)
         self.assertEqual(said, [f"a copy of a fleet that no start took is at {copy}. It stays until a person removes "
@@ -3818,8 +4081,15 @@ class RecordsFile(unittest.TestCase):
                                              aside + "-2 (7 B, 1970-01-02 00:00 UTC)",
                                              aside + "-10 (5.0 MB, 1970-01-04 00:00 UTC)")])
         self.assertLess(max(map(len, said)), hub.LOG_MOST)
+        Path(aside + "-2.json").touch()
         for name in (aside, aside + "-2", aside + "-10"):
             os.remove(name)
+        self.assertEqual(hub.refused_said(self.path), [
+            f"a copy of a fleet that is gone left files that it can need to be whole: {there} after that name. They "
+            f"stay until a person removes them."
+            for there in (aside + " with .json", aside + "-2 with -journal, .json")])
+        for other in (*others, aside + "-2.json"):
+            os.remove(other)
         self.assertEqual(hub.refused_said(self.path), [])
         with patch.object(hub.os, "scandir", side_effect=OSError(errno.EIO, "Input/output error")):
             self.assertEqual(hub.refused_said(self.path), ["the hub could not see which refused copies of a fleet lie "
@@ -3850,7 +4120,7 @@ class RecordsFile(unittest.TestCase):
                     slept.append(seconds)
                     if len(slept) == 3:
                         hub.shutil.copyfileobj = real
-                with patch.object(hub.shutil, "copyfileobj", full), patch.object(hub.time, "sleep", sleep), \
+                with patch.object(hub.shutil, "copyfileobj", full), start_sleeps(sleep), \
                         contextlib.redirect_stdout(out), self.no_answer(), \
                         contextlib.nullcontext() if links else self.no_links():
                     taken, said = hub.take_restore(self.path)
@@ -4067,7 +4337,7 @@ class RecordsFile(unittest.TestCase):
         real, replace = sqlite3.connect, os.replace
 
         def connect(path, *args, **how):
-            if path == self.path + hub.RESTORE_SUFFIX:
+            if opens(path, self.path + hub.RESTORE_SUFFIX):
                 reads.append(clock[0])
                 raise sqlite3.OperationalError("disk I/O error")
             return real(path, *args, **how)
@@ -4109,7 +4379,7 @@ class RecordsFile(unittest.TestCase):
                     slept.append(seconds)
                     if gone:
                         os.remove(staged)
-                with self.refuses(call, 1 if gone else 2), patch.object(hub.time, "sleep", sleep), \
+                with self.refuses(call, 1 if gone else 2), start_sleeps(sleep), \
                         contextlib.redirect_stdout(out), \
                         contextlib.nullcontext() if call == "stat" else self.no_answer():
                     taken, said = hub.take_restore(self.path)
@@ -4152,7 +4422,7 @@ class RecordsFile(unittest.TestCase):
                     os.chmod(self.tmp.name, 0o500)
                 os.chmod(self.tmp.name, 0o500)
                 try:
-                    with patch.object(hub.time, "sleep", sleep), contextlib.redirect_stdout(out), self.no_answer():
+                    with start_sleeps(sleep), contextlib.redirect_stdout(out), self.no_answer():
                         self.assertEqual(hub.take_restore(self.path), (False, None))
                 finally:
                     os.chmod(self.tmp.name, 0o700)
@@ -4217,7 +4487,7 @@ class RecordsFile(unittest.TestCase):
                 def person(seconds):
                     slept.append(seconds)
                     move(staged, to)
-                with self.no_answer(), self.refuses("replace", 1), patch.object(hub.time, "sleep", person), \
+                with self.no_answer(), self.refuses("replace", 1), start_sleeps(person), \
                         contextlib.redirect_stdout(io.StringIO()), \
                         contextlib.nullcontext() if links else self.no_links():
                     self.assertEqual(hub.take_restore(self.path), (False, None))
@@ -4357,7 +4627,7 @@ class RecordsFile(unittest.TestCase):
         whole = [Path(staged + beside).read_bytes() for beside in ("", ".json")]
         for beside in ("", ".json"):
             os.chmod(staged + beside, 0)
-        with self.no_links(), patch.object(hub.time, "sleep", side_effect=AssertionError("it waits")):
+        with self.no_links(), start_sleeps(unittest.mock.Mock(side_effect=AssertionError("it waits"))):
             taken, said = hub.take_restore(self.path)
         self.assertFalse(taken)
         self.assertIn("It is now at pilot.db.restore-refused, and no later start takes it; this hub kept its own "
@@ -4394,7 +4664,7 @@ class RecordsFile(unittest.TestCase):
                 subprocess.run([sys.executable, "-I", "-c", CRASH, staged], check=True)
                 self.assertTrue(os.path.getsize(staged + "-journal"), "no journal: the test proves nothing")
                 sides = {side: Path(staged + side).read_bytes() for side in (".json", "-journal")}
-                with self.no_answer(), patch.object(hub.time, "sleep", lambda seconds: None), \
+                with self.no_answer(), start_sleeps(lambda seconds: None), \
                         contextlib.redirect_stdout(io.StringIO()), \
                         contextlib.nullcontext() if links else self.no_links(), self.steps(calls, step, fault):
                     try:
@@ -4430,6 +4700,295 @@ class RecordsFile(unittest.TestCase):
                     self.assertTrue(hub.take_restore(self.path)[0])
                     self.assertEqual(self.read(self.path), ("ok", [("final-yyy", 50)]))
         self.assertEqual((places, faults > 40, behind), ({True, False}, True, {".json", "-journal"}))
+
+    def test_a_marker_that_does_not_say_what_the_owner_asked_keeps_the_old_records(self):
+        """A copy waits, and its marker is missing, the disk does not give it, or it is not a marker. Nobody knows then
+        if the owner asked to keep the records that the copy replaces, so they stay beside it, and the line says where.
+        The bug: each of these counted as "do not keep them", and the hub removed the last copy of its owner's work."""
+        marker, real = self.path + hub.RESTORE_SUFFIX + ".json", open
+
+        def fails(at, *args, **how):
+            if at == marker:
+                raise OSError(errno.EIO, "Input/output error")
+            return real(at, *args, **how)
+        for says in (None, "the disk does not give it", b"", b"{", b"[]", b"{}", b"null", b"\xff\xfe", b"[" * 100000,
+                     b'{"keep_replaced": null}', b'{"keep_replaced": "yes"}', b'{"keep_replaced": 1}'):
+            with self.subTest(says=says if says is None else says[:40]):
+                for name in os.listdir(self.tmp.name):
+                    os.remove(os.path.join(self.tmp.name, name))
+                self.records(self.path, "old", 3)
+                self.stage("new")
+                if says is None:
+                    os.remove(marker)
+                elif isinstance(says, bytes):
+                    Path(marker).write_bytes(says)
+                with patch("builtins.open", fails) if isinstance(says, str) else contextlib.nullcontext():
+                    taken, said = hub.take_restore(self.path)
+                self.assertTrue(taken, said)
+                self.assertEqual(self.read(self.path), ("ok", [("new-yyyyy", 50)]))
+                self.assertTrue(os.path.exists(self.path + hub.REPLACED_SUFFIX), "the old records are gone")
+                self.assertEqual(self.read(self.path + hub.REPLACED_SUFFIX), ("ok", [("old-yyyyy", 3)]))
+                self.assertIn("; the records it replaced are in pilot.db.replaced", said)
+
+    def test_no_later_replacement_writes_over_records_that_were_kept_in_doubt(self):
+        """The records that a start kept because it could not read the marker can be the owner's only copy of that work,
+        and nobody was told to save them. So each later replacement leaves them where they are and has a name of its
+        own, which the next one that the owner asked for takes, as before. A copy whose marker says that nobody asked to
+        keep the old records removes only those."""
+        for order in (((None, ""), (True, "-2"), (True, "-2"), (None, "-3"), (False, None), (True, "-2"), (None, "-4")),
+                      ((True, ""), (None, "-2"), (True, ""), (None, "-3"), (True, ""))):
+            for name in os.listdir(self.tmp.name):
+                os.remove(os.path.join(self.tmp.name, name))
+            self.records(self.path, "work-0", 1)
+            there = {}
+            for n, (keep, name) in enumerate(order, 1):
+                with self.subTest(order=order, n=n, keep=keep):
+                    self.stage(f"work-{n}")
+                    marker = Path(self.path + hub.RESTORE_SUFFIX + ".json")
+                    marker.write_text("{" if keep is None else json.dumps({"fleet_id": "f", "keep_replaced": keep}))
+                    taken, said = hub.take_restore(self.path)
+                    self.assertTrue(taken, said)
+                    if name is not None:
+                        aged = f"pilot.db.replaced{name}"
+                        there[aged] = f"work-{n - 1}"
+                        self.assertTrue(said.endswith(f"; the records it replaced are in {aged}"), said)
+                    held = self.sets()
+                    self.assertEqual(held.pop("pilot.db"), (f"work-{n}", 50))
+                    self.assertEqual({at: what and what[0] for at, what in held.items()}, there)
+
+    def sets(self):
+        """What each file of records here holds, with the files beside it: (its word, its rows), or None for one that is
+        not whole. Read in a folder of its own, because a read takes a journal back."""
+        held = {}
+        with tempfile.TemporaryDirectory() as folder:
+            shutil.copytree(self.tmp.name, folder, dirs_exist_ok=True)
+            for name in sorted(os.listdir(folder)):
+                if not name.endswith((".json", ".lock", *hub.SQLITE_SIDE)):
+                    held[name] = None
+                    with contextlib.suppress(sqlite3.Error), \
+                            contextlib.closing(sqlite3.connect(os.path.join(folder, name))) as c:
+                        if c.execute("PRAGMA integrity_check").fetchall() == [("ok",)]:
+                            held[name] = c.execute("SELECT substr(x, 1, instr(x, '-y') - 1), count(*) FROM t GROUP BY "
+                                                   "1").fetchone()
+        return held
+
+    def test_one_failed_look_at_the_records_loses_none_of_them(self):
+        """The disk fails one look of a start at the hub's own records, each look in turn. That start or the next one
+        has the copy in their place, and they are kept. The bug: a look that failed said that there are no records, so
+        the copy took their place and nobody kept them."""
+        for keep in (True, None):
+            nth, looks = 0, 0
+            while looks >= nth:
+                nth, looks = nth + 1, 0
+                for name in os.listdir(self.tmp.name):
+                    os.remove(os.path.join(self.tmp.name, name))
+                self.records(self.path, "old", 3)
+                self.stage("new")
+                Path(self.path + hub.RESTORE_SUFFIX + ".json").write_text(
+                    json.dumps({"fleet_id": "fleet-new", "keep_replaced": keep}))
+
+                def fails(real):
+                    def look(at, *args, **how):
+                        nonlocal looks
+                        looks += at == self.path
+                        if at == self.path and looks == nth:
+                            raise OSError(errno.EIO, "Input/output error")
+                        return real(at, *args, **how)
+                    return look
+                with self.subTest(keep=keep, nth=nth):
+                    taken = False
+                    with patch.object(hub.os, "stat", fails(os.stat)), patch.object(hub.os, "lstat", fails(os.lstat)), \
+                            contextlib.suppress(OSError):
+                        taken = hub.take_restore(self.path)[0]
+                    if not taken:
+                        self.assertEqual(self.sets()["pilot.db"], ("old", 3))
+                        self.assertTrue(hub.take_restore(self.path)[0])
+                    held = self.sets()
+                    self.assertEqual((held.pop("pilot.db"), *held.values()), (("new", 50), ("old", 3)))
+            self.assertGreater(nth, 1, "no look failed: the test proves nothing")
+
+    def test_a_copy_that_a_person_takes_away_before_its_check_is_no_empty_file(self):
+        """A person moves a waiting copy with its journal to another folder, and the copy goes after the look of a start
+        and before that start opens it. The start finds no copy, makes no file under its name and leaves the journal,
+        with which the moved copy is whole. The bug: SQLite made an empty database there and removed the journal beside
+        it, and the moved copy was damaged."""
+        staged, to = self.half_a_move()
+        before, connect = self.files(), sqlite3.connect
+        del before[os.path.basename(staged)]
+
+        def person(path, *args, **how):
+            if opens(path, staged) and os.path.exists(staged):
+                os.replace(staged, to)
+            return connect(path, *args, **how)
+        with patch.object(hub.sqlite3, "connect", person):
+            self.assertEqual(hub.take_restore(self.path), (False, None))
+        self.assertTrue(os.path.exists(to), "nobody moved the copy: the test proves nothing")
+        self.assertTrue(self.files() == before, sorted(self.files()))
+        self.rest_of_the_move(staged, to)
+
+    def replacement(self, keep, shut):
+        """The hub's own records, with a journal and closed to SQLite (`shut`: records_shut) or not, and a copy that
+        waits with this machine's own records and a marker that says `keep`, or one that says nothing."""
+        for name in os.listdir(self.tmp.name):
+            os.remove(os.path.join(self.tmp.name, name))
+        self.records(self.path, "old", 4000 if shut else 3)
+        if shut:
+            subprocess.run([sys.executable, "-I", "-c", CRASH, self.path], check=True)
+            self.assertTrue(os.path.getsize(self.path + "-journal"), "no journal: the test proves nothing")
+        self.stage("new")
+        Path(self.path + hub.RESTORE_SUFFIX + ".json").write_text(
+            "{" if keep is None else json.dumps({"fleet_id": "fleet-new", "keep_replaced": keep}))
+        Path(self.path + hub.OWN_SUFFIX).write_text('{"id": "mine"}')
+        return "old", 4000 if shut else 3
+
+    def records_shut(self, shut=True):
+        """SQLite says that the hub's own records are damaged, so no look at them ends, and a journal beside them
+        stays. (A start waits for a disk that does not give them now: test_private_restore_own_sources.)"""
+        real = sqlite3.connect
+
+        def connect(path, *args, **how):
+            if shut and opens(path, self.path):
+                raise sqlite3.DatabaseError("database disk image is malformed")
+            return real(path, *args, **how)
+        return patch.object(hub.sqlite3, "connect", connect)
+
+    def test_a_copy_that_goes_away_after_its_check_leaves_the_old_records_as_they_were(self):
+        """The check of a waiting copy passed, and right before the start moves it into place a person takes it to
+        another folder, or the disk refuses the move. The old records have their own name then, whole, with nothing
+        beside them that was not there, whatever the owner asked about them. So has this machine's own list, for the
+        next start. The bug: a start that was not to keep the old records removed them first, and the hub had none."""
+        folder, replace, staged = tempfile.TemporaryDirectory(), os.replace, self.path + hub.RESTORE_SUFFIX
+        self.addCleanup(folder.cleanup)
+        to = os.path.join(folder.name, "copy.db")
+        for keep, shut, links, person in itertools.product((False, True, None), *[(False, True)] * 3):
+            with self.subTest(keep=keep, shut=shut, links=links, person=person):
+                old = self.replacement(keep, shut)
+
+                def goes(source, name):
+                    if (source, name) == (staged, self.path):
+                        if not person:
+                            raise OSError(errno.EIO, "Input/output error")
+                        replace(staged, to)
+                    return replace(source, name)
+                before, ended = self.files(), None
+                del before[os.path.basename(staged)]        # the start took its own rows off it
+                with patch.object(hub.os, "replace", goes), self.records_shut(shut), \
+                        contextlib.nullcontext() if links else self.no_links():
+                    try:
+                        self.assertEqual(hub.take_restore(self.path), (False, None))
+                    except OSError as e:
+                        ended = e
+                after = self.files()
+                self.assertEqual(after.pop(os.path.basename(staged), None) is None, person)
+                self.assertEqual(sorted(after), sorted(before))
+                self.assertTrue(after == before, "a file has other bytes")
+                self.assertEqual(ended and ended.errno, None if person else errno.EIO)
+                self.assertEqual(self.sets()["pilot.db"], old)
+                if person:
+                    self.assertEqual(self.read(to), ("ok", [("new-yyyyy", 50)]))
+                else:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertTrue(hub.take_restore(self.path)[0])
+                    self.assertEqual(self.read(self.path), ("ok", [("new-yyyyy", 50)]))
+
+    def test_records_that_a_restore_unpacks_are_never_read_as_its_small_file(self):
+        """Both have one name in turn, and records can have several GiB: a look at them ends at their first bytes."""
+        self.records(self.path + hub.RESTORE_SUFFIX + ".part", "unpacked", 1)
+        with patch.object(hub.json, "loads", side_effect=AssertionError("the hub reads all of the records")):
+            self.assertIsNone(hub.restore_published(self.path))
+
+    def test_the_old_records_stay_when_another_file_took_their_name(self):
+        """The old records had to move, with their journal or on a disk that knows no second names. A person puts a file
+        under their name before the copy comes, and the disk refuses the copy's move. The old records stay whole under
+        the name that they have, and the person's file too. So does this machine's own list where nobody can read it.
+        The bug: that name was removed as their second one."""
+        replace, staged, own = os.replace, self.path + hub.RESTORE_SUFFIX, Path(self.path + hub.OWN_SUFFIX)
+        for keep, shut in ((True, False), (True, True), (False, True), (None, True)):
+            with self.subTest(keep=keep, shut=shut):
+                old = self.replacement(keep, shut)
+                own.write_bytes(b"{")
+
+                def refuses(source, name):
+                    if (source, name) == (staged, self.path):
+                        self.assertFalse(os.path.exists(self.path))
+                        Path(self.path).write_bytes(b"a file of a person")
+                        raise OSError(errno.EIO, "Input/output error")
+                    return replace(source, name)
+                with patch.object(hub.os, "replace", refuses), self.records_shut(shut), self.no_links(), \
+                        self.assertRaises(OSError):
+                    hub.take_restore(self.path)
+                self.assertEqual(Path(self.path).read_bytes(), b"a file of a person")
+                self.assertEqual(self.sets().get("pilot.db.replaced"), old)
+                self.assertEqual(os.path.exists(self.path + ".replaced.json"), keep is None)    # they are in doubt
+                self.assertEqual(own.read_bytes(), b"{")
+
+    def test_a_stop_or_a_fault_at_any_step_of_a_replacement_loses_no_records(self):
+        """The start puts the waiting copy in the place of the old records, and in front of each step of that in turn it
+        is stopped, or the disk refuses the step once. The copy is whole somewhere at each such moment, and so are the
+        old records, but for the ones that the owner did not ask to keep once the copy has their place. The next start
+        has the copy. Records that an earlier start kept in doubt stay as they are."""
+        aged, steps = self.path + hub.REPLACED_SUFFIX, 0
+        for keep, shut, links, fault in itertools.product((False, True, None), (False, True), (False, True),
+                                                          (Stopped, OSError(errno.EIO, "Input/output error"))):
+            step, calls = 0, [None]
+            while len(calls) >= step:
+                step, calls = step + 1, []
+                old = self.replacement(keep, shut)
+                self.records(aged, "older", 2)
+                Path(aged + ".json").touch()
+                with self.subTest(keep=keep, shut=shut, links=links, fault=fault, step=step, calls=calls):
+                    with self.records_shut(shut), contextlib.nullcontext() if links else self.no_links(), \
+                            self.steps(calls, step, fault), start_sleeps(lambda seconds: None), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        with contextlib.suppress(Stopped, OSError):
+                            hub.take_restore(self.path)
+                    steps += len(calls) >= step
+                    held = self.sets()
+                    self.assertIn(("new", 50), held.values())
+                    if keep is not False or held.get("pilot.db") != ("new", 50):
+                        self.assertIn(old, held.values())
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        hub.take_restore(self.path)
+                    held = self.sets()
+                    self.assertEqual((held.pop("pilot.db"), held.pop("pilot.db.replaced")), (("new", 50), ("older", 2)))
+                    if keep is not False:
+                        self.assertIn(old, held.values())
+                    self.assertLessEqual({at for at in held if "replaced" not in at}, set())
+        self.assertGreater(steps, 60)
+
+    def test_what_a_person_leaves_of_a_copy_that_goes_aside_is_named_at_each_start(self):
+        """A start moves a copy with a journal aside, and a person takes the copy to another folder at that moment,
+        alone or with its files. No byte of the journal goes, and what the start gave another name before that has its
+        line at each start. The bug: a journal with no copy, which no line named."""
+        for whole, links in itertools.product((False, True), repeat=2):
+            with self.subTest(whole=whole, links=links):
+                for name in os.listdir(self.tmp.name):
+                    os.remove(os.path.join(self.tmp.name, name))
+                staged, to = self.half_a_move()
+                journal, replace = Path(staged + "-journal").read_bytes(), os.replace
+
+                def person(source, name):
+                    if source == staged:
+                        for side in ("", "-journal", ".json")[:3 if whole else 1]:
+                            replace(staged + side, to + side)
+                    return replace(source, name)
+                with self.no_answer(), patch.object(hub.os, "replace", person), \
+                        contextlib.nullcontext() if links else self.no_links():
+                    self.assertEqual(hub.take_restore(self.path), (False, None))
+                aside = {name for name in self.files() if hub.REFUSED_SUFFIX in name}
+                said = hub.refused_said(self.path)
+                if whole or not links:
+                    self.assertEqual(aside, {"pilot.db.restore-refused-journal", "pilot.db.restore-refused.json"})
+                    self.assertTrue(Path(self.path + ".restore-refused-journal").read_bytes() == journal)
+                    self.assertEqual(said, ["a copy of a fleet that is gone left files that it can need to be whole: "
+                                            f"{self.path}.restore-refused with -journal, .json after that name. They "
+                                            "stay until a person removes them."])
+                else:
+                    self.assertEqual((aside, said), (set(), []))    # both are still under their own names
+                if whole:
+                    self.assertEqual(self.read(to), ("ok", [("first-yyy", 4000)]))
+                else:
+                    self.rest_of_the_move(staged, to)
 
     def test_a_journal_of_the_old_records_is_not_played_back_into_the_copy(self):
         """Left beside the copy, SQLite played the old journal into it at the first read: "database disk image is

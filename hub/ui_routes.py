@@ -2377,7 +2377,7 @@ class UiRoutes:
                 # kit_flying) refuses its commit (KIT_BUSY_RESTORE) or makes it skip its pass to the next tick, so
                 # it writes nothing of the fleet's files until the copy's files are staged, and the copy goes over
                 # nothing. No path holds LOCK and then waits for KIT, so this waits for nobody in turn.
-                part, reply = CFG["db_path"] + RESTORE_SUFFIX + ".part", None
+                reply = None
                 try:
                     # The look of step (c) goes first, waited for outside KIT and LOCK (the validator's CH-S14), for up
                     # to CODE_RESTORE_LOOK seconds: a look holds CODE_KEYED_LOOK and may wait for LOCK, and no holder of
@@ -2391,7 +2391,7 @@ class UiRoutes:
                                 FLIGHT["thread"], FLIGHT["restore"] = threading.get_ident(), True
                             try:
                                 try:
-                                    bundle = read_bundle(path, part)
+                                    bundle = bundle_unpacked(path, CFG["db_path"])
                                 except Refusal as e:
                                     reply = (e.status, refusal_body(e))
                                 if reply is None:
@@ -2430,8 +2430,7 @@ class UiRoutes:
                                 with LOCK:
                                     FLIGHT["thread"], FLIGHT["restore"] = None, False
                 finally:
-                    with contextlib.suppress(FileNotFoundError):    # staged: it has its name, and this finds none
-                        os.remove(part)
+                    part_gone(CFG["db_path"])       # staged: it has its name, and this finds none
             finally:
                 shutil.rmtree(folder, ignore_errors=True)
         return self.json(*reply)

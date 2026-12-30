@@ -356,7 +356,7 @@ class Shared(HubService, Servers):
         server service and the manager's agent key are other files than those records name: until 15 November 2026
         the hub then refused its own server's service (no reading, no job) and its manager, until root ran the
         installer again. The hub reads its own server's records before the copy takes their place
-        (own_server_records), and the start that took the copy puts them back (keep_own_server_records)."""
+        (own_server_records), and the start that takes the copy puts them into it (keep_own_server_records)."""
         self.hub_reads()
         ours = {"server": hub.q1("SELECT sha256 FROM server_keys WHERE server='hub'")["sha256"],
                 "manager": hub.agent_key("manager")["sha256"]}
@@ -364,12 +364,18 @@ class Shared(HubService, Servers):
         copy["agents"]["scout"] = {"role": "worker", "runtime": "codex", "machine": "hub", "can": ["shell"]}
         own = hub.own_server_records(copy)
         self.assertEqual((own["machine"], own["server"]["sha256"], list(own["agents"])), ("hub", ours["server"], ["manager"]))
+        self.assertEqual(own["here"], ["manager"])
         self.assertEqual((own["first_store"], own["vault_reset"]), (None, []))
         self.assertEqual(own["agents"]["manager"]["sha256"], ours["manager"])
         self.assertEqual(own, json.loads(json.dumps(own)))      # it goes into the file beside the staged records
 
+        def keeps(own):
+            """What that start does with the copy, here in the records that run."""
+            with hub.transaction():
+                return hub.keep_own_server_records(hub.DB, own)
+
         def the_copys_records():
-            """What the start finds after take_restore: each row as the hub that is gone had it."""
+            """What the start finds in the copy: each row as the hub that is gone had it."""
             hub.q("DELETE FROM server_keys")
             hub.q("DELETE FROM agent_keys")
             hub.q("INSERT INTO server_keys(server,sha256,created) VALUES('hub',?,1)", (sha("the old server's key"),))
@@ -382,9 +388,8 @@ class Shared(HubService, Servers):
                   "VALUES(?,?,'chat','the-copy',1)", (sha("a session of the old manager"), "manager"))
         self.write_team(copy)
         the_copys_records()
-        said = hub.keep_own_server_records(own)
-        self.assertEqual(said, "after the copy, the server service of hub is this machine's own again; manager on hub "
-                               "has the agent key of this machine again")
+        self.assertEqual(keeps(own), ["the server service of hub is this machine's own again",
+                                      "manager on hub has the agent key of this machine again"])
         self.assertEqual(hub.q1("SELECT sha256 FROM server_keys WHERE server='hub'")["sha256"], ours["server"])
         # the reading is this machine's own again, with what its service can do: never that of a machine that is gone
         self.assertEqual(dict(hub.q1("SELECT data, reported FROM server_status WHERE server='hub'")), own["reading"])
@@ -399,19 +404,19 @@ class Shared(HubService, Servers):
         hub_ = self.servers()[1]["hub"]
         self.assertEqual((hub_["joined"], hub_["available"], hub_["why"]), (True, True, []))
         # the copy on the machine that it came from: the rows are the same, and nothing changes, the reading too
-        self.assertIsNone(hub.keep_own_server_records(own))
+        self.assertEqual(keeps(own), [])
         self.assertIsNotNone(hub.q1("SELECT 1 FROM server_status WHERE server='hub'"))
         # a hub with no server service of its own takes a copy whose hub had one: that record and its reading go
         the_copys_records()
-        self.assertEqual(hub.keep_own_server_records({"machine": "hub", "server": None, "reading": None, "agents": {},
-                                                      "first_store": None, "vault_reset": []}),
-                         "after the copy, the copy's record of a server service of hub went: this machine has none")
+        self.assertEqual(keeps({"machine": "hub", "server": None, "reading": None, "agents": {}, "first_store": None,
+                                "vault_reset": []}),
+                         ["the copy's record of a server service of hub went: this machine has none"])
         self.assertIsNone(hub.q1("SELECT 1 FROM server_keys WHERE server='hub'"))
         self.assertIsNone(hub.q1("SELECT 1 FROM server_status WHERE server='hub'"))
         self.assertEqual(hub.agent_key("manager")["sha256"], sha("the old key of manager"))
         # a copy that a hub from before this rule staged names nothing, and its records stay as they are
         the_copys_records()
-        self.assertIsNone(hub.keep_own_server_records(None))
+        self.assertEqual(keeps({}), [])
         self.assertEqual(hub.q1("SELECT sha256 FROM server_keys WHERE server='hub'")["sha256"],
                          sha("the old server's key"))
 

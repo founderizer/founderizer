@@ -3565,7 +3565,9 @@ def kept_staged(db_path, copy_logins, t0):
     next start (kept_restored, which makes it the kept file or joins it to that file): (this hub's catalog now ∪ the
     kept list ∪ a list that an earlier restore staged) − the copy's catalog, each secret of the catalog with its pool as
     it stands now (kept_entry), also when an older entry names it, whose record of the pool is older than the owner's
-    last change. An entry keeps the oldest time that it was kept. A hub with no catalog and no
+    last change. An entry keeps the oldest time that it was kept. A secret of one of the two lists that the copy's
+    catalog holds stays here too, with "in_copy", until the start sees it in the catalog: when this restore stops, that
+    start can take the copy that waited before it, whose catalog need not hold that secret. A hub with no catalog and no
     list (a new server) writes nothing. A kept list that cannot be trusted, or a write that fails, refuses the restore
     (503), before the records have their name. Returns the number of entries written, or None."""
     if not db_path:
@@ -3584,6 +3586,7 @@ def kept_staged(db_path, copy_logins, t0):
         if kept is None or staged is None:
             raise Refusal(503, "the hub cannot read its list of kept secrets, so it restores no copy until it can")
         out = kept_joined(kept, staged)
+        listed = set(out)
         for ref, entry in sorted(logins().items()):
             if isinstance(ref, str) and BWS_REF.fullmatch(ref) and isinstance(entry, dict):
                 # a secret of the catalog takes its pool as it stands now, never an older entry's record (Sam's B-1)
@@ -3591,7 +3594,11 @@ def kept_staged(db_path, copy_logins, t0):
                 old = out.get(ref.lower())
                 out[ref.lower()] = dict(fresh, at=min(old["at"], t0)) if old else fresh
         copy = {ref.lower() for ref in (copy_logins or {}) if isinstance(ref, str)}
-        entries = [entry for ref, entry in sorted(out.items()) if ref not in copy]
+        for ref, entry in out.items():
+            entry.pop("in_copy", None)      # of an earlier copy
+            if ref in copy:
+                entry["in_copy"] = True
+        entries = [entry for ref, entry in sorted(out.items()) if ref not in copy or ref in listed]
         if not entries and not kept and not os.path.lexists(path) and not os.path.lexists(path + ".staged"):
             return None
         kept_write(path + ".staged", entries)
@@ -3600,8 +3607,8 @@ def kept_staged(db_path, copy_logins, t0):
 
 def kept_restored(db_path, taken):
     """At the start, after take_restore: a restore's staged list of kept secrets (kept_staged) becomes this server's
-    kept file when the start took the records: it already holds the kept file's entries, less the ones that the copy
-    brought back, so it replaces the file. When the start did not take them, the list joins the kept file instead (a
+    kept file when the start took the records: it already holds the kept file's entries, so it replaces the file, less
+    the ones that the copy brought back ("in_copy"). When the start did not take them, the list joins the kept file (a
     union; an entry keeps the oldest time, and the record of its pool from the list, which is the newer one), because
     the restore can have committed the copy's team.json before a later step refused it, and then the list is all that
     keeps the newer secrets out of removal. An entry whose secret the catalog (the start's team.json) still holds does
@@ -3617,6 +3624,11 @@ def kept_restored(db_path, taken):
         return None
     try:
         if taken:
+            with KEPT_LOCK, contextlib.suppress(Refusal):       # where this does not go, kept_shown leaves them out
+                waiting, catalog = kept_file_entries(staged), {ref.lower() for ref in logins() if isinstance(ref, str)}
+                left = [e for e in waiting or [] if not (e.get("in_copy") and e["login"].lower() in catalog)]
+                if waiting and left != waiting:
+                    kept_write(staged, left)
             os.replace(staged, path)
             return "the restore's list of kept secrets is this server's now"
         with KEPT_LOCK:

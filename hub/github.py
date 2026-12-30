@@ -271,6 +271,7 @@ def github_permissions(access, held):
 # an older release made after a rollback comes after the mark, so the next fill finds it. Naming an agent too many is
 # safe here and one too few is not, so each doubt adds an agent, or gives no answer (None).
 REPO_WRITERS_MARK = "repo_writers_mark"     # kv: {"commit": id, or null for nothing read yet, "db": the records' db_id}
+REPO_WRITERS_NONE = json.dumps({"commit": None, "db": None})        # its value of no records, which proves nothing
 REPO_WRITERS_RENAME = re.compile(r"Owner renamed agent (\S+) to (\S+)")      # rename_agent's own commit
 REPO_WRITERS_BATCH = 200                    # versions of team.json that one git process reads: about 10 MB
 
@@ -386,11 +387,13 @@ def repo_writers_fill():
     raise WritersUnread("another fill of the record moved its mark each time")
 
 
-def repo_writers_mark(held):
+def repo_writers_mark(held, kv=None):
     """The commit of the mark `held`, None when nothing is read yet; WritersUnread for a mark that proves nothing: of
-    other records than these (a restored copy, whose later history may be on another server), or damaged."""
+    other records than these (a restored copy, whose later history may be on another server), or damaged. `kv` reads
+    a key of the records: kv_get, or the reader of a copy that no hub runs on yet (copy_begins)."""
+    kv = kv or kv_get
     if held is None:
-        if kv_get("restored_at"):
+        if kv("restored_at"):
             raise WritersUnread("these records came from a copy, and nothing shows that the history of before it is here")
         return None
     try:
@@ -400,45 +403,9 @@ def repo_writers_mark(held):
         raise WritersUnread("the mark of the record is damaged") from None
     if commit is not None and not (isinstance(commit, str) and COMMIT_ID.fullmatch(commit)):
         raise WritersUnread("the mark of the record is damaged")
-    if db != kv_get("db_id"):
+    if db != kv("db_id"):
         raise WritersUnread("these records are a restored copy, and nothing shows that the later history is here")
     return commit
-
-
-def repo_writers_db_of(db_path):
-    """The db_id of the records at `db_path` before take_restore can replace them (main), or None; also None for a copy
-    whose start stopped (repo_writers_half_restored): its id is that of the server it came from."""
-    if not os.path.isfile(db_path) or os.path.exists(db_path + OWN_TAKEN):
-        return None
-    try:
-        with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(db_path)}?mode=ro", uri=True)) as db:
-            row = db.execute("SELECT v FROM kv WHERE k='db_id'").fetchone()
-    except sqlite3.Error:
-        return None
-    return row[0] if row else None
-
-
-def repo_writers_restored(replaced, generation):
-    """main, after a restore and before the records take their new db_id `generation`. A copy of the very records that
-    it replaced (`replaced`, their db_id) is back on the server that wrote the later history, so its mark holds on
-    under the new id and the next fill reads what the copy lacks. Every other copy keeps the mark of its old id, which
-    proves nothing here (repo_writers_mark). It raises nothing: without it the answer is None."""
-    try:
-        if replaced and replaced == kv_get("db_id"):
-            commit = repo_writers_mark(kv_get(REPO_WRITERS_MARK))
-            kv_set(REPO_WRITERS_MARK, json.dumps({"commit": commit, "db": generation}))
-    except WritersUnread:
-        pass
-    except Exception:
-        print_fault()
-
-
-def repo_writers_half_restored(db_path):
-    """main, at a start that took no copy, before restored_own: the file OWN_TAKEN is still there when the start that
-    took a copy stopped, perhaps before the records got their new db_id and restored_at. Then the mark, or its absence,
-    is the copy's and looks like this server's own, so a mark of no records takes its place: the answer is None."""
-    if os.path.exists(db_path + OWN_TAKEN):
-        kv_set(REPO_WRITERS_MARK, json.dumps({"commit": None, "db": None}))
 
 
 def repo_writers_past(mark, head):

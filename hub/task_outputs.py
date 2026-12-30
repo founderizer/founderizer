@@ -1450,8 +1450,9 @@ def work_was_hard(t):
 # its own beside the blobs (BLOB_KEY_FILE), sealed as the hub's other sealed files are (sealed_write: the central
 # vault's key while the hub holds it, else the hub's own key file) and moved with them (sealed_hub_files). A blob is
 # written to a temporary file, synced and renamed onto its name: two writes of the same bytes at once each leave the
-# whole blob, and no reader reads a part. The rows of owner_knowledge and task_output_files name the blobs; a blob that
-# no row names goes (blob_sweep, blob_drop).
+# whole blob, and no reader reads a part. The rows of owner_knowledge and task_output_files name the blobs, and so does
+# the list of each restore whose copy a start can still take (texts_listed); a blob that none names goes (blob_sweep,
+# blob_drop).
 BLOB_DIR = os.path.expanduser("~/.fleet/blobs")
 BLOB_SHA = re.compile(r"[0-9a-f]{64}")          # a blob's name: the SHA-256 of its plain bytes, in lower case hex
 BLOB_MAX = 24 * 1024 * 1024                     # bytes of one blob: the most that one delivery sends (OUTPUTS_TOTAL_MAX)
@@ -1483,6 +1484,7 @@ BLOB_SWEEP_AFTER = 3600         # seconds after its write before the sweep takes
 # that no row names, and the one guess that a send did not find "missing" was that file's text (the R15 readers'
 # round 2: A's finding 2, B's B2-1).
 BLOB_HELD_LIFE = BLOB_SWEEP_AFTER // 2
+RESTORE_TEXTS = re.compile(r"\.restore-[0-9a-f]{32}\.json")     # in blob_dir: the list of one restore (texts_list)
 
 
 def blob_dir():
@@ -1807,16 +1809,74 @@ def blob_named(sha):
                          "WHERE sha256=? LIMIT 1", (sha, sha)))
 
 
-def blob_drop(shas):
-    """Remove the blobs of `shas` that no row names, no copy reads and no helper sent in the last BLOB_HELD_LIFE
-    seconds: the text of an owner's knowledge file that was changed or deleted goes at once, and is not kept on the
-    hub's disk for an hour. A blob that a helper sent stays until a send of its task's folder can no longer name it
-    (blob_held), so that the send's answer says nothing of the owner's change (BLOB_HELD_LIFE); the sweep takes it
-    later. Each one is looked at again under LOCK and BLOB_LOCK (its pin and its rows, in that order of the locks, as
-    every reader of the records takes LOCK), so that a write that pinned it before it named it keeps it. Never
-    raises."""
+def texts_list(rid):
+    """The file in the store's folder that names the texts of the owner's knowledge files of the copy that the restore
+    `rid` staged (texts_listed). It lies with the texts and not with the copy, because a person can move the copy away
+    and bring it back, and no row names its texts before a start takes it. A ValueError for what is no restore's id."""
+    return os.path.join(blob_dir(), f".restore-{uuid.UUID(rid).hex}.json")
+
+
+def texts_in(path):
+    """The blobs that the list at `path` names, also one beside the records (OWNER_RESTORED); of a damaged list, those
+    that are still whole in it."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return set(BLOB_SHA.findall(f.read()))
+
+
+@contextlib.contextmanager
+def texts_listed(rid, texts, copy):
+    """The block stages the copy of the restore `rid` (bundle_staged): it stores `texts`, gives the copy the name
+    `copy`, and its last step publishes it. The list of the texts is whole on the disk before the first of them, so no
+    owner's edit and no sweep takes one (blobs_waiting). When the block raises, nobody was told of the copy: it goes,
+    and then its list. Where the disk keeps the copy, or the process stops, both stay (unpublished_aside)."""
+    path = texts_list(rid)
     try:
-        for sha in set(shas) - blobs_named():
+        if texts:
+            written_whole(path, sorted({hashlib.sha256(text).hexdigest() for text in texts}))
+            if os.geteuid() == 0:       # root runs restore_by_hand, and the hub reads the list at each sweep
+                os.chown(path, os.stat(blob_dir()).st_uid, -1)
+        yield
+    except Exception:
+        with contextlib.suppress(OSError):
+            for left in (copy, path):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(left)
+        raise
+
+
+def texts_taken():
+    """At each start, after owner_restored: the list of the copy that the running records came from (waiting_taken) goes
+    when a row names each of its texts. Else it stays: the start that took the copy stopped before it wrote the rows,
+    or could not read a text."""
+    with contextlib.suppress(OSError, ValueError):      # no such list, or records that no restore brought
+        path = texts_list(str(kv_get("restore_own")))
+        if texts_in(path) <= blobs_named():
+            os.remove(path)
+
+
+def blobs_waiting():
+    """The set of the blobs of the owner's knowledge files of each copy of a fleet that a start can still take, also of
+    one that a person moved away or that went aside: no row names them before that start. A restore lists them in the
+    store's folder (texts_listed); an older hub's list is only beside the records (owner_restored). An OSError where the
+    disk does not say it."""
+    folder, waiting = blob_dir(), set()
+    lists = [os.path.join(folder, name) for name in os.listdir(folder) if RESTORE_TEXTS.fullmatch(name)]
+    for path in lists + ([CFG["db_path"] + OWNER_RESTORED] if CFG.get("db_path") else []):
+        with contextlib.suppress(FileNotFoundError):    # it went in this moment, or no copy waits
+            waiting |= texts_in(path)
+    return waiting
+
+
+def blob_drop(shas):
+    """Remove the blobs of `shas` that no row and no copy of a fleet that waits (blobs_waiting) names, no copy reads and
+    no helper sent in the last BLOB_HELD_LIFE seconds: the text of an owner's knowledge file that was changed or deleted
+    goes at once, and is not kept on the hub's disk for an hour. A blob that a helper sent stays until a send of its
+    task's folder can no longer name it (blob_held), so that the send's answer says nothing of the owner's change
+    (BLOB_HELD_LIFE); the sweep takes it later. Each one is looked at again under LOCK and BLOB_LOCK (its pin and its
+    rows, in that order of the locks, as every reader of the records takes LOCK), so that a write that pinned it before
+    it named it keeps it. Never raises."""
+    try:
+        for sha in set(shas) - blobs_named() - blobs_waiting():
             with LOCK, BLOB_LOCK:
                 if BLOB_PINS.get(sha) or blob_held_now(sha) or blob_named(sha):
                     continue
@@ -1827,13 +1887,14 @@ def blob_drop(shas):
 
 
 def blob_sweep(t0):
-    """On the tick, once in BLOB_SWEEP_EVERY: each blob that no row names and no copy reads, and each temporary file
-    of a write that a stop cut off, once BLOB_SWEEP_AFTER has passed since its write: a helper sends a folder's blobs
-    before the send that names them. The log says how many, never which."""
+    """On the tick, once in BLOB_SWEEP_EVERY: each blob that no row and no copy of a fleet that waits (blobs_waiting)
+    names and no copy reads, and each temporary file of a write that a stop cut off, once BLOB_SWEEP_AFTER has passed
+    since its write: a helper sends a folder's blobs before the send that names them. The log says how many, never
+    which."""
     if t0 - float(kv_get("blob_sweep_at") or 0) < BLOB_SWEEP_EVERY:
         return
     kv_set("blob_sweep_at", t0)
-    root, named, gone = blob_dir(), blobs_named(), 0
+    root, named, gone = blob_dir(), blobs_named() | blobs_waiting(), 0
     for prefix in sorted(os.listdir(root)):
         folder = os.path.join(root, prefix)
         if not re.fullmatch(r"[0-9a-f]{2}", prefix) or os.path.islink(folder) or not os.path.isdir(folder):

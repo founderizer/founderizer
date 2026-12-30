@@ -2666,8 +2666,8 @@ class CentralRestore(WithCentral, Restore):
         self.the_copy_s_catalog_and_the_newer_value_stand()
 
     def test_a_stop_just_after_the_copy_took_its_place_removes_nothing(self):
-        """The hub stops when the copy's records have taken their place and before they have a generation of their
-        own. The next start finds no copy that waits, so the records keep the generation of the copy's time."""
+        """The hub stops when the copy's records have taken their place. They came with a generation of their own, and
+        the next start goes on with it."""
         _fleet, data = self.older_copy()
         self.new_machine()
         code, said = self.send(data)
@@ -2675,9 +2675,34 @@ class CentralRestore(WithCentral, Restore):
         hub.DB.close()
         self.assertTrue(hub.take_restore(self.path)[0])     # and the stop
         self.connect()
+        taken = hub.kv_get("db_id"), hub.kv_get("restored_at")
+        self.assertNotIn(taken[0], ("test-generation", None))
+        self.assertIsNotNone(taken[1])
+        self.real_start()
+        self.assertEqual((hub.kv_get("db_id"), hub.kv_get("restored_at")), taken)
+        self.the_copy_s_catalog_and_the_newer_value_stand()
+
+    def test_a_stop_of_an_earlier_version_just_after_the_copy_took_its_place_removes_nothing(self):
+        """An earlier version moved the copy first and gave it a generation of its own after that. Where it stopped
+        between the two and left no file of this machine's own records (own_left), this version finds no copy that waits
+        and nothing beside the records, so they keep the generation of the copy's time."""
+        _fleet, data = self.older_copy()
+        self.new_machine()
+        code, said = self.send(data)
+        self.assertEqual(code, 200, said)
+        hub.DB.close()
+        staged = self.path + hub.RESTORE_SUFFIX
+        with contextlib.closing(sqlite3.connect(staged)) as copy:       # what that version did to it
+            copy.execute("PRAGMA journal_mode=DELETE")
+            copy.execute("DELETE FROM kv WHERE k=?", (hub.CATALOG_HAD,))
+            copy.commit()
+        for side in hub.SQLITE_SIDE:
+            Path(self.path + side).unlink(missing_ok=True)
+        os.replace(staged, self.path)
+        os.remove(self.path + hub.OWN_SUFFIX)
+        self.connect()
         self.real_start()
         self.assertEqual((hub.kv_get("db_id"), hub.kv_get("restored_at")), ("test-generation", None))
-        self.vault.fleet = hub.fleet_id()
         self.the_copy_s_catalog_and_the_newer_value_stand()
 
     def test_a_hub_set_up_again_over_its_own_records_removes_nothing(self):

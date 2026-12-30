@@ -955,6 +955,7 @@ def settle_owner_knowledge(start=True, restored=False):
     try:
         if start:
             owner_restored(restored)
+            texts_taken()
     except Exception:
         print_fault()
     if start:

@@ -1,9 +1,9 @@
 # hub/releases_sync.py, a part of the hub package: hub/__init__.py runs the parts in the order of PARTS, each in the one
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds the owner signs a
-# machine in; the release channel (releases, entitlement, the restart in place).
+# machine in; the owner's System status; the release channel (releases, entitlement, the restart in place).
 
-import contextlib, diagnostics, errno, hashlib, json, lifecycle, os, re, refusal_words, releases, shlex, shutil, signal
-import socket, sqlite3, stat, subprocess, sys, threading, time, unicodedata, urllib.error, urllib.parse
+import contextlib, diagnostics, errno, hashlib, json, lifecycle, os, platform, re, refusal_words, releases, shlex, shutil
+import signal, socket, sqlite3, stat, subprocess, sys, threading, time, unicodedata, urllib.error, urllib.parse
 import urllib.request, zlib
 
 
@@ -1735,6 +1735,352 @@ def machine_rows():
                      "sign_in_shared": sign_in_shared(name),      # whom a change of its account stops too
                      "reported_at": st["reported"] if st else None, "stale": stale})
     return desired, rows
+
+
+# ---------------------------------------------------------------- the owner's System status (GET /ui/health)
+
+def applied_release():
+    """(revision, version) of the release that this hub runs: its newest applied one, the newest done row of its
+    releases records; (None, None) before the first."""
+    row = q1("SELECT revision, version FROM releases WHERE state=? ORDER BY finished DESC, id DESC LIMIT 1",
+             (releases.DONE,))
+    return (row["revision"], row["version"]) if row else (None, None)
+
+
+def start_refused(record, revision, stale, desired, applied):
+    """Whether a machine's last start check (start_check_status) says that the release that this hub runs did not start
+    there: its `record` says `refused` for `applied`, that release's revision (applied_release), and the machine does
+    not run the hub's code (its reported `revision` against `desired`: same_code; a machine that names no revision is
+    not refused, as the owner's words could name no release that it keeps). The one decision of a release that
+    did not start, by release, for the machines page, the servers page and the health page: no update state and no
+    clock. So a refusal shows whatever the update's state (a request after a change of the owner's files puts it at
+    requested or waiting_idle while a turn runs), a record of an older release shows nothing, and so does a machine
+    that is stale, whose last word is no fact of now."""
+    return not stale and isinstance(applied, str) and isinstance(revision, str) and bool(REVISION.match(revision)) and \
+        isinstance(record, dict) and record.get("result") == "refused" and record.get("revision") == applied and \
+        not same_code(revision, desired)
+
+
+def release_named(commit):
+    """The version of the release that `commit` carries in the hub's repository (its release.json), as the owner reads
+    it, else the first 12 characters of the commit."""
+    if isinstance(commit, str) and COMMIT_ID.fullmatch(commit):
+        code, out, _ = git_kit("cat-file", "blob", f"{commit}:{lifecycle.RELEASE_FILE}")
+        version = lifecycle.released(out)[1] if code == 0 else None
+        if isinstance(version, str) and releases.VERSION.fullmatch(version):
+            return version
+    return str(commit or "")[:12]
+
+
+def refused_starts(machines):
+    """{server: the owner's words} of each server where the release that this hub runs did not start (start_refused:
+    a helper's row of machine_rows, `release_refused`, or the reading of its server service), for the health page, in
+    the owner's words of 20 November 2026. Both releases are named from the hub's own records and never from what a
+    machine wrote: the one that did not start by its revision in the releases records, the one that the server keeps
+    by the release that a refusing machine's reported revision carries in the hub's repository (release_named), of the
+    first such machine of that server: its helpers in team.json order, then its service."""
+    revision, version = applied_release()
+    if not revision:
+        return {}
+    kept = {}
+    for m in machines:
+        if m["release_refused"] and m["machine"] and m["machine"] not in kept:
+            kept[m["machine"]] = m["revision"]
+    desired = kit_revision()
+    for name in server_names():
+        reading = server_reading(name, [])          # its service's own reading: no agent stands in for it
+        if name not in kept and reading and \
+                start_refused(reading["start_check"], reading["revision"], reading["stale"], desired, revision):
+            kept[name] = reading["revision"]
+    named = version if isinstance(version, str) and releases.VERSION.fullmatch(version) else revision[:12]
+    return {server: f"{server} keeps release {release_named(commit)}, because release {named} did not start there. "
+                    f"It takes the next release that starts there by itself." for server, commit in kept.items()}
+
+
+# While automatic releases are on, two states of an update that pass by themselves are not said (health_view).
+# Seconds after a release in which a machine that still runs what the release replaced is not said to be behind, as
+# VAULT_SETTLES for a vault: the hub's checkout moves before the release asks the machines (finish_release).
+UPDATE_SETTLES = 900
+# Seconds of silence, after offline_after, in which a helper whose machine updates is not said to be silent: its own
+# restart ends the silence, which it gives up on after lifecycle.RESTART_GRACE (120).
+UPDATE_QUIET = 300
+
+
+def health_view(kinds_seen=None):
+    """Everything the owner needs to see that the hub, its database, its backup and every machine are in order.
+
+    `kinds_seen`, when it is a list, gets one (kind, server) for each warning, for the error report
+    (error_warnings_now): the server that the warning is about, by the agent that it names when it names no server,
+    else None. Never its words: they hold names, a program's lines and the owner's times.
+
+    **Every warning carries the way out.** A screen that says something is wrong and offers nothing leaves the
+    owner where he was (his words, 19 October 2026), so each warning has `agent`, the agent it is about when it is
+    about one, and the app draws the one button that settles it from `kind` and `agent`. `fix` is the one line that
+    button does not say itself, the same rule `verify` follows for a machine, and `None` where the button says it
+    all ("Save a copy", "Open Mini").
+
+    **In his voice and in few words** (T-37, 28 October 2026): the app's title names who and what, so `detail` says
+    the one fact behind it ("Silent since 14:53."), with times in the fleet's own zone, and never "UTC" or "the
+    owner"."""
+    t0 = now()
+    desired, machines = machine_rows()
+    warnings = []
+    manager = shown_role(manager_name())       # the manager as he reads it, in the lines below
+    # The agent on the hub's own machine: the disk that runs low is that machine's disk, so its page is where that
+    # warning leads. None on a hub whose machine carries no agent, and then the warning carries no agent either.
+    hub_machine = (TEAM.get("hub") or {}).get("machine")
+    on_the_hub = next((m["agent"] for m in machines if m["machine"] and m["machine"] == hub_machine), None)
+
+    def warn(kind, detail, fix, agent=None, server=None):
+        warnings.append(dict({"agent": agent} if agent else {}, kind=kind, detail=detail, fix=fix))
+        if kinds_seen is not None:      # a name of its own: `seen` is a helper's last time below
+            if server is None and agent:
+                server = (agents().get(agent) or {}).get("machine")
+            kinds_seen.append((kind, server))
+
+    # `backup` is the newest copy that carries the fleet's access key (copy_confirmed), and only it answers the two
+    # warnings (G7 H4, the audit's finding 1): a copy of the records alone cannot give a new Mac its servers back.
+    # `copies` is the newest confirmed copy of each maker, with or without the key.
+    # A stored time that is no finite number is no time (stored_time): a maker's copy keeps its line with `at` and
+    # `age` None, and a `backup` that the apps would refuse is none (stored_backup).
+    backup = stored_backup(t0)
+    copies = {}
+    for maker, one in copy_makers().items():
+        at = stored_time(one.get("at"))
+        copies[maker] = dict(one, at=at, age=None if at is None else t0 - at)
+    if backups_enabled() and not backup:
+        # the title: No copy of your fleet; the button: Save a copy
+        warn("backup_missing", "Your copies hold your records, but none holds the key to your servers." if copies
+             else "None saved yet.", None)
+    elif backups_enabled() and backup["age"] > BACKUP_WARN:
+        warn("backup_old", f"The last copy with the key to your servers is {span(backup['age'])} old.",
+             "Save a new copy on your own Mac.")
+    integrity = {"result": kv_get("integrity"), "at": stored_time(kv_get("integrity_at"))}
+    if integrity["result"] not in (None, "ok"):
+        warn("integrity", "The database check found: " + integrity["result"],
+             "Tell us. Nothing on your side repairs these records, and a copy of records that fail this check is "
+             "refused by a restore.")
+    schema = json.loads(kv_get("schema_problems") or "[]")      # what this database refused at the last start
+    if schema:
+        warn("schema", f"This database refused {len(schema)} schema step(s) at the last start, and the hub runs "
+                       f"without them: " + " | ".join(schema[:3]),
+             "Tell us, with the step above. This hub answers without it until a release your records accept.")
+    # The sweeper's own sweeper (tick_heartbeat). The hub answers every request while its timers are stopped, so
+    # without this line the fleet looks well on every screen and nothing is nudged, restarted or reported. The key
+    # is written at the hub's start and then at the end of each complete pass, so this reads as a question only
+    # when a pass is genuinely overdue, and a hub with no timers thread at all (every test) is asked nothing.
+    beat = stored_time(kv_get("tick_ok"))      # a beat that is no finite number above 0 is none: owner_clock raises
+    if beat is not None and beat > 0 and t0 - beat > TICK_WARN:
+        # In his words (T-37): since when, and what it costs him. A restart of the hub's server frees a pass that is
+        # stuck (its page, which the button opens, has Restart); a pass that fails on a record fails again after it,
+        # and the hub's own log (journalctl --user -u fleet-hub) holds the error for whoever he tells.
+        warn("timers_stalled", f"Since {owner_clock(beat, t0)}, no stuck task or session is restarted.",
+             "Restart the hub's server, and tell us if this comes back.", agent=on_the_hub)
+    # The lane "Bug reports" (the owner's yes of 14 November 2026 to the picture E1): the hub's own faults of the
+    # code that runs now, while one is recent. The app's title is "The hub hit an error", and its button is Report
+    # a problem, which carries them (GET /ui/diagnostics). Only while no error report can go (error_reports_go:
+    # reports off, or a release channel that is not our site): with them on, the faults go to us by themselves
+    # (fault_flush asks for an early report for one that our side has not received), and no app shows them, also
+    # not a fault from before his yes, which never goes. The owner, 25 November 2026, of this card: "if telemetry is
+    # ON, we need to share it automatically and the user sholdn't even see anything!"
+    try:        # a database that refused the table at the start (build_schema) keeps the rest of this page
+        recent = None if error_reports_go() else q1(
+            "SELECT SUM(count) AS n, MIN(first) AS since FROM faults WHERE kind='fault' AND code=? AND last>=?",
+            (diagnostics.code_id(), t0 - FAULT_WARN_HOURS * 3600))
+    except sqlite3.Error:
+        recent = None
+    if recent and recent["n"]:
+        since = owner_clock(recent["since"], t0)
+        warn("hub_fault", f"{recent['n']} times since {since}." if recent["n"] > 1 else f"Once at {since}.", None)
+    helpers, heals = [], releases_automatic()
+    updating = {m["agent"] for m in machines if heals and m["update"]["state"] == "updating"}
+    for name in agents():
+        if unplaced(name):          # no server yet, so no helper that could be silent (manager_server)
+            continue
+        row = q1("SELECT last_seen FROM agents WHERE name=?", (name,))
+        seen = row["last_seen"] if row else None
+        offline = not seen or quiet_for(seen, t0) > CFG.get("offline_after", 90)
+        helpers.append({"agent": name, "last_seen": seen, "offline": offline})
+        restarts = name in updating and seen and quiet_for(seen, t0) <= CFG.get("offline_after", 90) + UPDATE_QUIET
+        if offline and not restarts:        # the app's title names the agent, and its button opens it
+            warn("helper_offline", f"Silent since {owner_clock(seen, t0) if seen else 'the hub started'}.", None,
+                 agent=name)
+    # A release that did not start on a server (lifecycle.start_problem) is one fact for its agents and its service: one
+    # warning for each server, in the owner's words of 20 November 2026, and no "update failed" for those agents, whose
+    # helpers refuse the same release again at once, so Update cannot help: neither machine_failed nor machine_behind.
+    # Decided by release from each machine's record (start_refused), never from the words of an update's detail.
+    refused = refused_starts(machines)
+    # what each release of UPDATE_SETTLES replaced, and one whose run still has to ask the machines: a machine that runs
+    # anything else was behind before it, and is said at once
+    left = [row["pinned"] for row in q(
+        "SELECT pinned FROM releases WHERE reached IS NOT NULL AND pinned IS NOT NULL AND (finished IS NULL AND "
+        "state='updating' OR ? - finished BETWEEN 0 AND ?)", (t0, UPDATE_SETTLES))] if heals else []
+    for m in machines:
+        if m["stale"]:
+            warn("machine_stale", "No status for ten minutes.", None, agent=m["agent"], server=m["machine"])
+        elif m["release_refused"]:
+            continue                                            # said once for its server below (machine_refused)
+        elif m["update"]["state"] == "behind" and any(same_code(m["revision"], rev) for rev in left):
+            continue                                            # it takes the release by itself (UPDATE_SETTLES)
+        elif m["update"]["state"] in ("behind", "failed"):      # the app's button: Update <Agent>
+            warn("machine_" + m["update"]["state"],
+                 "It still runs the version it had." if m["update"]["state"] == "failed" else
+                 "It runs an older version than the hub.", None, agent=m["agent"], server=m["machine"])
+    for server, words in refused.items():       # the app's title: A release did not start; its button: Report a problem
+        warn("machine_refused", words, None, agent=next((m["agent"] for m in machines if m["machine"] == server), None),
+             server=server)
+    # The vault broker is the one piece of the fleet that a release does not reach by itself: it runs a root-owned
+    # copy of vault.py outside every checkout a helper updates, and `lifecycle.OWNER_ONLY` lets a commit that
+    # changes only that file count as taken, so a machine reports "current" whatever its broker runs. The broker
+    # says what its own program hashes to and the hub compares it with its own vault.py, because nothing else can.
+    #
+    # Each machine catches its own broker up: its server service reads the installed program, which is
+    # world-readable, and where it differs from the vault.py of its checkout it asks the one root command the
+    # installers put in place for it (`hubsetup.vault_program_script`), which fetches the program from the
+    # configuration ref itself and restarts the broker, and it tries again every ten minutes (server.VAULT_EVERY).
+    # So a warning that stays says that the catch-up could not happen: a machine with a broker and no server
+    # service, a machine whose installers are older than that root command, no route to the ref, or a new program
+    # the broker did not come up on, which keeps the one that was serving.
+    #
+    # **In his words** (T-37): the server and what did not happen, and the one way on, with no revision, path or
+    # command. The steps by hand -- that root command, and `hubsetup.py agent-helper` where it is not there -- are
+    # WORKER-INSTALL.md's "When a release changes vault.py", for whoever he tells; `journalctl -u fleet-vault` on
+    # that server says which cause it is. Never the join line: `new_join_code` refuses a name the fleet has.
+    #
+    # A machine that is stale or behind is left out: it has not taken the release at all, its own warning already
+    # carries that, and two lines for one cause say less than one.
+    #
+    # **A broker in the middle of its own catch-up is not said** (VAULT_SETTLES): one that runs the vault.py that a
+    # release of that time replaced, read at the revision the release left (`pinned`). A release that changed vault.py
+    # raised this warning on every Linux server at once, for the six minutes that their own catch-up took, in orange
+    # and with the dot on Settings, over a release that had gone well: the owner pressed Update on 14 November 2026
+    # and wrote "seems stuck, not a great ux". A broker that runs anything else was behind before that release, and is
+    # said at once, however often releases come.
+    want = vault_source(desired)
+    held = {m["machine"] for m in machines if m["stale"] or m["update"]["state"] != "current"}
+    replaced = {vault_source(row["pinned"]) for row in q(
+        "SELECT pinned FROM releases WHERE reached IS NOT NULL AND pinned IS NOT NULL AND finished IS NOT NULL AND "
+        "? - finished BETWEEN 0 AND ?", (t0, VAULT_SETTLES))} - {None}
+    for machine, broker in (broker_programs(t0).items() if want else ()):
+        if machine in held or broker["source"] == want or broker["source"] in replaced:
+            continue
+        warn("vault_behind", f"The vault on {machine} has not taken the last update.",
+             "It updates itself within ten minutes; tell us if it does not.", agent=broker["agent"], server=machine)
+    # Package 4 of the vault's gates (C5): the owner's trust in a server's vault, the kept pin that each handover to it
+    # needs, ends 90 days after the owner's app signed it, and the app signs it again after 7 days while it runs. So a
+    # warning 30 days before the end, for each machine whose vault takes copies (pin_ends): the app's title names the
+    # agent's server, and its button opens it.
+    for entry in pin_ends(t0):
+        kind, detail, fix = pin_end_words(entry, t0)
+        warn(kind, detail, fix, agent=entry["carrier"], server=entry["machine"])
+    if manager_hub_user():
+        # One OS user for each agent: a manager that runs as the hub's own user account can ask the hub's vault for
+        # every login. It is never held, so the owner hears it here; its way out is its own move_agent, to the
+        # server that the owner picks in its Needs-you item. The app titles every manager_ kind and opens the manager.
+        warn("manager_hub_user", "The manager runs as the hub's own user account, which can read every login.",
+             "Pick a server of its own in its Needs-you item.", agent=manager_name())
+    flag = manager_warning()
+    if flag:
+        # A session that is not running: its helper starts it again by itself, so no fix of the owner's puts it right,
+        # and the owner's apps give its warning Report a problem (the owner's choice of 16 November 2026). Its detail
+        # is why its helper's own start failed, in the helper's own words, when the helper said so: that day tmux
+        # refused every start with "command too long", and the warning said only that the session was not running.
+        # The others — a usage limit, a question on its own screen, a silence, a switch that has not finished — are
+        # put right where its session is.
+        # The reason lives until a window list shows the session again, so after a rename, a move or a runtime switch
+        # of a session that never came back it can be the earlier helper's, until the new helper says its own.
+        why = (kv_get("mgr_start_failed_why") or "").rstrip(". ") \
+            if kv_get("mgr_flag") == MANAGER_NOT_RUNNING and kv_get("mgr_start_failed") else ""
+        warn("manager_" + flag["kind"],
+             f"Its server's helper could not start it, twice in a row: {why}." if why else kv_get("mgr_flag"),
+             None if flag["kind"] == "down" else
+             f"Open {manager} and sign it in." if flag["kind"] == "signed_out" else
+             "Open its session and answer the question." if flag["kind"] == "screen" else
+             # runtime gaps C1: a helper with stuck_screens starts a session that shows the limit menu again itself
+             ("If its session shows a limit menu, answer it there."
+              if STUCK_SCREENS not in helper_features(manager_name()) else None) if flag["kind"] == "limited" else
+             f"Open {manager}, where its session and its server are.", agent=manager_name())
+    # An allowance that is gone, or will be gone before it resets. One line per provider account and not per agent,
+    # because the allowance belongs to the account and several agents can share one.
+    #
+    # The gate is the hold and not the state. account_state calls an account "limited" the moment its reading says
+    # 100%, but the owner's banner is built from active_limit, and that hold is written only when a session is
+    # actually refused and its helper reports it. The two do not arrive together, and this said nothing at 100%
+    # because it assumed they did: between the reading and the first refusal nothing held and nothing warned, so a
+    # fleet whose week was gone answered ok with no warnings at all (his own words, 21 October 2026: "manager is
+    # NOT at 97% - not updated! it is concerning"). That span is what allowance_spent is for. Once a hold exists
+    # this falls silent again: the manager banner above and the agent's own start text carry it, and a third voice
+    # saying the same thing is noise.
+    #
+    # **Only the manager's own account** (the account of its own runtime, not of its screen route): there the step is
+    # his, because his own sessions spend it and a manager whose allowance is gone can neither act nor ask. A worker's
+    # account is the manager's to manage (allowance_sweep tells it, once for each window): it moves the work or lets
+    # it wait, and asks him only for money or a new account. Until 24 November 2026 a worker's account was a row here
+    # whose way on was "Tell Manager what must not wait.", and the owner: "it needs to MANAGE the team, not ask me to
+    # send a message".
+    for g in sorted(account_groups(t0).values(), key=lambda x: x["key"]):
+        if g["holds"] or g["state"]["state"] == "unknown":
+            continue        # a reading the hub cannot trust says nothing of its own; the fleet invents no reading
+        found = allowance_worth_saying(g["reading"], t0)
+        if not found:
+            continue
+        spenders = account_spenders(g)
+        if (manager_name(), True) not in spenders:
+            continue        # a worker's account, or one that the manager's own runtime no longer names
+        w, _pace, why = found
+        spent = why == "spent"
+        # In his voice and in few words (T-37): the app's title names the agent ("Nova nears its usage limit"), so
+        # the line says how much of which limit is used and when that matters, and never a provider's own name of
+        # its window. An account that several agents share names them first, each by the route that spends it
+        # ("Manager, and Nova's desktop tasks"; spender_words). Spent carries no projection -- there is nothing left
+        # to project -- and its reset says how far off it is, because there the reset is the decision: waiting out
+        # seven hours and waiting out thirty-one are not the same answer.
+        minutes = w.get("window_minutes") or 0
+        length = (f"{minutes // 1440}-day " if minutes % 1440 == 0 else f"{minutes // 60}-hour "
+                  if minutes % 60 == 0 else "usage ") if minutes else "usage "
+        limit = ("its " if len(spenders) == 1 else "their ") + length + "limit"
+        left = max(0, (w["resets_at"] or 0) - t0)
+        hours, mins = int(left // 3600), max(1, int(left // 60))       # "1 hour", never "1 hours" (review A11)
+        resets = (f"; it resets in {hours} hour{'' if hours == 1 else 's'}." if left >= 5400 else
+                  f"; it resets in {mins} minute{'' if mins == 1 else 's'}.") if w["resets_at"] else "."
+        said = (f"All of {limit} is used" + resets if spent else
+                f"{w['used_percent']:g}% of {limit} is used; it runs out before "
+                f"{owner_clock(w['resets_at'], t0)}." if why == "pace" else
+                f"{w['used_percent']:g}% of {limit} is used" + resets)
+        if len(spenders) > 1:
+            said = f"{spender_words(spenders, shown_role)}: {said}"
+        # The manager's way out: keeping his own sessions off the account saves what is left of a window, and a spent
+        # one has nothing left to save.
+        fix = (f"Sign {manager} in to another account." if spent else
+               "Keep your own sessions off this account until it resets.")
+        warn("allowance_spent" if spent else "allowance_pace", said, fix, agent=manager_name())
+    # No row for the findings of the fleet's own sweeps (owner API 1.331). The hub tells the manager, once, of work
+    # that runs in circles (circle_sweep), of a stuck task that it gave (stuck_told) and of a report that waits for its
+    # decision (requester_chase); a lead hears of its own, and what it leaves unread goes to the manager
+    # (lead_unread_sweep). The owner, 24 November 2026: "The manager should proactively know and ASK me ONLY when it
+    # has a question that's important, but it needs to MANAGE the team, not ask me to send a message." Before, a row
+    # asked him to tell the manager what to do with them.
+    free = total = None
+    try:
+        st = os.statvfs(os.path.dirname(CFG.get("db_path") or ".") or ".")
+        free, total = st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+    except OSError:
+        pass
+    if free is not None and free < DISK_LOW:
+        warn("disk_low", f"The hub disk has {free // 1024 ** 2} MiB free.",
+             (f"Open {shown_role(on_the_hub)} and free space on the hub's own server." if on_the_hub
+              else "Free space on the hub's own server."), agent=on_the_hub)
+    pages = q1("PRAGMA page_count")[0] * q1("PRAGMA page_size")[0]
+    return {"ok": not warnings, "time": t0, "revision": desired, "backups_enabled": backups_enabled(),
+            # The owner, 4 November 2026: "it is also not clear what Free Space means, and how much we're using, and
+            # where it is": the disk's size beside what is free, and the server it is on.
+            # C-M10: the owner's and the devices' cloud certificates that end soon (no row of `warnings`: a new
+            # line on the owner's screen waits for his yes, and the apps renew by themselves before this)
+            "cloud_certs_ending": cloud_cert_expiry_warnings(t0) if CFG.get("cloud_ca_dir") else [],
+            "hub": {"started_at": STARTED, "python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
+                    "db_bytes": pages, "disk_free_bytes": free, "disk_total_bytes": total, "machine": hub_machine,
+                    "integrity": integrity, "schema": schema},
+            "backup": backup, "copies": copies, "helpers": helpers, "warnings": warnings}
 
 
 # ---------------------------------------------------------------- the release channel (releases, entitlement)
