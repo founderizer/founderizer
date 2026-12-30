@@ -11437,6 +11437,10 @@ def behind_sign_in(start):
 
 
 class Helper:
+    # The ids of the events that this helper ended since the poll that is out was asked (loop_round, event_done); None
+    # between two polls, and in a helper that asks none.
+    events_done = None
+
     def __init__(self, agent, conf):
         self.agent, self.conf, self.session = agent, conf, f"fleet-{agent}"
         self.session_unread = False     # tmux did not say at the last round whether that session is there (keep_session)
@@ -14545,6 +14549,9 @@ class Helper:
             # an event's work in flight: the hub holds the poll until an event that the last answer did not have
             seen = sorted(self.__dict__.get("poll_seen") or ()) if self.inflight_ids() else []
             hold = min(wait, LOOP_PAUSE) if seen else wait
+            # A worker can end an event after the hub read it for this poll's answer: that late copy is no new work
+            # (handle_events). An event that ended before this line is in no later answer.
+            self.events_done = set()
             asked = time.monotonic()
             code, data = http("GET", f"/events/{self.agent}?delivery=1&after=0&wait={hold}&{listed}&jobs={held}"
                                      f"&checks={checks}"
@@ -14602,7 +14609,17 @@ class Helper:
             self.loop_wake.clear()
             return data
         finally:
+            self.events_done = None
             self._rhythm_due = True     # outside the loop's round, a call of chat_proof or keep_chat counts
+
+    def event_done(self, event):
+        """The hub took the end of this event. When a poll is out, its answer can still hold the event from before
+        that end, and handle_events then leaves that copy: a Stop that ran again would cut the next turn, which its
+        press never meant. A worker calls this before the event leaves inflight_events (_run_window_queue), so the loop
+        finds it in one of the two."""
+        done = getattr(self, "events_done", None)
+        if done is not None:
+            done.add(event)
 
     def signal(self, window, ids=()):
         """Tell one session that the hub holds messages for it. ids: the pending events that want the signal.
@@ -14938,7 +14955,7 @@ class Helper:
                 self.newest[f"C-{cid}"] = max(self.newest.get(f"C-{cid}", 0), ev["id"])
         for ev in events:
             with lock if lock is not None else contextlib.nullcontext():
-                if ev["id"] in inflight:
+                if ev["id"] in inflight or ev["id"] in (self.events_done or ()):     # event_done: a late copy
                     continue
                 wait, due = self.start_waits.get(ev["id"], (0, 0))
             if time.monotonic() < due:
@@ -15232,6 +15249,7 @@ class Helper:
     def handle(self, ev):
         kind, task = ev["kind"], ev.get("task")
         extra = ev.get("extra") or {}
+        over = True         # event_done below. False: the hub refused a hold's result, and a late copy is its retry
         if kind in ("stop", "task", "conversation"):
             with contextlib.suppress(OSError):      # T-15840: each can close a window that the reader must know first
                 self.first_list()
@@ -15628,9 +15646,12 @@ class Helper:
         elif kind == "swap_ungrant":
             self.swap_ungrant(extra)
         elif kind == "control":
-            self.control(task, extra)
+            over = self.control(task, extra)
+            if over:
+                self.event_done(ev["id"])       # now, not at the acknowledgement below, which can be lost
         elif kind == "chat_stop":       # owner feature chat_stop: the owner pressed Stop in the chat box
             self.chat_stop(extra)
+            self.event_done(ev["id"])           # as for control
         elif kind == "manager_start":
             # Owner feature manager_start: the control that the hub's manager_down warning carries. The loop's own
             # watch starts a missing session by itself (manager_gone); this is the owner's hand on the same switch,
@@ -15673,6 +15694,8 @@ class Helper:
             code, data = http("POST", f"/helper/ack/{self.agent}", {"ids": [ev["id"]]})
             if code != 200:
                 raise Refused("the hub did not acknowledge helper work")
+            if over:
+                Helper.event_done(self, ev["id"])
 
     def mcp_program(self, extra):
         """The owner asked, in the app, whether this machine has the program of a command MCP server (owner feature
@@ -18249,7 +18272,9 @@ class Helper:
         A stop closes the session also when no interrupt confirms, and the closing confirms it (the second review of
         29 October 2026): a Claude session at a card of its own shows no running turn to interrupt, and its records
         still show the turn, so a requester's restart_task stopped nothing, and the task stayed held. The requester
-        decided the stop, and the hub keeps the outcome of each call of the turn unknown until it is settled."""
+        decided the stop, and the hub keeps the outcome of each call of the turn unknown until it is settled.
+
+        True when the hub took the result: its hold waits for this helper no more (handle, event_done)."""
         ran, stop = task in self.look_sure(), extra.get("action") == "stop"    # before anything is touched
         generation = str(extra.get("generation") or "")
         # any scan from here on can find that the session's records are withheld, and let its feed go (marked)
@@ -18308,6 +18333,7 @@ class Helper:
         if code not in (200, 409):          # 409: the hold was released or settled meanwhile
             raise Refused(f"Founderizer couldn’t record the result for {extra.get('action')} ({code}).")
         self.say(f"{task}: {extra.get('action')} {'confirmed' if confirmed else 'NOT confirmed'}: {detail}")
+        return code == 200
 
     def chat_stop(self, extra):
         """The owner pressed Stop in the chat box (owner feature chat_stop, hub.chat_stop_act): interrupt the turn of

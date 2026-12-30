@@ -2,8 +2,10 @@
 press can stop a turn (agents[].chat_stop), the press (POST /ui/chats/<agent>/stop), and what each reader of a
 message's reply does with a stopped message. The owner, 21 November 2026: "Yes, add Stop (Recommended)". A test's own
 database and stand-in helper reports: no AI call, no runtime, no session."""
+import contextlib
 import datetime
 import hashlib
+import itertools
 import json
 import os
 import shutil
@@ -39,6 +41,7 @@ def load_tests(loader, _tests, _pattern):
 
 class ChatStop(test_ui_api.OwnerAPI):
     def setUp(self):
+        self.before_close = contextlib.ExitStack()      # a helper's threads: they end in tearDown, before hub.DB closes
         super().setUp()
         hub.TEAM["addresses"]["leo-host"] = "127.0.0.3"
         hub.TEAM["agents"]["leo"] = {"role": "worker", "runtime": "codex", "machine": "leo-host", "can": ["shell"]}
@@ -46,6 +49,12 @@ class ChatStop(test_ui_api.OwnerAPI):
         for name in ("leo", "manager"):
             self.features(name)
         self.reads = {}         # {agent: the ids that its reads named in their first line, in order}
+
+    def tearDown(self):
+        try:
+            self.before_close.close()
+        finally:
+            super().tearDown()
 
     # ---- helpers
     def features(self, agent, names=("chat_stop", "chat_turns")):
@@ -2296,6 +2305,174 @@ class ChatStop(test_ui_api.OwnerAPI):
         self.assertEqual(len([e for e in self.events("leo", "chat") if json.loads(e["extra"]).get("stop")]), 1)
         self.assertEqual(self.stop_keys(), {})
 
+    # ---- an event that ends while the next poll's answer, which still holds it, is on its way (Helper.event_done)
+    def live_helper(self, agent):
+        """(helper, turns, acts): a helper of `agent` with its own loop and window workers over stand-in sessions.
+        turns: {window: the turn that runs in it, None for an idle one}. A cancel ends a turn as the window's runner
+        does, a kill-window closes the window, and acts says each in order."""
+        turns, acts, cancels = {}, [], {}
+        helper = self.stand_in(agent, [], lambda: self.reads.get(agent, []))
+        del helper.chat_turn_stop           # the real one: its window, generation and turn checks
+
+        def state(_, window, pid=None):
+            return {"state": "running" if turns[window] else "idle", "turns": 0,
+                    "cancels": cancels.get(window, 0)} if window in turns else None
+
+        def send_line(_, window, text, kind="line"):
+            acts.append(f"{kind} {turns[window]}")
+            turns[window], cancels[window] = None, cancels.get(window, 0) + 1
+
+        def tmux(*args, **_):
+            if args[0] == "kill-window":
+                window = args[-1].rsplit("=", 1)[1]
+                acts.append(f"close {window}")
+                del turns[window]
+            return subprocess.CompletedProcess(args, 0 if args[0] == "kill-window" else 1, "", "")
+
+        for name, stub in (("runner_state", state), ("send_line", send_line), ("tmux", tmux)):
+            patcher = unittest.mock.patch.object(fleet, name, stub)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        helper.look = helper.look_sure = helper.look_known = lambda: sorted(turns)
+        helper.window_attempt = lambda window: "test-generation:1"
+        helper.chat_binding = lambda *_: None
+        helper.tailer.flush = lambda *_: []
+        helper.task_work = lambda *_, **__: {}
+        helper.quiesce = lambda *_, **__: (True, 0, "")
+        helper.end_requests = lambda *_: (True, 0)
+        helper.first_list = helper.send_chat_turns = helper.keep_chat = helper.signal = lambda *_, **__: None
+        helper.said = []
+        helper.say = helper.said.append
+        helper.pause = lambda *_: 0
+        helper._last_rhythm_at = time.monotonic() + 3600        # no machine sweep: each round is a delivery round
+        helper.start_workers()
+        self.before_close.callback(helper.stop_workers, 20)
+        return helper, turns, acts
+
+    def overlap(self, helper, event, end, meanwhile=lambda: None, lose=()):
+        """Two polls of the helper's loop around `event`. The window's worker waits with its first request to the path
+        `end` until the hub has read the event for the second poll's answer. Then the worker goes on to its end, and
+        `meanwhile` happens, before that answer reaches the helper. lose: paths whose first request never reaches the
+        hub."""
+        asked, copied, lost, http = threading.Event(), threading.Event(), list(lose), fleet.http
+
+        def wire(method, path, data=None, timeout=40):
+            if path == end and not asked.is_set():
+                asked.set()
+                copied.wait(20)
+            if path in lost:
+                lost.remove(path)
+                raise urllib.error.URLError("the request did not reach the hub")
+            answer = http(method, path, data, timeout)
+            if path.startswith("/events/") and asked.is_set() and not copied.is_set():
+                copied.set()
+                self.assertTrue(helper.wait_windows(20))
+                meanwhile()
+            return answer
+
+        def poll():
+            return [e["id"] for e in helper.poll_once(wait=0)["events"]]
+
+        with unittest.mock.patch.object(fleet, "http", wire):
+            self.assertIn(event, poll())
+            self.assertTrue(asked.wait(20), helper.said)
+            self.assertIn(event, poll())            # the late copy
+            self.assertTrue(helper.wait_windows(20))
+        self.assertEqual(lost, [])
+
+    def stopped_question(self, agent, text, turns):
+        """The owner's message `text`, whose turn runs, and their press of Stop: (the press, its event)."""
+        asked = self.send(text, agent)
+        self.read(agent)
+        turns["manager" if agent == "manager" else "owner-chat"] = text
+        code, press = self.press(asked["request_id"], agent)
+        self.assertEqual((code, press["changed"]), (200, True), press)
+        return press["stop"], self.stops(agent)[-1]["id"]
+
+    def held_task(self, action, turns):
+        """A task of leo's whose turn runs, and the owner's Pause or Stop of it: (its ref, its hold, the event)."""
+        tid = hub.ins("INSERT INTO tasks(title,owner,requester,state,created,attempt) VALUES(?,?,?,?,?,1)",
+                      ("Count orders", "leo", "manager", "working", hub.now()))
+        turns[f"T-{tid}"] = "the first turn"
+        with hub.LOCK:
+            hold, changed = hub.request_hold(tid, action, "owner", press=True)
+        self.assertTrue(changed)
+        return f"T-{tid}", hold["id"], self.events("leo", "control")[-1]["id"]
+
+    def test_a_late_copy_of_a_stop_does_not_cut_the_next_question(self):
+        """A press of Stop ends one turn. The bug: the poll that was out while its worker answered the hub brought the
+        same event again, and the helper cut the turn of the owner's next question. The same when the event's
+        acknowledgement is lost: the hub took the answer, so the press is over. A press for the next question is an
+        event of its own and cuts it."""
+        for agent, window in (("leo", "owner-chat"), ("manager", "manager")):
+            for lose in ((), (f"/helper/ack/{agent}",)):
+                with self.subTest(agent=agent, lose=lose):
+                    helper, turns, acts = self.live_helper(agent)
+                    stop, event = self.stopped_question(agent, "Count March.", turns)
+                    later = []
+
+                    def next_question():
+                        later.append(self.send("Count April.", agent))
+                        self.read(agent)
+                        turns[window] = "Count April."
+                    self.overlap(helper, event, f"/helper/chat-stop/{agent}", next_question, lose)
+                    self.assertEqual((acts, turns), (["cancel Count March."], {window: "Count April."}))
+                    self.assertEqual(self.state_of(stop), "stopped")
+                    self.assertIsNone(helper.events_done)       # between two polls the helper keeps no id
+                    self.assertTrue(self.press(later[0]["request_id"], agent)[1]["changed"])
+                    helper.poll_once(wait=0)
+                    self.assertTrue(helper.wait_windows(20))
+                    self.assertEqual(acts, ["cancel Count March.", "cancel Count April."])
+
+    def test_a_late_copy_of_a_tasks_pause_or_stop_does_not_cut_its_next_turn(self):
+        """The same for the owner's Pause and Stop of a task: once the hub took the result, a copy that comes late cuts
+        and closes nothing of the task's next session, also when the acknowledgement is lost."""
+        for action in ("pause", "stop"):
+            for lose in ((), ("/helper/ack/leo",)):
+                with self.subTest(action=action, lose=lose):
+                    helper, turns, acts = self.live_helper("leo")
+                    ref, hold, event = self.held_task(action, turns)
+                    self.overlap(helper, event, "/helper/control/leo",
+                                 lambda: turns.update({ref: "the next turn"}), lose)
+                    self.assertEqual(acts, ["cancel the first turn"] + [f"close {ref}"] * (action == "stop"))
+                    self.assertEqual(turns, {ref: "the next turn"})
+                    self.assertEqual(hub.q1("SELECT state FROM holds WHERE id=?", (hold,))["state"], "stopped")
+
+    def test_a_late_copy_of_a_tasks_close_does_not_close_its_next_window(self):
+        """The same for the close of a task that ended: the acknowledgement is its end."""
+        helper, turns, acts = self.live_helper("leo")
+        tid = hub.ins("INSERT INTO tasks(title,owner,requester,state,created,attempt) VALUES(?,?,?,?,?,1)",
+                      ("Count orders", "leo", "manager", "completed", hub.now()))
+        turns[f"T-{tid}"] = "the first turn"
+        event = hub.emit("leo", "stop", "Close it.", task=tid, extra={"needs": "none"})
+        self.overlap(helper, event, "/helper/ack/leo", lambda: turns.update({f"T-{tid}": "the next turn"}))
+        self.assertEqual((acts, turns), ([f"close T-{tid}"], {f"T-{tid}": "the next turn"}))
+
+    def test_a_late_copy_of_a_stop_that_the_hub_did_not_settle_is_its_retry(self):
+        """A Stop is over only once the hub took its result. One whose answer never reached the hub, or whose result
+        the hub refused because the session's records were missing, waits there still: the copy runs at once and
+        settles it. The bug of a fix that skips too much: the owner's Stop shows as waiting for one more poll."""
+        helper, turns, acts = self.live_helper("leo")
+        stop, event = self.stopped_question("leo", "Count March.", turns)
+        path = "/helper/chat-stop/leo"
+        self.overlap(helper, event, path, lambda: self.assertEqual(self.state_of(stop), "requested"), (path,))
+        self.assertEqual((acts, self.state_of(stop)), (["cancel Count March."], "stopped"))     # its kept answer
+        for records, action, lose in ((0, "stop", ("/helper/control/leo",)), (2, "stop", ("/helper/ack/leo",)),
+                                      (2, "stop", ()), (2, "pause", ())):       # (): the hub acknowledged it already
+            with self.subTest(records=records, action=action, lose=lose):
+                helper, turns, acts = self.live_helper("leo")
+                ref, hold, event = self.held_task(action, turns)
+                # each run reads the records two times: the first run names a session whose records the hub has not got
+                flushed = itertools.chain([[{"session": "unsent", "last_seq": 1}]] * records, itertools.repeat([]))
+                helper.tailer.flush = lambda *_, rows=flushed: next(rows)
+
+                def state():
+                    return hub.q1("SELECT state FROM holds WHERE id=?", (hold,))["state"]
+                self.overlap(helper, event, "/helper/control/leo",
+                             lambda: self.assertEqual(state(), "requested"), lose)
+                self.assertEqual((acts, state()),
+                                 (["cancel the first turn"] + [f"close {ref}"] * (action == "stop"), "stopped"))
+
     def test_slow_task_outputs_and_interrupt_never_block_owner_chat_or_other_tasks(self):
         """A slow 5s `send_outputs` upload or `interrupt` on `T-1` runs on `T-1`'s own `window_workers` queue (strictly
         serialized within `T-1`) and never blocks `/events/<agent>` polling, `owner-chat` or `T-2` message delivery, or
@@ -2385,7 +2562,7 @@ class ChatStop(test_ui_api.OwnerAPI):
             helper.loop_wake.set()
             helper.stop_workers(timeout=2.0)
             loop_thread.join(timeout=2.0)
-        self.addCleanup(cleanup_loop)
+        self.before_close.callback(cleanup_loop)
 
         # Phase 1: T-1 enters a slow 5s send_outputs upload, with a T-1 stop queued right behind it.
         orig_handle = helper.handle
