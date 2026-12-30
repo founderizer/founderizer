@@ -1232,8 +1232,9 @@ host.
 - The owner's Mac app brings the central vault to the `vault.py` of the hub's release by itself. It runs the root step
   of the install over the owner's SSH connection. That step takes only a release that a key in root's own clone
   accepts, and that comes after the clone's revision (`hub.py`, `hubsetup.py`, `Sources/FleetCore/CentralVaultPlan.swift`).
-- On a Mac, a root updater installs a newer Fleet Vault only when its manifest came over HTTPS, the SHA-256 of the
-  file is the one in the manifest, and the new build passes the check of the team's signature (`Vault/update.zsh`).
+- On a Mac, a root updater installs a newer Fleet Vault only when its manifest came over HTTPS, the release key signed
+  that manifest for this Mac's track, the SHA-256 of the file is the one in it, and the new build passes the check of
+  the team's signature (`Vault/update.zsh`). Root's own copy of Fleet Vault checks the manifest for it.
 
 ## What the vault does not protect
 
@@ -1412,10 +1413,15 @@ host.
 11. **The release key.** Releases change the vault's code on each server and in the central vault without a step from
     the owner (see "How the vault's code is updated"). So the holder of a release key can change every broker and the
     central vault (`hubsetup.py`, `hub.py`). On a Mac, a build with the team's Apple signature can replace Fleet Vault
-    (`Vault/update.zsh`). Its hourly root update checks the build's SHA-256 against the release manifest, the team's
-    signature and a higher build number, but not the manifest's own signature, which the app's own update checks
-    (`Sources/FleetCore/AppUpdate.swift`). So a release channel's host that is broken into can give each Mac a newer
-    build of the team's that the owner did not approve for customers, and root installs it.
+    (`Vault/update.zsh`) only when the release key signed it too. The hourly root update gives the channel's answer to
+    root's own copy of Fleet Vault, in the folder that only root writes. That copy checks the manifest's signature and
+    that its signed notes let this Mac's track take the build, with the app's own check
+    (`Sources/FleetVaultCore/AppUpdate.swift`, the same file as in `FleetCore`), and the updater uses only the size, the
+    SHA-256 and the address that it gives back. Then come the SHA-256, no link on the way to the vault in the zip, the
+    team's signature and a build number that is not lower. So a release channel's host that is broken into can hold a
+    Mac's updates back, but gives it no build that the release key did not let go to its track. A Mac whose Fleet Vault
+    is older than 0.3.26 has the updater from before, which does not check the manifest's signature, until a newer Fleet
+    Vault is on it.
 12. **A page in the browser.** A DevTools sign-in uses an isolated JavaScript world with its own JavaScript
     objects and the page's DOM. The macOS Apple Events fallback runs in the page's world, where page scripts can
     replace those objects. Both paths check the login origin and the form action. The site that receives the

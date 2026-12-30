@@ -55,7 +55,7 @@ import door_render
 import door_targets
 import ops
 import vault
-from leftovers import ROOT, hub_source
+from leftovers import ROOT, TEST_DIR, hub_source
 
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEBBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5f"     # an example host key
 KEY2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyOfAnotherServerWithTheSameName0000000"    # of another server
@@ -134,7 +134,7 @@ ACCESS = {
 
 
 def load_tests(loader, _tests, _pattern):
-    return unittest.TestSuite(cls(name) for cls in (Access, Callers, Look, DoorSelf, Databases, RuleArguments, Refusals, OwnCalls, Order,
+    return unittest.TestSuite(cls(name) for cls in (ThisFile, Access, Callers, Look, DoorSelf, Databases, RuleArguments, Refusals, OwnCalls, Order,
                                                     HubLine, HubRights, HubStart, GitHubFacts, SyncRuns, CommitChecks, PruneParts, Prunes, Vault, AuditReplay, AWSRole,
                                                     OwnerYes, CallHash, ScriptsAndRuns, FullAccess, Routes, MadeDeletes,
                                                     HostPath, AppSettingsPath, ScriptPath, HostUpdates, KeyCardAccount,
@@ -148,6 +148,23 @@ def load_tests(loader, _tests, _pattern):
                                                     GitHubTree, WorkflowForm, WorkflowFormRun, Sources,
                                                     RetiredFiles, PowerOffOn, KustomizeFolders)
                               for name in cls.__dict__ if name.startswith("test_"))
+
+
+class ThisFile(unittest.TestCase):
+    """This file itself. CI has no helm and skips each test that renders, so it says nothing when such a test breaks."""
+
+    def test_each_name_is_bound_once_and_each_class_of_tests_is_loaded(self):
+        """A constant bound a second time far below changed what an older test read (#845 bound ISSUER again, and
+        SecretReferences was red wherever helm is). A class that load_tests does not name never runs."""
+        with open(os.path.join(TEST_DIR, os.path.basename(__file__)), encoding="utf-8") as f:
+            body = ast.parse(f.read()).body
+        bound = [n.name for n in body if isinstance(n, (ast.FunctionDef, ast.ClassDef))] + \
+            [x.id for n in body if isinstance(n, ast.Assign) for t in n.targets for x in ast.walk(t)
+             if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)]
+        self.assertEqual(sorted({name for name in bound if bound.count(name) > 1}), [])
+        written = {c for c in globals().values() if isinstance(c, type) and c.__module__ == __name__
+                   and any(name.startswith("test_") for name in vars(c))}
+        self.assertEqual(written - {type(test) for test in load_tests(None, None, None)}, set())
 
 
 class Stubs:
@@ -16835,7 +16852,7 @@ def releases(**changed):
 SCRIPT_PATH = ".github/scripts/hetzner/check-workflow-authorized-actors.rb"
 TERRAFORM_PATH = "infra/hetzner/main.tf"
 DAEMONSET_PATH = "hetzner-platform/kured-browser/daemonset.yaml"
-ISSUER_PATH = "_config/hetzner/cert-manager-argocd.yaml"
+CERT_APP_PATH = "_config/hetzner/cert-manager-argocd.yaml"
 LIFECYCLE_PATH = ".github/config/version-lifecycle.json"
 FORM_BASE = {
     SCRIPT_PATH: """# frozen_string_literal: true
@@ -16877,7 +16894,7 @@ spec:
             - --period=5m
 """,
     LIFECYCLE_PATH: '{"kubernetes": {"version": "1.34", "ends": "2027-10-27"}}\n'}
-ISSUER = """apiVersion: argoproj.io/v1alpha1
+CERT_APP = """apiVersion: argoproj.io/v1alpha1
 kind: AppProject
 metadata:
   name: cert-manager
@@ -16914,7 +16931,7 @@ FORM_CHANGES = {
     "alert-filter-regexp" = "^(NodeNotReady|RestartHold)$"
 """, FORM_BASE[TERRAFORM_PATH]),
     DAEMONSET_PATH: FORM_BASE[DAEMONSET_PATH] + "            - --lock-release-delay=30m\n",
-    ISSUER_PATH: ISSUER,
+    CERT_APP_PATH: CERT_APP,
     LIFECYCLE_PATH: FORM_BASE[LIFECYCLE_PATH].replace("1.34", "1.35")}
 
 
@@ -17298,27 +17315,27 @@ class WorkflowForm(unittest.TestCase):
     def test_the_certificate_file_is_only_added(self):
         """_config/ holds the repository's Applications and stays closed to a push. The form adds this one file there,
         and once the default branch has it, in any form, a person changes it."""
-        self.passes(ISSUER, path=ISSUER_PATH, tree=("_config/hetzner/other.yaml",))
-        self.refuses(ISSUER, "on the default branch already", path=ISSUER_PATH, tree=(ISSUER_PATH,))
+        self.passes(CERT_APP, path=CERT_APP_PATH, tree=("_config/hetzner/other.yaml",))
+        self.refuses(CERT_APP, "on the default branch already", path=CERT_APP_PATH, tree=(CERT_APP_PATH,))
         # its project may name the kinds that the chart makes, a Secret too; an object of that kind is refused
         names = "  namespaceResourceWhitelist:\n    - group: ''\n      kind: Secret\n"
-        self.passes(ISSUER.replace("---\n", names + "---\n"), path=ISSUER_PATH)
+        self.passes(CERT_APP.replace("---\n", names + "---\n"), path=CERT_APP_PATH)
         secret = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: account-key\nstringData:\n  key: a\n"
-        for path in (ISSUER_PATH, DAEMONSET_PATH):
+        for path in (CERT_APP_PATH, DAEMONSET_PATH):
             with self.subTest(secret=path):
                 self.refuses(FORM_CHANGES[path] + "---\n" + secret, "holds a Secret, which", path=path)
         for kind in ("folder", "link"):
             with self.subTest(kind=kind):
-                self.refuses(ISSUER, path=ISSUER_PATH, lookups={"default_tree": lambda: {ISSUER_PATH: kind}})
-        for path in (ISSUER_PATH, "_config/hetzner/other.yaml"):
+                self.refuses(CERT_APP, path=CERT_APP_PATH, lookups={"default_tree": lambda: {CERT_APP_PATH: kind}})
+        for path in (CERT_APP_PATH, "_config/hetzner/other.yaml"):
             with self.subTest(push=path):
-                self.assertEqual(self.decide((path, ISSUER), op="push").kind, "refused")
+                self.assertEqual(self.decide((path, CERT_APP), op="push").kind, "refused")
 
     def test_a_named_file_holds_no_secret_in_any_style(self):
         """The pull request shows its files before anyone merges it, so the form takes no named file that the filter of
         a read keeps back: a Secret with a quoted key, a tag or in flow style, which the block patterns do not read,
         and a private key in any of the files."""
-        for path in (ISSUER_PATH, DAEMONSET_PATH):
+        for path in (CERT_APP_PATH, DAEMONSET_PATH):
             for name, more in (("quoted key", '---\n"kind": Secret\napiVersion: v1\n'),
                                ("flow", '---\n{"apiVersion": "v1", "kind": "Secret", "data": {"k": "eA=="}}\n'),
                                ("tag", "---\napiVersion: v1\nkind: !!str Secret\n"),
@@ -17327,7 +17344,7 @@ class WorkflowForm(unittest.TestCase):
                                ("explicit key", "---\n? kind\n: Secret\n")):
                 with self.subTest(path=path, name=name):
                     self.refuses(FORM_CHANGES[path] + more, "a Secret, which", path=path)
-        for path in (TERRAFORM_PATH, DAEMONSET_PATH, ISSUER_PATH):
+        for path in (TERRAFORM_PATH, DAEMONSET_PATH, CERT_APP_PATH):
             with self.subTest(path=path, name="private key"):
                 self.refuses(FORM_CHANGES[path] + "# -----BEGIN PRIVATE KEY-----\n", "a Secret, which", path=path)
         self.refuses('{"key": "-----BEGIN PRIVATE KEY-----"}\n', "a Secret, which", path=LIFECYCLE_PATH)
@@ -17337,7 +17354,7 @@ class WorkflowForm(unittest.TestCase):
         that shows nothing as a space, and a letter of another alphabet as the one it looks like. The owner's
         register of open services holds in the form too. A push writes to the default branch with no merge: this
         change opens none for the files that it refuses (a .tf file's push is decided as before, by its rule)."""
-        for path in (SCRIPT_PATH, TERRAFORM_PATH, DAEMONSET_PATH, ISSUER_PATH, LIFECYCLE_PATH):
+        for path in (SCRIPT_PATH, TERRAFORM_PATH, DAEMONSET_PATH, CERT_APP_PATH, LIFECYCLE_PATH):
             text = FORM_CHANGES[path].encode()
             for name, data, why in (("direction", text + "# \u202e\n".encode(), " has a character"),
                                     ("zero width", text + "# \u200b\n".encode(), " has a character"),
@@ -17364,7 +17381,7 @@ class WorkflowForm(unittest.TestCase):
         self.assertTrue(d.why.startswith(door_targets.GITOPS_FORMS), d.why)
         for path in FORM_CHANGES:
             self.assertIn(path, d.why)
-        self.assertIn(ISSUER_PATH + " (only as a new file)", d.why)
+        self.assertIn(CERT_APP_PATH + " (only as a new file)", d.why)
         self.assertEqual(self.decide(target="gitops:one-org/cluster", op="help", content=b"").why,
                          door_targets.GITOPS_FORMS)
 
@@ -17516,7 +17533,7 @@ class WorkflowFormRun(DoorCase):
             ("GET", f"{self.REPO}/git/trees/{HEAD_SHA}?recursive=1"): (200, git_tree(list(FORM_BASE))),
             ("GET", script): (200, {"type": "file", "path": SCRIPT_PATH, "encoding": "base64",
                                     "content": base64.b64encode(FORM_BASE[SCRIPT_PATH].encode()).decode()})})
-        files = [(FORM_PATH, RESTART_WORKFLOW), (SCRIPT_PATH, FORM_CHANGES[SCRIPT_PATH]), (ISSUER_PATH, ISSUER)]
+        files = [(FORM_PATH, RESTART_WORKFLOW), (SCRIPT_PATH, FORM_CHANGES[SCRIPT_PATH]), (CERT_APP_PATH, CERT_APP)]
         got = self.call(ONE, FORM_TARGET, "workflow-pr", content=form_content(*files))
         self.assertEqual((got["ok"], got["kind"]), (True, "own"), got)
         [tree] = [d for m, u, d in self.calls if (m, u) == ("POST", f"{self.REPO}/git/trees")]
@@ -17527,7 +17544,7 @@ class WorkflowFormRun(DoorCase):
         self.assertEqual(pull["base"], "main")
         [others] = [line for line in pull["body"].split("\n") if line.startswith("Not a workflow file: ")]
         self.assertIn(SCRIPT_PATH, others)
-        self.assertIn(ISSUER_PATH, others)
+        self.assertIn(CERT_APP_PATH, others)
         self.assertNotIn(FORM_PATH, others)
         self.assertNotIn(TERRAFORM_PATH, others)
         for name, words, change in (
@@ -17537,7 +17554,7 @@ class WorkflowFormRun(DoorCase):
                 ("GitHub does not answer", "GitHub answered 502", {("GET", script): (502, {})}),
                 ("the certificate file is there", "on the default branch already", {
                     ("GET", f"{self.REPO}/git/trees/{HEAD_SHA}?recursive=1"): (
-                        200, git_tree([*FORM_BASE, ISSUER_PATH]))})):
+                        200, git_tree([*FORM_BASE, CERT_APP_PATH]))})):
             with self.subTest(name), patch.dict(self.answers, change):
                 self.calls.clear()
                 self.made.clear()
@@ -17552,7 +17569,7 @@ class WorkflowFormRun(DoorCase):
         access, other = copy.deepcopy(FORM_ACCESS), "d4" * 20
         access["agents"]["ops-one"]["repos"][FORM_REPO]["branch"] = "release"
         self.write_access(access)
-        there = {HEAD_SHA: (FORM_BASE[SCRIPT_PATH], list(FORM_BASE)), other: ("x = 1\n", [*FORM_BASE, ISSUER_PATH])}
+        there = {HEAD_SHA: (FORM_BASE[SCRIPT_PATH], list(FORM_BASE)), other: ("x = 1\n", [*FORM_BASE, CERT_APP_PATH])}
 
         def at(sha, script, files):
             return {("GET", f"{self.REPO}/git/trees/{sha}?recursive=1"): (200, git_tree(files)),
@@ -17560,7 +17577,7 @@ class WorkflowFormRun(DoorCase):
                         "type": "file", "path": SCRIPT_PATH, "encoding": "base64",
                         "content": base64.b64encode(script.encode()).decode()})}
         self.answers[("GET", f"{self.REPO}/git/ref/heads/release")] = (200, {"object": {"sha": other}})
-        content = form_content((SCRIPT_PATH, FORM_CHANGES[SCRIPT_PATH]), (ISSUER_PATH, ISSUER))
+        content = form_content((SCRIPT_PATH, FORM_CHANGES[SCRIPT_PATH]), (CERT_APP_PATH, CERT_APP))
         for sha, (script, files) in there.items():
             self.answers.update(at(sha, script, files))
         got = self.call(ONE, FORM_TARGET, "workflow-pr", content=content)
@@ -17571,7 +17588,7 @@ class WorkflowFormRun(DoorCase):
         for sha, (script, files) in zip(there, reversed(list(there.values()))):
             self.answers.update(at(sha, script, files))
         for path, text, words in ((SCRIPT_PATH, FORM_CHANGES[SCRIPT_PATH], "every other byte stays"),
-                                  (ISSUER_PATH, ISSUER, "on the default branch already")):
+                                  (CERT_APP_PATH, CERT_APP, "on the default branch already")):
             with self.subTest(path=path):
                 self.calls.clear()
                 self.made.clear()

@@ -339,10 +339,13 @@ sudo python3 Vault/install.py --app "<build>/Fleet Vault.app" --user <mac user> 
 `com.agentfleet.vault.update` runs `/Library/Application Support/Fleet Vault/update.zsh`
 at load and every hour. Each app release carries the signed vault inside the app, and
 the updater takes it from the release channel (with the fleet's id, `entitlement.fleet`
-of `GET /ui/releases`), checks it as the installer checks a build, puts it in place only
-when its build number is higher, and starts the vault again; its log is `update.log`
-beside it. A Mac whose vault was installed before the updater gets it alone, with no
-change to the app or its configuration:
+of `GET /ui/releases`), checks our release key's signature and the track with root's own
+copy of the vault in that folder, checks the vault as the installer checks a build, puts
+it in place only when its build number is higher, and starts the vault again; its log is
+`update.log` beside it. A Mac whose Fleet Vault is 0.3.26 or newer gets the updater
+alone, with no change to the app or its configuration. An older Fleet Vault cannot check
+a build for it, so there the command changes nothing and says so; install a newer one with
+`--app`, as above:
 
 ```sh
 sudo python3 Vault/install.py --updater-only --fleet <fleet id>
