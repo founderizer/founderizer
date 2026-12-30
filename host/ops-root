@@ -9030,9 +9030,12 @@ WantedBy=timers.target
 """
 
 # Machine-level maintenance comes from root's signed release. No service user's checkout or
-# environment is on Python's search path.
+# environment is on Python's search path. The release's copy is made beside the one that is there and takes its place
+# when all of it is on the disk; from then on nothing writes in it. This program is not part of that copy, so each run
+# can put a copy right that is not whole.
 MACHINE_REPAIR = """import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -9066,28 +9069,78 @@ if release is not None:
     if not re.fullmatch("[0-9a-f]{40}", revision):
         sys.exit("invalid signed host release")
     kit = Path("/usr/local/lib/founderizer-hardening/kit")
+    new, old = kit.with_name("kit.next"), kit.with_name("kit.old")
     if not trusted_path(kit.parent):
         sys.exit("the maintenance directory is not root's")
+    if old.is_dir() and not kit.exists():
+        old.rename(kit)     # a run stopped between its two renames
     kit.mkdir(mode=0o700, exist_ok=True)
     if not trusted_tree(kit):
         sys.exit("the maintenance checkout is not root's")
+    for rest in (new, old):
+        shutil.rmtree(rest, ignore_errors=True)
     env = {"PATH": "/usr/bin:/bin", "HOME": "/", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-           "GIT_TERMINAL_PROMPT": "0"}
-    def git(*args, check=True):
-        return subprocess.run(["/usr/bin/git", "-c", "core.hooksPath=/dev/null", *args], cwd=kit, env=env,
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180, check=check)
-    if not (kit / ".git").is_dir():
-        git("init", "--quiet")
-    held = git("rev-parse", "--verify", "HEAD", check=False).stdout.strip()
-    if held != revision:
+           "GIT_TERMINAL_PROMPT": "0", "GIT_CEILING_DIRECTORIES": str(kit.parent), "GIT_OPTIONAL_LOCKS": "0",
+           "GIT_DEFAULT_HASH": "sha1", "GIT_DEFAULT_REF_FORMAT": "files"}
+    def git(*args, at=kit, check=True, limit=180, **more):      # seconds; the service has 40 minutes for the run
+        # no clean-up of git's own after a fetch: a later git leaves it running, and nothing may write after the sync
+        call = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false", *args]
+        try:
+            return subprocess.run(call, cwd=at, env={**env, **more}, stdin=subprocess.DEVNULL, capture_output=True,
+                                  errors="replace", timeout=limit, check=check)
+        except subprocess.TimeoutExpired:
+            if check:
+                raise
+            return subprocess.CompletedProcess(call, 124, "", "")
+    for lock in list((kit / ".git").rglob("*.lock")):
+        lock.unlink()       # of a run that was ended: no other program works in this clone
+    index = kit / ".git/index"
+    if index.is_file() and index.stat().st_mtime != 1:
+        os.utime(index, (1, 1))     # git goes by a file's size and time only when its index is newer than the file
+    # What the clone holds: its commit. When git cannot read that, each name in HEAD's file and in git's own log: all of
+    # them are releases that it held, and a cut can take any part of the two files.
+    held, names = git("rev-parse", "--verify", "HEAD^{commit}", check=False).stdout.split(), []
+    for file in (kit / ".git/HEAD", kit / ".git/logs/HEAD"):
+        if not held and file.is_file():
+            names += re.findall("(?!0{40})[0-9a-f]{40}", file.read_text(errors="replace"))
+    state = git("status", "--porcelain", "--ignored", check=False)      # the release's files and no other
+    if held != [revision] or state.returncode or state.stdout:
+        # another release, or a clone that is not whole: a new one beside it, and then the two change places
         source = Path("/usr/local/lib/fleet-vault/source.git")
         local = source.is_dir() and trusted_path(source) and not git("--git-dir=" + str(source), "cat-file",
                     "-e", revision + "^{commit}", check=False).returncode
-        origin = str(source) if local else "https://github.com/founderizer/founderizer.git"
-        git("fetch", "--no-tags", origin, revision)
-        if held and git("merge-base", "--is-ancestor", held, revision, check=False).returncode:
-            sys.exit("the signed host release is older than its maintenance code")
-        git("checkout", "--detach", "--force", revision)
+        origins = [str(source)] * bool(local) + ["https://github.com/founderizer/founderizer.git"]
+        # What the clone before has comes from there, so the source sends only what is new. When that fails, or takes
+        # too long, all of it comes from the source, and then from the public one, each time in a new folder.
+        ways = [(name, origins[0]) for name in (held + names)[-1:]] + [("", origin) for origin in origins]
+        try:
+            for number, (had, origin) in enumerate(ways, 1):
+                shutil.rmtree(new, ignore_errors=True)
+                new.mkdir(mode=0o700)
+                git("init", "--quiet", at=new)
+                if had and git("fetch", "--no-tags", str(kit), had, at=new, check=False).returncode:
+                    continue
+                if not git("fetch", "--no-tags", *["--negotiation-tip=" + had] * bool(had), origin, revision, at=new,
+                           check=number == len(ways), limit=400).returncode:
+                    break
+            for name in dict.fromkeys(held + names):
+                # a name is a release only when the clone before still has its commit, or a source knows it
+                if git("merge-base", "--is-ancestor", name, revision, at=new, check=False).returncode and (not git(
+                        "cat-file", "-e", name + "^{commit}", at=new, check=False,
+                        GIT_OBJECT_DIRECTORY=str(kit / ".git/objects")).returncode or any(
+                        not git("fetch", "--no-tags", "--negotiation-tip=" + revision, origin, name, at=new,
+                                check=False).returncode for origin in origins)):
+                    sys.exit("the signed host release is older than its maintenance code")
+            git("checkout", "--detach", revision, at=new)
+            if not trusted_tree(new):
+                sys.exit("the new maintenance checkout is not root's alone")
+            os.utime(new / ".git/index", (1, 1))
+            subprocess.run(["sync", "-f", str(new)], env=env, timeout=300, check=True)      # all of its file system
+            kit.rename(old)
+            new.rename(kit)
+        finally:
+            for rest in (new, old) if kit.is_dir() else (new,):
+                shutil.rmtree(rest, ignore_errors=True)
     if git("rev-parse", "HEAD").stdout.strip() != revision:
         sys.exit("the signed host release is not checked out")
 if not kit.is_dir():
@@ -9095,10 +9148,12 @@ if not kit.is_dir():
 if not trusted_tree(kit):
     sys.exit("the root kit has a file that root does not control")
 sys.path.insert(0, str(kit))
+sys.dont_write_bytecode = True
 import hubsetup
+if not hasattr(hubsetup, "maintain_machine"):
+    sys.exit("the root kit's hubsetup.py has no maintenance in it")
 if Path("/usr/local/lib/founderizer-hardening/baseline").is_file():
-    if hasattr(hubsetup, "maintain_machine"):
-        hubsetup.maintain_machine(hub=hub_kit.is_dir() and trusted_path(hub_kit))
+    hubsetup.maintain_machine(hub=hub_kit.is_dir() and trusted_path(hub_kit))
 # A server whose SSH file is its owner's own takes the upkeep from the first release that knows such a server: an
 # older one would write over what that owner set by hand. The hub's own steps stay out there.
 elif hasattr(hubsetup, "UPKEEP_OFF"):

@@ -258,6 +258,394 @@ class ServerUpkeep(unittest.TestCase):
         self.assertEqual(os.path.dirname(hubsetup.UPKEEP_OFF), self.ops.SSH_KEEP)
 
 
+# Before the program's text: the run ends before its step N (a command, a rename or a removal). A checkout
+# is a step with a middle: it leaves git's lock and a file with nothing in it.
+UPKEEP_ENDS = """import os, shutil, subprocess
+from pathlib import Path
+left = [%d]
+def step(real):
+    def run(*args, **given):
+        left[0] -= 1
+        if not left[0]:
+            if "checkout" in args[0:1] + tuple(args[0] if isinstance(args[0], list) else ()):
+                real(*args, **given)
+                Path(given["cwd"], "hubsetup.py").write_text("")
+                Path(given["cwd"], ".git/index.lock").touch()
+            %s
+        return real(*args, **given)
+    return run
+subprocess.run, Path.rename, shutil.rmtree = map(step, (subprocess.run, Path.rename, shutil.rmtree))
+"""
+
+# A copy that takes too long to read, by its path.
+UPKEEP_SLOW = """import subprocess
+from pathlib import Path
+def run(call, **given):
+    if "fetch" in call and %r in call:
+        Path(given["cwd"], ".git/objects/pack/tmp_pack_1").touch()
+        raise subprocess.TimeoutExpired(call, given["timeout"])
+    if "fetch" in call:
+        assert given["timeout"] > 210       # all of the history on a slow line
+    return real_run(call, **given)
+subprocess.run = run
+"""
+
+
+class UpkeepCopy(unittest.TestCase):
+    """The copy of the release from which root's upkeep runs (MACHINE_REPAIR). It is made beside the one that is there
+    and takes its place whole; a run that finds a copy that is not the release's makes it again. The program runs as the
+    service starts it, with root's paths under a folder of the test's own and real git."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="fleet-upkeep-copy-")
+        self.addCleanup(folder.cleanup)
+        self.root, self.number, self.text = Path(folder.name), 0, door_targets.OPS_ROOT.MACHINE_REPAIR
+        self.keep, self.work = Path(folder.name + door_targets.OPS_ROOT.SSH_KEEP), self.root / "work"
+        self.kit, self.new, self.old = (self.keep / name for name in ("kit", "kit.next", "kit.old"))
+        self.source, self.ran = self.root / "usr/local/lib/fleet-vault/source.git", self.root / "ran"
+        self.public = self.root / "public.git"          # in the place of the public repository; most tests have none
+        self.floor = self.source.parent / "release-floor"
+        for made in (self.work, self.source, self.keep):
+            made.mkdir(parents=True)
+        self.git("init", "-q", "--bare", at=self.source)
+        self.git("init", "-q", at=self.root)            # a folder above can be a git repository too
+        self.git("commit", "-q", "--allow-empty", "-m", "another one", at=self.root)
+        self.git("init", "-q", "-b", "main")
+        for name in range(100):                         # git keeps a fetch of so many objects as one pack
+            (self.work / f"file-{name}").write_text(f"{name}\n")
+        (self.work / ".gitignore").write_text("__pycache__/\n")
+        self.releases, self.whole = [], self.root / "whole"
+        self.release()
+
+    def git(self, *args, at=None):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c",
+                               "commit.gpgsign=false", *args], cwd=at or self.work, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def release(self, more=""):
+        "The server takes a new signed release, whose maintenance writes its number."
+        self.number = len(self.releases) + 1
+        (self.work / "hubsetup.py").write_text(
+            f"UPKEEP_OFF = 'a file'\ndef maintain_machine(**_):\n    with open({str(self.ran)!r}, 'w') as f:\n"
+            f"        f.write('{self.number}')\n{'#' * self.number}\n{more}")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", f"release {self.number}")
+        self.git("push", "-q", str(self.source), "HEAD:refs/heads/main")
+        self.releases.append(self.git("rev-parse", "HEAD") + "\n")
+        self.takes(self.number)
+
+    def takes(self, number):
+        self.number = number
+        self.floor.write_text(self.releases[number - 1])
+
+    def start(self, *changes, before="", roots=False):
+        """(exit status, the release whose maintenance ran or None, what the program said). `changes`: (old, new) in its
+        text; `roots`: the look at who can write a file stays, for this test's user in root's place. This machine's own
+        disk is not told to write for it."""
+        text = ("import subprocess\nreal_run = subprocess.run\nsubprocess.run = lambda call, **given: "
+                "None if call[0] == 'sync' else real_run(call, **given)\n") + before
+        text += self.text.replace('Path("/', f'Path("{self.root}/')
+        changes += (("https://github.com/founderizer/founderizer.git", str(self.public)),)
+        if roots:
+            changes += (("st_uid == 0", f"st_uid == {os.getuid()}"), ("(path, *path.parents)", "(path,)"))
+        else:
+            changes += (("return info", "return True or info"),)
+        for old, new in changes:
+            self.assertEqual(text.count(old), 1, old)
+            text = text.replace(old, new)
+        self.ran.unlink(missing_ok=True)
+        done = subprocess.run([sys.executable, "-I", "-c", text], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True)
+        return done.returncode, int(self.ran.read_text()) if self.ran.exists() else None, done.stderr
+
+    def holds(self, *numbers, at=None):
+        "The copy is this release whole, or one of these."
+        said = self.git("log", "-1", "--format=%s", at=at or self.kit)
+        self.assertIn(said, [f"release {number}" for number in numbers])
+        self.assertEqual(self.git("--no-optional-locks", "status", "--porcelain", at=at or self.kit), "")
+
+    def alone(self):
+        self.assertEqual(sorted(path.name for path in self.keep.iterdir()), ["kit"])
+
+    def fresh(self):
+        "A server with a whole copy of release 2, from a run of its own. Release 1 is older, and release 3 is there."
+        if not self.whole.exists():
+            self.release()
+            self.good()
+            self.keep.rename(self.whole)
+            self.release()
+        subprocess.run(["rm", "-rf", str(self.keep)], check=True)
+        subprocess.run(["cp", "-a", str(self.whole), str(self.keep)], check=True)
+        self.takes(2)
+
+    def good(self):
+        "The next run of the timer: the maintenance of the server's release runs, from a whole copy, and no rest stays."
+        self.assertEqual(self.start(), (0, self.number, ""))
+        self.holds(self.number)
+        self.alone()
+        self.assertEqual(list(self.kit.rglob("*.lock")), [])
+        self.git("fsck", "--full", at=self.kit)
+
+    def empty(self, *paths):
+        self.assertTrue(paths)
+        for path in paths:
+            path.chmod(0o644)
+            path.write_bytes(b"")
+
+    def hurt(self):
+        "Each way in which a copy is not whole, by its name."
+        dot, objects = self.kit / ".git", self.kit / ".git/objects"
+
+        def bytecode():
+            subprocess.run([sys.executable, "-I", "-c", f"import sys\nsys.path[:0] = [{str(self.kit)!r}]\n"
+                            "import hubsetup"], check=True)
+            os.truncate(self.kit / f"__pycache__/hubsetup.{sys.implementation.cache_tag}.pyc", 40)
+
+        def zeros():
+            "As git's index knows it: the same size and the same time. This test's folder is a copy, with other inodes."
+            path = self.kit / "hubsetup.py"
+            info = path.stat()
+            path.write_bytes(bytes(info.st_size))
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+            os.utime(dot / "index", (info.st_mtime + 9, info.st_mtime + 9))
+            for name, value in (("trustctime", "false"), ("checkStat", "minimal")):
+                self.git("config", "core." + name, value, at=self.kit)
+            self.assertEqual(self.git("--no-optional-locks", "status", "--porcelain", at=self.kit), "")
+
+        def put(path, old, new):
+            data = path.read_bytes()
+            self.assertEqual(data.count(old), 1)
+            path.write_bytes(data.replace(old, new))
+
+        def log(lost=0, more=""):
+            "Git's log with a line for each of the two releases, without so many of its last letters, or with some more."
+            first, second = (release.strip() for release in self.releases[:2])
+            text = "".join(f"{one} {two} t <t> 1 +0000\tcheckout\n"
+                           for one, two in (("0" * 40, first), (first, second)))
+            (dot / "logs/HEAD").write_text(text[:len(text) - lost] + more)
+
+        return {"an empty file": lambda: self.empty(self.kit / "hubsetup.py"),
+                "a file that is not there": (self.kit / "hubsetup.py").unlink,
+                "a file of zeros": zeros,
+                "bytecode that ends early": bytecode,
+                "an empty index": lambda: self.empty(dot / "index"),
+                "an index that git names in no text": lambda: put(dot / "index", b"TREE", b"\xff\xfe\xfdE"),
+                "settings that git names in no text": lambda: put(dot / "config", b"version = 0", b"version = \xa00"),
+                "an empty HEAD": lambda: (log(), self.empty(dot / "HEAD")),
+                "a HEAD that names no commit": lambda: (dot / "HEAD").write_text("1" * 40 + "\n"),
+                "a HEAD that names no commit, and an empty log": lambda: (
+                    (dot / "HEAD").write_text("1" * 40 + "\n"), self.empty(dot / "logs/HEAD")),
+                "a lock on the index": (dot / "index.lock").touch,
+                "a lock on HEAD": (dot / "HEAD.lock").touch,
+                "empty objects": lambda: self.empty(*objects.glob("[0-9a-f][0-9a-f]/*"), *objects.glob("pack/*.pack")),
+                "no objects, and an empty file": lambda: (self.empty(self.kit / "hubsetup.py"), [
+                    path.unlink() for path in objects.glob("*/*") if path.is_file()]),
+                "no objects, and an empty log": lambda: (self.empty(dot / "logs/HEAD"), [
+                    path.unlink() for path in objects.glob("*/*") if path.is_file()]),
+                "no objects, and a log that ends early": lambda: (log(lost=50), [
+                    path.unlink() for path in objects.glob("*/*") if path.is_file()]),
+                "no folder for objects, and a log that ends early": lambda: (
+                    log(lost=50), subprocess.run(["rm", "-rf", str(objects)], check=True)),
+                "no folder for objects, an empty HEAD, and a log that ends at a name of no release": lambda: (
+                    log(more=f"{self.releases[1].strip()} {'4' * 40} "), self.empty(dot / "HEAD"),
+                    subprocess.run(["rm", "-rf", str(objects)], check=True)),
+                "nothing in any file": lambda: self.empty(*(path for path in self.kit.rglob("*") if path.is_file())),
+                "no .git": lambda: subprocess.run(["rm", "-rf", str(dot)], check=True)}
+
+    def test_the_next_run_makes_a_copy_whole_that_is_not(self):
+        for what in self.hurt():
+            for comes in (False, True):
+                with self.subTest(what, next_release=comes):
+                    self.fresh()
+                    self.hurt()[what]()
+                    if comes:
+                        self.takes(3)
+                    self.good()
+                    self.takes(3)
+                    self.good()
+
+    def test_a_run_that_ends_at_any_step_leaves_a_copy_that_the_next_run_goes_on_from(self):
+        for first, stop in ((True, "os._exit(1)"), (False, "os._exit(1)"), (False, "raise OSError('the disk')")):
+            for number in range(1, 99):
+                with self.subTest(first=first, stop=stop, step=number):
+                    self.fresh()
+                    if first:
+                        subprocess.run(["rm", "-rf", str(self.kit)], check=True)
+                    else:
+                        self.takes(3)
+                    status, ran, _ = self.start(before=UPKEEP_ENDS % (number, stop))
+                    if not status:
+                        self.assertGreater(number, 5)
+                        break           # the run has no such step: all of them are done
+                    self.assertEqual((status, ran), (1, None))
+                    took = self.number
+                    if not first:       # one whole copy is always there, and an older release never takes its place
+                        self.holds(2, 3, at=self.kit if self.kit.exists() else self.old)
+                        self.takes(1)
+                        self.assertEqual(self.start()[:2], (1, None))
+                        self.takes(took)
+                    self.good()
+
+    def test_an_older_release_is_refused_also_when_the_copy_is_not_whole(self):
+        for what in ("nothing", *self.hurt()):
+            if what in ("a HEAD that names no commit, and an empty log", "nothing in any file", "no .git"):
+                continue            # as on a server with no copy yet: nothing names a release before it
+            with self.subTest(what):
+                self.fresh()
+                if what != "nothing":
+                    self.hurt()[what]()
+                self.takes(1)
+                status, ran, said = self.start()
+                self.assertEqual((status, ran), (1, None))
+                self.assertIn("the signed host release is older than its maintenance code", said)
+                self.alone()
+                self.takes(3)
+                self.good()
+        self.fresh()                    # and when only the public source knows the newer one
+        self.hurt()["no objects, and an empty log"]()
+        self.git("clone", "-q", "--bare", str(self.work), str(self.public))
+        subprocess.run(["rm", "-rf", str(self.source)], check=True)
+        self.git("init", "-q", "--bare", str(self.source))
+        self.git("push", "-q", str(self.source), self.releases[0].strip() + ":refs/heads/main")
+        self.takes(1)
+        older = (1, None, "the signed host release is older than its maintenance code\n")
+        self.assertEqual(self.start(before=f"""import subprocess
+def run(call, **given):
+    if {str(self.public)!r} in call:
+        assert "--negotiation-tip={self.releases[0].strip()}" in call       # not all of the history once more
+    return real_run(call, **given)
+subprocess.run = run
+"""), older)
+        subprocess.run(["rm", "-rf", str(self.public)], check=True)
+        for head in (None, "4" * 40 + "\n", ""):        # or when no source knows it, and its commit is in the copy
+            with self.subTest(head=head):
+                self.fresh()
+                if head is not None:
+                    self.hurt()["an empty HEAD"]()
+                    (self.kit / ".git/HEAD").write_text(head)
+                    with (self.kit / ".git/logs/HEAD").open("a") as log:
+                        log.write(f"{self.releases[1].strip()} {'4' * 40}")
+                self.takes(1)
+                self.assertEqual(self.start(before=UPKEEP_SLOW % str(self.kit) if head is None else ""), older)
+                self.alone()
+
+    def test_all_of_a_copy_is_on_the_disk_before_it_takes_the_place(self):
+        """Each file as it was when the program told the system to write all to the disk, and none came later. When the
+        disk did not take it all, the copy stays that is there. And no default of a later git changes the form."""
+        def files(folder):
+            return sorted([str(path.relative_to(folder)), info.st_ino, info.st_size, info.st_mtime_ns]
+                          for path in folder.rglob("*") for info in [path.lstat()] if path.is_file())
+
+        self.good()
+        self.release()
+        told, trace, git = self.root / "told", self.root / "trace", self.root / "git"
+        git.write_text(f"""#!/bin/sh
+export GIT_TRACE={trace} GIT_DEFAULT_HASH=${{GIT_DEFAULT_HASH-sha256}}
+export GIT_DEFAULT_REF_FORMAT=${{GIT_DEFAULT_REF_FORMAT-reftable}}
+exec /usr/bin/git "$@"
+""")
+        git.chmod(0o755)
+        self.assertEqual(self.start(('["sync", ', '["false", '))[:2], (1, None))
+        self.holds(self.number - 1)
+        self.alone()
+        self.assertEqual(self.start(('"/usr/bin/git"', f'"{git}"'), before=f"""import json, os, subprocess
+def told(call, **given):
+    if call[0] != "sync":
+        return real_run(call, **given)
+    assert call[:2] == ["sync", "-f"], call     # without -f only the folder's own names go to the disk
+    folder = call[-1]
+    with open({str(told)!r}, "a") as f:
+        f.write(json.dumps(sorted([os.path.relpath(os.path.join(at, name), folder), info.st_ino, info.st_size,
+            info.st_mtime_ns] for at, _, names in os.walk(folder) for name in names
+            for info in [os.lstat(os.path.join(at, name))])) + "\\n")
+subprocess.run = told
+"""), (0, self.number, ""))
+        self.assertEqual([json.loads(line) for line in told.read_text().splitlines()], [files(self.kit)])
+        self.assertGreater(len(files(self.kit)), 100)
+        self.assertTrue((self.kit / ".git/logs/HEAD").is_file())
+        self.assertIn("checkout --detach", trace.read_text())
+        self.assertNotRegex(trace.read_text(), "maintenance run|git gc")     # git's own, which can go on by itself
+
+    def test_many_releases_leave_one_small_copy_and_a_run_with_no_new_one_writes_nothing_in_it(self):
+        def files():
+            return {str(path): (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                    for path in self.kit.rglob("*") for info in [path.lstat()] if path.is_file()}
+
+        for turn in range(25):
+            self.release()
+            self.good()
+            objects = self.kit / ".git/objects"
+            packs, single = (len(list(objects.glob(kind))) for kind in ("pack/*.pack", "[0-9a-f][0-9a-f]/*"))
+            if turn:
+                self.assertEqual((packs, single), (1, 3), "more than the new release came from the source")
+        before = files()
+        self.good()
+        self.good()
+        self.assertEqual(files(), before)
+        self.assertEqual(self.git("status", "--porcelain", "--ignored", at=self.kit), "")
+        self.release()                  # a copy that takes too long to read: all comes from the source
+        self.assertEqual(self.start(before=UPKEEP_SLOW % str(self.kit)), (0, self.number, ""))
+        self.holds(self.number)
+        self.alone()
+        self.assertEqual(list(self.kit.rglob("tmp_*")), [])
+
+    def test_a_source_that_is_not_whole_is_passed_over(self):
+        """The server's own source has the new release's name but not all of it: the public one gives it."""
+        self.fresh()
+        self.takes(3)
+        blob = self.git("rev-parse", "HEAD:hubsetup.py")
+        self.empty(self.source / "objects" / blob[:2] / blob[2:])
+        self.assertEqual(self.start()[:2], (1, None))
+        self.holds(2)
+        self.alone()
+        self.git("clone", "-q", "--bare", str(self.work), str(self.public))
+        self.good()
+
+    def test_a_disk_with_no_room_leaves_the_copy_that_is_there(self):
+        """In the fetch, and in the checkout: the big file is small in git's pack."""
+        for room, more in ((1 << 10, ""), (1 << 17, "#" * (1 << 20))):
+            with self.subTest(room=room):
+                self.fresh()
+                self.release(more)
+                status, ran, _ = self.start(before="import resource\n"
+                                                   f"resource.setrlimit(resource.RLIMIT_FSIZE, ({room}, {room}))\n")
+                self.assertEqual((status, ran), (1, None))
+                self.holds(2)
+                self.alone()
+                self.good()
+
+    def test_a_copy_that_is_not_roots_alone_never_takes_the_place_and_never_runs(self):
+        self.assertEqual(self.start(roots=True), (0, self.number, ""))
+        self.release()
+        status, ran, said = self.start(before="import os\nos.umask(0o002)\n", roots=True)
+        self.assertEqual((status, ran), (1, None))
+        self.assertIn("the new maintenance checkout is not root's alone", said)
+        self.holds(self.number - 1)
+        self.alone()
+        self.assertEqual(self.start(roots=True), (0, self.number, ""))
+        for folder in (self.old, self.kit):         # a copy that comes back is looked at like the one in the place
+            with self.subTest(folder.name):
+                if folder == self.old:
+                    self.kit.rename(self.old)
+                (folder / "hubsetup.py").chmod(0o666)
+                status, ran, said = self.start(roots=True)
+                self.assertEqual((status, ran), (1, None))
+                self.assertIn("the maintenance checkout is not root's", said)
+
+    def test_a_kit_with_no_maintenance_in_it_is_not_a_good_run(self):
+        """A server that took no signed release yet runs the maintenance of root's kit."""
+        self.floor.unlink()
+        kit = self.root / "usr/local/lib/founderizer-kit"
+        kit.mkdir()
+        (kit / "hubsetup.py").write_bytes((self.work / "hubsetup.py").read_bytes())
+        self.assertEqual(self.start(), (0, self.number, ""))
+        for text in ("", "UPKEEP_OFF = 'a file'\n"):
+            (kit / "hubsetup.py").write_text(text)
+            status, ran, said = self.start()
+            self.assertEqual((status, ran), (1, None))
+            self.assertIn("hubsetup.py has no maintenance in it", said)
+
+
 class CentralVaultRelease(unittest.TestCase):
     """The central vault takes the hub's signed release from root's timer, with every Mac of the owner's closed. A bug
     here: a release that changes vault.py leaves the vault on the old program until a Mac opens (round 1 of R22)."""
