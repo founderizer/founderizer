@@ -1206,6 +1206,13 @@ CREATE TABLE IF NOT EXISTS review_round_events(repo TEXT NOT NULL, pr INTEGER NO
 CREATE TABLE IF NOT EXISTS repo_writers(repo TEXT NOT NULL COLLATE NOCASE, agent TEXT NOT NULL, since REAL NOT NULL,
   source TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS repo_writers_repo ON repo_writers(repo, agent);
+-- Each change of what an agent holds (B-1543, hub/team_changes.py "the numbered record of each change of access"). The
+-- id is the number of the change: it only rises, and no row is deleted, also not when the agent leaves. source: "team"
+-- (team.json), "profile" (a login that the agent's profile lists) or "gap" (what came before is not known, for every
+-- agent: agent and resource are NULL). was and level: the level before and after, NULL for no hold. revision: the
+-- commit of the configuration that made the change, and ts its time.
+CREATE TABLE IF NOT EXISTS hold_changes(id INTEGER PRIMARY KEY, ts REAL NOT NULL, agent TEXT, source TEXT NOT NULL,
+  resource TEXT, was TEXT, level TEXT, revision TEXT NOT NULL);
 
 """
 TOOL_KINDS = ("read", "edit", "delete", "move", "search", "execute", "think", "fetch", "other")

@@ -4691,6 +4691,7 @@ def save_profile(agent, base, sections):
     if new == old:
         return {"agent": agent, "sha256": current, "commit": rev, "revision": rev, "unchanged": True, "updates_requested": []}
     commit = commit_kit_file(path, new, f"Owner changed the {agent} profile")
+    hold_changes_keep()                         # B-1543: a profile can list a login, which is a hold of its own
     kv_set(PROFILE_CHANGED + agent, now())      # the head of the agent's notes compares it (notes_start_text)
     profile_orders_ended(agent)                 # F15: no order puts back a line that one took out before this save
     mgr = manager_name()

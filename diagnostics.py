@@ -680,7 +680,7 @@ CPU_THREADS = frozenset("""
     MainThread central-vault children-before ci-waits cloud-owner-wait cloud-revoked-later cloud-unix code_feed
     config-keyed config-ref-look config-ref-size connected-apps connected-apps-gate connected-apps-sync
     control-sign door-record drive-names error-report feed fetch-for-update github-reach github-repos
-    google-revokes handoff-check history-index history-unindex hub-hardening hub-stop integrity-check
+    google-revokes handoff-check history-index history-unindex hold-changes hub-hardening hub-stop integrity-check
     kit-own-unreadable kit-pack knowledge-pages launch-pin licence-poll logins-ahead machine-names parent-pipe pings
     read read-checks release-probe release-restart release-update repo-writers review-verdicts search-cache
     session-token-count skill-marks stall-watch tailnet-names teams-sweep timers w1-sent

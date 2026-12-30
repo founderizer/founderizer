@@ -1931,6 +1931,7 @@ def apply_team(new, left=()):
     contacts_v2_on()            # plan P1: the one conversion of the roles, the first time the setting is on
     settings_checked()          # the grants and the Tools boxes change here: a key, a shell and the web together
     key_swap_checked()          # Part B of the key swap: a server whose agents changed can wait for the owner's word
+    hold_changes_keep()         # B-1543: every path that changes an agent's access in team.json ends here
     changed()                   # team.json is not in the database: its change is counted here (live_changes)
     capp_sync_later()           # the connected apps' socket follows hub.connect (nothing runs while it cannot be on)
     # Track B · B1 (S-R1): revoke cloud certs of any owner device removed by reload, restore, or devices_off_machines.

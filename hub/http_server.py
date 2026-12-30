@@ -3639,6 +3639,8 @@ def main():
     threading.Thread(target=skill_marks_warm, name="skill-marks", daemon=True).start()     # the start list's marks
     # B-374: who could ever write to each repository, from the configuration's history (about 1 s for 1,900 versions)
     threading.Thread(target=repo_writers_start, name="repo-writers", daemon=True).start()
+    # B-1543: the changes of access that a stop cut, or that came while no hub ran, get their numbers
+    threading.Thread(target=hold_changes_keep, name="hold-changes", daemon=True).start()
     # F14-3, part 3b: the index lets go of the words of session records that the raw sweep took
     threading.Thread(target=history_unindexer, name="history-unindex", daemon=True).start()
     diagnostics.watch_stalls()      # Hub core: a stall names itself in faults (kind "stall"), after the start's own work

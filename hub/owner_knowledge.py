@@ -2462,19 +2462,23 @@ def git_plain_run(argv, timeout=20, cwd=None):
         return 1, "", str(e)
 
 
-def git_kit(*args, timeout=30, folder=None, errors="strict"):
+def git_kit(*args, timeout=30, folder=None, errors="strict", raw=False):
     """(exit code, output, errors) of one git command in the hub checkout. errors: "surrogateescape" for a read of text
     that another writer can set (a message, a file name), which need not be UTF-8: a strict read raised and stopped
     each write (Door's readers of round 7). git's own objects, as lifecycle.skill_rows reads: a ref of `git replace` in
     the checkout gives no commit another author or message (Door's readers of round 8). The hub's own settings and
     environment (GIT_OWN_SETTINGS, git_who_env): no gitconfig of the hub's OS user moves its fetches and pushes, or
-    runs a hook or a program at them (Door's readers of rounds 13 and 14)."""
+    runs a hook or a program at them (Door's readers of rounds 13 and 14). raw: the output as git wrote it, for a read
+    with -z of text that another writer can set. Python's text mode makes a line end of a carriage return, and the
+    strip takes what stands at the ends."""
     try:
-        r = subprocess.run(["git", *GIT_OWN_SETTINGS, "-C", folder or kit_dir(), *args], capture_output=True, text=True,
-                           timeout=timeout, stdin=subprocess.DEVNULL, errors=errors,
+        r = subprocess.run(["git", *GIT_OWN_SETTINGS, "-C", folder or kit_dir(), *args], capture_output=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL, text=not raw, errors=None if raw else errors,
                            env={**git_who_env(), "GIT_NO_REPLACE_OBJECTS": "1"})
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", str(e)
+    if raw:
+        return r.returncode, r.stdout.decode("utf-8", errors), r.stderr.decode("utf-8", "replace").strip()
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 

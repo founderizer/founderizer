@@ -11,7 +11,9 @@ import base64
 import hashlib
 import inspect
 import json
+import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -41,6 +43,28 @@ class Devices(test_ui_api.OwnerAPI):
     def setUp(self):
         super().setUp()
         hub.TEAM["owner_devices"] = {"iphone": {"label": "iPhone", "address": PHONE}}
+
+    def own_kit(self):
+        """For a test that saves: the hub's checkout (hub.kit_dir) is a temporary repository that holds the test's
+        team.json, with a bare origin beside it. Without it the checkout is the one that the tests run from: on 29
+        December 2026 the save of a device below committed there, and pushed the commit to the branch at GitHub."""
+        self.kit, self.origin = os.path.join(self.tmp.name, "checkout"), os.path.join(self.tmp.name, "origin.git")
+        os.makedirs(self.kit)
+        with open(os.path.join(self.kit, "team.json"), "w", encoding="utf-8") as f:
+            json.dump(dict(hub.TEAM, hub={"machine": "hub"}), f)
+        self.git("init", "-q", "-b", "main")
+        self.git("add", "team.json")
+        self.git("commit", "-q", "-m", "The test's team")
+        self.git("clone", "-q", "--bare", self.kit, self.origin)
+        self.git("remote", "add", "origin", self.origin)
+        self.git("fetch", "-q", "origin")
+        hub.CFG["team_path"] = os.path.join(self.kit, "team.json")
+        self.addCleanup(hub.CFG.pop, "team_path", None)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c",
+                               "commit.gpgsign=false", *args], cwd=self.kit, check=True, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL).stdout.strip()
 
     # ---- helpers
     def call(self, path, body=None, source=MAC, token=None, headers=None):
@@ -139,6 +163,7 @@ class Devices(test_ui_api.OwnerAPI):
         give it to a stranger, whose requests then count as the owner's. The hub takes these only from the owner's own
         hand (the app, an owner device, a chat). A bug here gives one of them to the owner MCP, the app's program, a
         session's mark or a shell, refuses the owner's own app, or refuses a removal, which links nothing."""
+        self.own_kit()
         hub.REFUSED_HANDS.clear()
         self.addCleanup(hub.REFUSED_HANDS.clear)
         others = {"the owner MCP": {"X-Fleet-Client": "founderizer-mcp/1/test"},
@@ -174,19 +199,21 @@ class Devices(test_ui_api.OwnerAPI):
         self.assertEqual(len(lines), len(set(lines)))
         self.assertFalse([line for line in lines if "iphone" in line or "//" in line])
         self.assertIsNone(hub.q1("SELECT 1 FROM owner_device_codes"))
-        # the owner's own app passes the check (a device's save writes team.json through the kit, whose repository
-        # this class does not give an origin, so only the codes reach 200 here)
+        self.assertEqual(self.git("ls-remote", "origin", "main").split()[0], self.git("rev-parse", "HEAD"))
+        self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")      # and none of them wrote team.json
+        # the owner's own app passes the check: it gets its codes, and each save of a device is a commit of team.json in
+        # the test's own checkout and its origin (own_kit)
         for what, (path, body) in calls.items():
             with self.subTest(app=what):
                 status, answer = self.call(path, dict({"request_id": str(uuid.uuid4()), "db": "test-generation"},
                                                       **body()))
-                self.assertNotEqual(answer.get("error"), hub.OWNER_DEVICE_HAND)
-                if what.endswith("code"):
-                    self.assertEqual(status, 200, answer)
+                self.assertEqual(status, 200, answer)
         status, answer = self.call("/ui/owner/devices", {"request_id": str(uuid.uuid4()), "db": "test-generation",
                                                          "device": "iphone", "delete": True, "base_sha256": base()},
                                    headers=others["the owner MCP"])
-        self.assertNotEqual(answer.get("error"), hub.OWNER_DEVICE_HAND, answer)     # a tool may take a device out
+        self.assertEqual(status, 200, answer)                                       # a tool may take a device out
+        self.assertEqual(json.loads(self.git("show", "origin/main:team.json"))["owner_devices"],
+                         {"ipad": {"label": "iPad", "address": "100.64.0.9"}})
 
     def test_validate_team_takes_a_device_and_refuses_a_bad_one(self):
         team = {"addresses": {"owner": MAC, "hub": "127.0.0.2"}, "hub": {"machine": "hub"},

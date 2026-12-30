@@ -774,6 +774,250 @@ def resource_history(rid, limit=RESOURCE_HISTORY):
                                "ORDER BY id DESC LIMIT ?", (rid, limit))]
 
 
+# ---- the numbered record of each change of access (B-1543; the table hold_changes)
+#
+# resource_grants above says who gave what, at the routes that write it. A card that takes access back needs more: the
+# number of the last change of each hold, whichever way it came (a page, a card, a plan, a hand edit, an older hub),
+# so that the same level given again is another hold than the one that the owner's yes was about. So this record reads
+# no route: it reads the configuration's own history, one commit after the other, and writes one row for each hold
+# that a commit changed. A commit that changes no hold leaves no row, and an edit of the hub's checkout that nobody has
+# committed is in no commit: it gets its row with its commit.
+#
+# The mark (HOLD_CHANGES_MARK) is the commit up to which that history is in the table. The rows and the mark land in
+# one transaction (hold_changes_write, the one writer), so a stop of the hub, or a git that gives no answer, leaves the
+# mark behind the configuration: the next look goes on from there, and a reader never takes a failed look for "nothing
+# changed" (hold_changes_after). Where the history cannot be followed (the first look of these records, a restored
+# copy, a mark that the history does not lead to, a version that is no team), one row of source "gap" says so: every
+# hold can have changed there, so the number of the last change of a hold is that of its own newest row or of the
+# newest gap, whichever is higher.
+#
+# A row names its agent, and a name can go to another agent. rename_rows and free_name move the rows that are in the
+# table. For the changes that are not in it yet, a rename is read from the hub's own commit of it; the end of a removal
+# is no commit, so the mark keeps it (hold_name_freed) until the look that writes those changes.
+#
+# What a hold is here: each secret, repository, server, tool, Google service and Drive folder that team.json gives an
+# agent, and each login that its profile lists, which stays in force when team.json's own grant of it ends. The Tools
+# boxes, the vault settings and the chat accounts are no holds of this record.
+HOLD_CHANGES_MARK = "hold_changes_mark"     # kv: {"commit": id, "db": the records' db_id} and, while names were freed
+#                                             since that commit, "freed": [[commit, name, its spent name], ...] in order
+HOLD_CHANGES_TRIES = 3                      # looks in a row that another look's write overtook
+COMMIT_TIME = re.compile(r"[0-9]{1,11}")    # seconds, as git writes a commit's time: none after the year 5138
+
+
+class HoldsUnread(Exception):
+    """The record of the changes of access cannot be brought up to the configuration's commit of now."""
+
+
+def team_holds(a):
+    """{resource id: level} of one agent's entry of team.json, by the ids of resource_grants; a read-only hold of a tool
+    is tool:<name>:read, and a Drive folder is drive:<account>/<folder id>."""
+    held = {f"secret:{ref.lower()}": level for ref, level in (a.get("secrets") or {}).items()}
+    held.update((f"repo:{name.lower()}", level) for name, level in (a.get("repos") or {}).items())
+    held.update((f"server:{host}", level) for host, level in (a.get("servers") or {}).items())
+    held.update((f"tool:{name}", "use") for name in a.get("tools") or [])
+    held.update((f"tool:{name}:{TOOL_READ_LEVEL}", TOOL_READ_LEVEL) for name in a.get("tool_reads") or [])
+    held.update((f"{service}:{got['account']}", got["level"]) for service, got in (a.get("google") or {}).items())
+    folders = a.get("drive_folders") or {}
+    held.update((f"drive:{folders['account']}/{folder}", level) for folder, level in
+                (folders.get("folders") or {}).items())
+    if a.get(MICROSOFT):
+        held[f"{MICROSOFT}:{a[MICROSOFT]['account']}"] = a[MICROSOFT]["level"]
+    return held
+
+
+def hold_files(commit, paths):
+    """{path: its bytes at `commit`, or None for a path that the commit holds no file at}. kit_files gives None for a
+    read that failed too, so git says once more which of those paths are files: HoldsUnread for one that is, and for no
+    answer. Another repository's commit (a submodule) at the path is no file, for the hub's own readers too."""
+    files = kit_files(commit, paths) if paths else {}
+    none = [p for p in paths if files.get(p) is None]
+    if none:
+        code, out, _ = git_kit("ls-tree", "-z", commit, "--", *none, errors="surrogateescape", raw=True)
+        there = [entry.split("\t", 1)[1] for entry in out.split("\0") if entry.split(" ", 2)[1:2] == ["blob"]]
+        if code or there:       # an entry is "<mode> <kind> <id>\t<path>"
+            raise HoldsUnread(f"git gives no {none[0] if code else there[0]} of commit {commit[:12]} now")
+    return files
+
+
+def holds_at(commit):
+    """{agent: {(source, resource id): level}} of the configuration at `commit`, with each agent of its team; None when
+    that version holds no team that can be read; HoldsUnread when git does not give it now."""
+    data = hold_files(commit, ["team.json"])["team.json"]
+    if data is None:
+        return None
+    try:
+        held = {name: {("team", rid): level for rid, level in team_holds(a).items()}
+                for name, a in json.loads(data)["agents"].items()}
+        for name, holds in held.items():    # a hand edit that no row can keep is no team either: a level that is no
+            "".join([*holds.values(), *(rid for _, rid in holds)]).encode()             # text, or half a character
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+    if any("/" in name or not name.isprintable() for name in held):     # no name of a profile's file
+        return None
+    paths = {name: f"profiles/{name}.md" for name in held}
+    files = hold_files(commit, list(paths.values()))
+    for name, path in paths.items():
+        sections = parse_profile((files[path] or b"").decode("utf-8", "replace"))
+        for ref in PROFILE_LOGINS.findall(next((s["text"] for s in sections if s["key"] == "logins"), "")):
+            held[name]["profile", f"secret:{ref.lower()}"] = "use"
+    return held
+
+
+def hold_changes_events(mark, head):
+    """What the configuration's history from the commit `mark` to `head` changed, in its order, for hold_changes_write:
+    ("renamed", old, new) for a rename that the hub made, which moves the holds and their rows and changes none, and
+    ("row", its fields) for the rest. A rename by hand reads as a hold that ended and one that was given."""
+    code, _, said = git_kit("merge-base", "--is-ancestor", mark, head)
+    if code != 0:       # 1 with no word is git's no; a commit that is not here, or a git that failed, has words
+        there, out, _ = git_kit("rev-list", "--no-walk", "--ignore-missing", head, mark)
+        if there != 0 or ({mark, head} <= set(out.split()) and (code != 1 or said)):
+            raise HoldsUnread("git could not compare the commit of the mark with the configuration's")
+        return [hold_gap(head)]
+    # The line of commits that the hub's checkout moved along. A merge counts as what it changed on that line. Anybody
+    # who can write the configuration can write a subject, so each field ends with the one byte that no commit can hold.
+    code, out, _ = git_kit("log", "--no-show-signature", "--first-parent", "--reverse", "-z",
+                           "--format=%H%x00%ct%x00%s", f"{mark}..{head}", "--", "team.json", "profiles", timeout=60,
+                           errors="surrogateescape", raw=True)
+    if code:
+        raise HoldsUnread("git could not list the versions of the configuration")
+    fields = out.split("\0")
+    commits = [tuple(fields[i:i + 3]) for i in range(0, len(fields) - 1, 3)]
+    if fields[-1] or not all(len(c) == 3 and COMMIT_ID.fullmatch(c[0]) and COMMIT_TIME.fullmatch(c[1])
+                             for c in commits):
+        return [hold_gap(head)]     # git answered, and says the same at each look: a wait here would never end
+    if not commits or commits[-1][0] != head:   # head itself: a merge can leave out what the side of the mark changed
+        commits.append((head, now(), ""))
+    events, before = [], holds_at(mark)
+    if before is None:
+        return [hold_gap(head)]
+    for commit, at, subject in commits:
+        after = holds_at(commit)
+        if after is None:
+            events.append(hold_gap(commit, float(at)))
+            continue
+        renamed = REPO_WRITERS_RENAME.fullmatch(subject)
+        if renamed:
+            old, new = renamed.groups()
+            if old in before and new not in before and new in after and old not in after:
+                before[new] = before.pop(old)
+                events.append(("renamed", old, new))
+        for agent in sorted(before.keys() | after.keys()):
+            was, held = before.get(agent, {}), after.get(agent, {})
+            events += [("row", (float(at), agent, *key, was.get(key), held.get(key), commit))
+                       for key in sorted(was.keys() | held.keys()) if was.get(key) != held.get(key)]
+        before = after
+    return events
+
+
+def hold_changes_since(mark, freed, head):
+    """hold_changes_events from the commit `mark` to `head`, with the names that were `freed` on the way: at the commit
+    where a name was freed, ("freed", name, its spent name) gives the changes before it to the agent that was removed.
+    A later agent of the name keeps the changes after it."""
+    events = []
+    for commit, name, gone in freed:
+        events += hold_changes_events(mark, commit) if commit != mark else []
+        events.append(("freed", name, gone))
+        mark = commit
+    return events + (hold_changes_events(mark, head) if mark != head else [])
+
+
+def hold_name_freed(name, gone):
+    """Inside the transaction that gives the rows of the removed agent `name` its spent name `gone` (free_name). When
+    the record is behind the configuration, a look that comes later writes that agent's last changes, its removal
+    too: so the mark keeps the configuration's commit of now with both names, for hold_changes_since. With no commit
+    from git now, nothing follows from the mark any more (hold_changes_mark), and the next look writes a gap."""
+    in_transaction("hold_name_freed")
+    held = kv_get(HOLD_CHANGES_MARK)
+    mark = hold_changes_mark(held)
+    head = config_head() if mark else None
+    if mark and head != mark:
+        kept = json.loads(held)
+        kv_set_rows(HOLD_CHANGES_MARK, json.dumps(dict(kept, freed=[*kept.get("freed", []), [head, name, gone]])))
+
+
+def hold_gap(commit, at=None):
+    """The event of a stretch of history up to `commit` that is not known: any hold of any agent can have changed."""
+    return "row", (at or now(), None, "gap", None, None, None, commit)
+
+
+def hold_changes_write(held, head, events):
+    """Inside a transaction, the one writer of hold_changes: the `events` of a look, in their order, and the mark at the
+    commit `head`. False, with nothing written, when the mark is no longer `held`: another look wrote first, or a name
+    was freed (hold_name_freed)."""
+    in_transaction("hold_changes_write")
+    if kv_get(HOLD_CHANGES_MARK) != held:
+        return False
+    # The rows of before this look: free_name and rename_rows moved them when the names changed, so under a name that
+    # went to another agent since then they are that other agent's. Only an older hub's rename moved none.
+    before = DB.execute("SELECT COALESCE(MAX(id),0) FROM hold_changes").fetchone()[0]
+    for n, (kind, *fields) in enumerate(events):
+        if kind in ("renamed", "freed"):
+            name, new = fields
+            moved = kind == "freed" or any(e[0] == "renamed" and e[2] == name for e in events[n + 1:])
+            DB.execute("UPDATE hold_changes SET agent=? WHERE agent=? AND id>?", (new, name, before if moved else 0))
+        else:
+            DB.execute("INSERT INTO hold_changes(ts,agent,source,resource,was,level,revision) VALUES(?,?,?,?,?,?,?)",
+                       fields[0])
+    kv_set_rows(HOLD_CHANGES_MARK, json.dumps({"commit": head, "db": kv_get("db_id")}))
+    return True
+
+
+def hold_changes_look():
+    """Bring the record up to the configuration's commit of now. git runs outside the transaction. HoldsUnread leaves
+    the rows and the mark as they were. The mark is read before the commit: whatever comes between the two reads, the
+    commit is then the mark's own or a later one, and a mark that another look moved meanwhile stops the write. A
+    commit read first could be older than the mark, which reads as a history that does not lead there."""
+    for _ in range(HOLD_CHANGES_TRIES):
+        held = kv_get(HOLD_CHANGES_MARK)
+        head = config_head()
+        if head is None:
+            raise HoldsUnread("git gave no commit of the configuration")
+        mark = hold_changes_mark(held)
+        if mark == head:
+            return
+        if holds_at(head) is None:      # the hub goes on with the team that it read before
+            raise HoldsUnread(f"commit {head[:12]} of the configuration holds no team that can be read")
+        events = (hold_changes_since(mark, json.loads(held).get("freed", []), head) if mark else
+                  [hold_gap(head)])
+        with area("quiet"), transaction():
+            if hold_changes_write(held, head, events):
+                return
+    raise HoldsUnread("other looks at the record moved its mark each time")
+
+
+def hold_changes_mark(held):
+    """The commit of the mark `held`, or None for a mark from which nothing follows: none yet, a damaged one, one of
+    other records than these (a restored copy), or one that kept a freed name with no commit (hold_name_freed)."""
+    try:
+        mark = json.loads(held or "null")
+        commit, db = mark["commit"], mark["db"]
+        whole = all(COMMIT_ID.fullmatch(c) for c in (commit, *(at for at, _name, _gone in mark.get("freed", []))))
+    except (ValueError, TypeError, KeyError):
+        return None
+    return commit if whole and db == kv_get("db_id") else None
+
+
+def hold_changes_keep():
+    """The look after each change of access that the hub makes (apply_team, save_profile) and at its start. It raises
+    nothing and stops no change: what it could not read, the next look reads. A configuration in no git repository has
+    no such record."""
+    try:
+        if config_head() is not None:
+            hold_changes_look()
+    except HoldsUnread as e:
+        print(f"hub: the record of the changes of access waits: {e}", flush=True)
+    except Exception:
+        print_fault()
+
+
+def hold_changes_after(number):
+    """The changes with a higher number than `number`, the oldest first, up to the configuration's commit of now: this
+    looks first, so a change by hand is in it too. HoldsUnread when that cannot be known now: never an empty list."""
+    hold_changes_look()
+    return [dict(r) for r in db_read("SELECT id, ts, agent, source, resource, was, level, revision FROM hold_changes "
+                                     "WHERE id>? ORDER BY id", (number,))]
+
+
 def resource_view(rid, team, accounts):
     """One resource for GET /ui/resources: what it is, the secrets it needs, the owner's standing for it, and the
     agents that hold it now. No value and no token: a secret is its reference and its name. accounts: the services

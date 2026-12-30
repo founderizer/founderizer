@@ -372,6 +372,7 @@ AGENT_COLUMNS = (
     ("page_shares", "agent"),               # artifacts stage 1: an agent granted read/write access to an artifact
     ("page_keeper_bytes", "agent"),         # artifacts stage 1: the bytes of the artifacts that the agent keeps
     ("page_lanes", "writer_agent"),         # Spaces, slice 0: the one agent that writes a list of an artifact
+    ("hold_changes", "agent"),              # B-1543: the numbered changes of its access
     ("company_layout", "agent"),            # Living Company canvas: persisted (x, y) node coordinates
     ("repo_writers", "agent"),              # B-374: who ever held write or deploy on a repository, under the new name
     ("owner_knowledge_shares", "anchor"),   # Wave 2B: manager/lead anchor sharing an owner knowledge file to its subtree
@@ -1237,6 +1238,7 @@ AGENT_REMOVAL = {
     ("store_keys", "agent"): "team",
     ("session_tokens", "agent"): "spent", ("model_changes", "agent"): "spent", ("triggers", "agent"): "spent",
     ("token_slots", "agent"): "spent",      # the lane "Tokens by day and model": its sessions' slots, with them
+    ("hold_changes", "agent"): "spent",     # B-1543: no number goes, and a new agent of the name starts with no change
     ("calls", "agent"): "spent", ("server_jobs", "agent"): "spent", ("attachments", "agent"): "spent",
     ("jobs", "agent"): "spent", ("tool_commands", "agent"): "spent",
     ("egress_hosts", "agent"): "spent", ("egress_names", "agent"): "spent",     # the outgoing gate's records
@@ -1487,6 +1489,7 @@ def free_name(agent):
             if decision == "spent":
                 DB.execute(f"UPDATE {table} SET {column}=? WHERE {column}=? AND "
                            f"{REMOVAL_WHERE.get((table, column), '1')}", (gone, agent))
+        hold_name_freed(agent, gone)        # B-1543: and the changes of its access that are in no table yet
 
 
 def remove_agent(agent, body):

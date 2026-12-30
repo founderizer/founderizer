@@ -109,6 +109,22 @@ for _name, _key in OWN_FILE_FIRST.items():
     setattr(hub, _name, own_file_first(getattr(hub, _name), _key))
 
 
+def own_checkout_first(function):
+    """hub.kit_commit, which each save of the team, a profile or a knowledge file ends in, in every test process that
+    loads this module: it fails before it runs when the hub's checkout is the one that the tests run from. On 29
+    December 2026 a test's save of a device committed there, and pushed the commit to the branch at GitHub."""
+    @functools.wraps(function)
+    def checked(*args, **kwargs):
+        if os.path.realpath(hub.kit_dir()) == os.path.realpath(ROOT):
+            raise AssertionError(f"hub.{function.__name__}() would commit in {ROOT}, the checkout that the tests run "
+                                 "from, and push it: give the test its own with hub.CFG['team_path']")
+        return function(*args, **kwargs)
+    return checked
+
+
+hub.kit_commit = own_checkout_first(hub.kit_commit)
+
+
 # ---- the test's database. A hub syncs every commit to the disk and keeps a rollback journal beside its records, so
 # that a power cut loses nothing. A test's database lives for one test, and each statement of hub.SCHEMA is a commit
 # of its own: with the hub's settings the 43 tests of test_needs_options wrote 830 MB to the disk, and with these two
@@ -1335,8 +1351,9 @@ class OwnerAPI(unittest.TestCase):
 
 
 class AttachmentFolder(unittest.TestCase):
-    """No test sweeps the machine's own ~/.fleet/attachments or writes one of the hub's files there: the check of
-    own_file_first, and the things that keep it whole."""
+    """No test sweeps the machine's own ~/.fleet/attachments, writes one of the hub's files there, or commits in the
+    checkout that the tests run from: the checks of own_file_first and own_checkout_first, and the things that keep them
+    whole."""
     setUp, tearDown, connect = OwnerAPI.setUp, OwnerAPI.tearDown, OwnerAPI.connect
 
     def test_a_sweep_without_a_folder_of_the_tests_own_fails_before_it_runs(self):
@@ -1354,6 +1371,12 @@ class AttachmentFolder(unittest.TestCase):
         self.assertTrue(os.path.exists(stray))
         hub.attachment_sweep(hub.now())                     # with a folder of the test's own, it runs
         self.assertFalse(os.path.exists(stray))
+
+    def test_a_commit_in_the_checkout_that_the_tests_run_from_fails_before_it_runs(self):
+        for team in (None, os.path.join(ROOT, "team.json")):
+            with self.subTest(team=team), patch.dict(hub.CFG, {"team_path": team}):
+                with self.assertRaisesRegex(AssertionError, "the checkout that the tests run from"):
+                    hub.kit_commit({}, "", "", None, None, None)        # of no file: without the check, no git runs
 
     def test_a_write_without_a_file_of_the_tests_own_fails_before_it_runs(self):
         """Each writer, with no file of the test's own and with the machine's own. A folder of this test stands for
