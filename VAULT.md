@@ -2187,7 +2187,8 @@ host.
     - **The owner's press** (`OwnerAccessPress`, B-669) is the only way to a new key where this Mac holds none or an old
       one. Only the two buttons of the Secrets page make a press, and a test reads the source for who may. The owner's
       yes (`OwnerAccessApproval`) stays in the app's defaults, by hub address and fleet, with the fingerprint of its key
-      and the servers that the page named, until its work is done. So a stop at any point leaves the row with its
+      and the servers that the page named, until its work is done. Then its record stays, with its number and marked as
+      ended, so an earlier answer of the defaults brings no yes back. So a stop at any point leaves the row with its
       button, or a yes that the next pass finishes, and a second press makes no second key while a yes stands.
       - **"Repair access"**, on "Needs repair". Its dialog names every server. The pass goes on only where the keychain
         still holds no key, or a new look on each server still shows the held one as old. It then writes, in this
