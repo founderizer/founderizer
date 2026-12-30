@@ -2618,9 +2618,10 @@ def config_head():
 RELEASE_BLOBS = collections.OrderedDict()   # {(checkout, commit): git's id of its release.json, "" for none}
 KEY_STEPS = collections.OrderedDict()       # {(checkout, a machine's revision, the id of the tip's release.json): the
 #                                             commit that it takes first, or None}
+FLOOR_COMMITS = collections.OrderedDict()   # {(checkout, a floor's release, the hub's commit): what floor_commit found}
 NAMED_COMMITS = collections.OrderedDict()   # {(checkout, kind, name): (what machine_commit read, the commit it named)}
 NAMED_KEPT = 1024
-NAMED_LOCK = threading.Lock()               # the three above
+NAMED_LOCK = threading.Lock()               # the four above
 
 
 def named_keep(kept, key, value):
@@ -2656,13 +2657,65 @@ def machine_step(rev, head):
     return None if problem else named_keep(KEY_STEPS, key, step)
 
 
-def floor_members(kind, name, head):
-    """[(the revision that it reports, whether the others wait for it)] of each checkout under the release floor of this
-    agent's helper (kind "agent") or of this server's service ("server"), itself first. The floor is the OS user's
-    (lifecycle.floor_path): on a Linux server each agent has its own, on a Mac every agent, the server's service and a
-    hub there are one user. The others wait for a helper that answers and whose last update did not fail: not for one
-    that is off or on which the release does not start, and never for the service, which no floor shuts out
-    (machine_commit)."""
+def released_at(rev):
+    """The revision of the release that commit `rev` runs, or None: no release.json that names one, or no answer."""
+    text = kit_files(rev, (lifecycle.RELEASE_FILE,))[lifecycle.RELEASE_FILE] or b""
+    return lifecycle.released(text.decode("utf-8", "replace"))[0]
+
+
+def floor_commit(floor, head):
+    """The newest commit of the hub's ref, up to `head`, that runs the release `floor` (lifecycle.read_floor names it),
+    or None: no such commit, or no floor. What git answered is kept, and no answer is not: a status report asks under
+    LOCK too (record_status), after the same question without it (helper_status)."""
+    if not floor:
+        return None
+    key = (kit_dir(), floor, head)
+    with NAMED_LOCK:
+        if key in FLOOR_COMMITS:
+            return FLOOR_COMMITS[key]
+    code, out, _ = git_kit("log", "--first-parent", "--format=%H %P", head, "--", lifecycle.RELEASE_FILE)
+    if code != 0:
+        return None
+    # `head`, and then the commit before each one that brought a release, the newest first
+    for rev in [head, *(at for line in out.splitlines() for at in line.split()[1:2])]:
+        code, _, said = git_kit("merge-base", "--is-ancestor", floor, rev)
+        if code == 1 and not said:          # git's own no: this commit, and each one before it, is older than the floor
+            break
+        runs = released_at(rev) if code == 0 else None
+        if not runs:
+            return None
+        if runs == floor:
+            return named_keep(FLOOR_COMMITS, key, rev)
+    return named_keep(FLOOR_COMMITS, key, None)
+
+
+# In the lifecycle.py of a checkout that checks a release with the keys of its user's floor (floor_checks).
+FLOOR_CHECK = b"check = lowest if lowest and "
+
+
+def floor_checks(rev, floor):
+    """True when a server's service, or a task's start, on a checkout at `rev` checks a release with the keys of the
+    release `floor` that its user's floor names, as lifecycle._follow_hub_commit chooses them: its code has that check,
+    and it runs a release that the floor's comes after. Each other one uses the keys of its own commit: a checkout that
+    took no release yet does, whatever the floor names."""
+    if not (floor and isinstance(rev, str) and COMMIT_ID.fullmatch(rev)):
+        return False
+    runs = released_at(rev)
+    return bool(runs) and runs != floor and contains_revision(floor, runs) and \
+        FLOOR_CHECK in (kit_files(rev, ("lifecycle.py",))["lifecycle.py"] or b"")
+
+
+def floor_members(kind, name):
+    """([(the revision that it reports, whether the others wait for it)], the release that their floor names or None)
+    of each checkout under the release floor of this agent's helper (kind "agent") or of this server's service
+    ("server"), itself first. The floor is the OS user's (lifecycle.floor_path): on a Linux server each agent has its
+    own, on a Mac every agent, the server's service and a hub there are one user, and so are the service and the hub of
+    a hub's own Linux server that takes agents (hub_shared). The others wait for a helper that answers and whose last
+    update did not fail: not for one that is off or on which the release does not start, and never for the service,
+    which takes the release after the one that the floor shuts it out of (release_machines).
+
+    The floor is read, and only where it is the hub's own user's: what a checkout runs does not say that the floor rose
+    with it, because a floor that could not be written stops no move (lifecycle.keep_floor)."""
     team = team_read()
     servers, agents_ = team.get("servers") or {}, team.get("agents") or {}
     user = lambda machine: (servers.get(machine) or {}).get("user")
@@ -2681,10 +2734,12 @@ def floor_members(kind, name, head):
             (data.get("start_check") or {}).get("result") != "refused" and \
             not q1("SELECT 1 FROM machine_updates WHERE agent=? AND state='failed'", (n,))
         found.append((data.get("revision"), waited))
-    if place and (servers.get(place[0]) or {}).get("kind") == "mac" and \
-            (team.get("hub") or {}).get("machine") == place[0]:
-        found.append((head, False))
-    return found
+    ours = place and (team.get("hub") or {}).get("machine") == place[0] and (
+        (servers.get(place[0]) or {}).get("kind") == "mac" or hub_shared(team) and user(place[0]) == place[1])
+    try:
+        return found, lifecycle.read_floor(kit_floor())[0] if ours else None
+    except ValueError:          # a file that is no text: read_floor names only the disk's errors
+        return found, None
 
 
 def machine_commit(head, kind, name, rev=None, cached=False, takes=False):
@@ -2695,7 +2750,7 @@ def machine_commit(head, kind, name, rev=None, cached=False, takes=False):
 
     takes: for a helper's own update, which checks a move with the keys of its checkout (lifecycle.take). A task's start
     and the server's service, which this is without it, check it with the keys of the release floor when their
-    checkout is behind it (lifecycle.follow_hub_commit).
+    checkout is behind it (floor_checks), where the hub can read that floor.
 
     **Checkouts under one release floor go together** (floor_members). The floor only rises, so the first of a Mac's
     checkouts on the newest release would refuse to the others' own updates the release that brings them its key: until
@@ -2703,10 +2758,10 @@ def machine_commit(head, kind, name, rev=None, cached=False, takes=False):
     that it runs, and stays there. A helper that a floor has passed comes back at its next task's start."""
     if not head:
         return None
-    seen = floor_members(kind, name, head)
+    seen, lowest = floor_members(kind, name)
     if rev:
         seen[0] = (rev, True)
-    key, made = (kit_dir(), kind, name, takes), (head, tuple(seen))
+    key, made = (kit_dir(), kind, name, takes), (head, tuple(seen), lowest)
     if cached:
         with NAMED_LOCK:
             kept = NAMED_COMMITS.get(key)
@@ -2718,14 +2773,18 @@ def machine_commit(head, kind, name, rev=None, cached=False, takes=False):
         own = seen[0][0]
         if own not in steps or not any(steps.values()):
             return head
-        floor = own                     # the newest release that a checkout of this floor runs
+        passed = floor_commit(lowest, head)
+        if passed:
+            steps[passed] = machine_step(passed, head)
+        floor = own                     # the newest release that a checkout of this floor runs, or that the floor names
         for r in steps:
             if r != floor and contains_revision(r, floor):
                 floor = r
 
         def ahead(step):                # still open to an own update: the floor is not of a release after it
             return step if step and (step.startswith(floor) or not contains_revision(floor, step)) else None
-        mine = takes and ahead(steps[own]) or steps[floor] or head
+        by_own_keys = takes or lowest and not floor_checks(own, lowest)
+        mine = by_own_keys and ahead(steps[own]) or steps[floor] or head
         others = {ahead(steps[r]) for r, waited in known[1:] if waited} - {None}
         first = next((s for s in others if all(contains_revision(o, s) for o in others)), None)
         if not first or contains_revision(first, mine):

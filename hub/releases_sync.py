@@ -2931,6 +2931,15 @@ def release_machines():
     report holds them is not waited for, however old that report is, and for one that does not, the owner sees which
     one it is.
 
+    **A server's service that the hub's own release floor shuts out is not waited for** (passed). It is one OS user
+    with the hub (floor_members), whose floor file names a release with the keys: the hub took it first.
+    The service then checks that release with the keys that it brings, which did not sign it, and refuses it for good:
+    only the release after it, which this wait would hold back, brings that service on. It is left out only when its
+    own report says that it heard of the release and is not in the middle of its update, and when it checks from that
+    floor (floor_checks): one that runs older code, or no release yet, takes the release by itself, and would refuse the
+    next one. The helpers there still count, and so does the service of a Mac without the hub: no report says what its
+    floor names.
+
     **A server's vault program counts too**, with the server's name, while its helper says that it runs one from before
     the release that brought the keys (broker_old): after that release it has them, or gets them on its own server.
 
@@ -2963,9 +2972,15 @@ def release_machines():
         if row is None:
             return f"{what} (no report yet)"
         return f"{what} (last report on {owner_day(row['reported'])})" if t0 - row["reported"] > MACHINE_STALE else what
+
+    def passed(name):
+        data = json.loads(services[name]["data"])
+        floor = floor_members("server", name)[1]
+        return holds(floor) and holds(data.get("heard")) and not data.get("updating") and \
+            floor_checks(data.get("revision"), floor)
     services = {r["server"]: r for r in q("SELECT server, data, reported FROM server_status")}
     helpers = {r["agent"]: r for r in q("SELECT agent, data, reported FROM machine_status")}
-    without = [name for name in server_names() if name in services and not runs(services[name])]
+    without = [name for name in server_names() if name in services and not runs(services[name]) and not passed(name)]
     lacking += [says(f"server {name}", services[name]) for name in without]
     for name, agent in agents().items():
         row = helpers.get(name)
