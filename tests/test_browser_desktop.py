@@ -203,6 +203,8 @@ MIB = 1 << 20
 CX23 = {"memory_max": 3247 * MIB, "swap_max": None, "swap_total": 1910 * MIB, "swap_current": 0, "swap_peak": 0,
         "oom": 0, "swap_fail": 0, "full_us": 0}      # user.slice of a cx23 with part 1's limit and swap (probe 2)
 ONE_PLACE = dict(CX23, memory_max=5800 * MIB)      # a server whose room gives its two agents with a shell one place
+HARDENED = dict(CX23, memory_max=3242 * MIB, swap_max=1907 * MIB, swap_total=4095 * MIB,     # as hubsetup.py leaves it,
+                swap_peak=1907 * MIB)               # with a swap that was full once since the start
 
 
 class LinuxPlaces(OwnerAPI):
@@ -284,13 +286,14 @@ class LinuxPlaces(OwnerAPI):
         self.assertEqual(hub.browser_places("box"), 0)
 
     def test_a_real_shortage_takes_a_place_until_calm_windows_a_boot_or_new_limits_give_it_back(self):
-        """D6: a new oom of the slice, a new fail of its swap, or more than 5 s of full stall in 300 s takes one place
+        """D6: a new oom of the slice, a new fail of a full swap, or over 5 s of full stall in 300 s takes one place
         for each reading that shows one; a reading of a new boot or of new limits starts again, and BROWSER_QUIET calm
         windows in a row give one place back (21 November 2026: one stall took the only place of a server, and its
         agent's browser tasks were refused for hours)."""
         hub.TEAM["agents"]["kai"]["can"] = ["shell", "browser"]
         t0 = 1_000_000.0
-        reading = lambda **room: self.room(dict(dict(CX23, memory_max=7000 * MIB), **room))     # noqa: E731
+        full_swap = dict(CX23, memory_max=7000 * MIB, swap_current=CX23["swap_total"])
+        reading = lambda **room: self.room(dict(full_swap, **room))     # noqa: E731
         seen = lambda r, at: hub.browser_room_seen("box", r, at)        # noqa: E731
         seen(reading(), t0)
         self.assertEqual(hub.browser_places("box"), 2)
@@ -320,7 +323,7 @@ class LinuxPlaces(OwnerAPI):
             seen(dict(reading(memory_max=mib * MIB, **room), os={"boot": "b2"}), clock[0])
             return hub.browser_places("box")
 
-        calm = lambda n, mib, **room: [at(300, mib, **room) for _ in range(n)][-1]      # noqa: E731
+        calm = lambda n, mib, **room: [at(300, mib, swap_current=0, **room) for _ in range(n)][-1]     # noqa: E731
         Q = hub.BROWSER_QUIET
         # short readings are one window; the sixth calm window gives the place back; with no browser, a quick sign
         # does not double the wait
@@ -393,6 +396,14 @@ class LinuxPlaces(OwnerAPI):
         self.assertEqual(at(240, 7450, oom=1), 1)
         self.assertEqual(calm(Q - 1, 7450, oom=1), 1)
         self.assertEqual(at(300, 7450, oom=1), 2)
+        # a failed request with a free swap leaves its window calm at a short reading too; with a full one it takes a
+        # place at once there
+        at(300, 7460)
+        self.assertEqual(at(300, 7460, oom=1), 1)
+        self.assertEqual(calm(Q - 1, 7460, oom=1), 1)
+        self.assertEqual(at(60, 7460, oom=1, swap_fail=1, swap_current=0), 1)
+        self.assertEqual(at(240, 7460, oom=1, swap_fail=1, swap_current=0), 2)
+        self.assertEqual(at(60, 7460, oom=1, swap_fail=2), 1)
         # a reading that could not read a counter changes nothing of it; one that could not read a limit is skipped;
         # a value of before this rule, with none of its keys, goes on
         at(300, 7500)
@@ -439,10 +450,11 @@ class LinuxPlaces(OwnerAPI):
                 seen(dict(reading(memory_max=limit, oom=2), os={"boot": "b2"}), clock[0])
             self.assertEqual(room_of()["memory_max"], 7550 * MIB)
             at(300, 7550, oom=2)                                         # a good reading between the two
-        # a kernel that never gave a stall counter: its windows close on their length, calm while no count grows
+        # a kernel that never gave a stall counter: its windows close on their length, calm while no sign comes
         at(300, 7600, full_us=None)
         self.assertEqual(at(300, 7600, full_us=None, oom=1), 1)
-        self.assertEqual(calm(Q, 7600, full_us=None, oom=1), 2)
+        backs = [at(300, 7600, full_us=None, oom=1, swap_current=0, swap_fail=n) for n in range(Q)]
+        self.assertEqual(backs[-1], 2)
         # an older reading that comes late, within a window, changes nothing; counters that start again later, with no
         # new boot id, are the new base
         at(300, 7700, oom=3)
@@ -489,7 +501,8 @@ class LinuxPlaces(OwnerAPI):
         self.assertEqual(needs, [2 * Q, 4 * Q, 8 * Q, 8 * Q])
         calm(8 * Q, 7800, oom=oom, full_us=full)
         self.assertEqual((hub.browser_places("box"), room_of()["need"]), (2, 8 * Q))
-        calm(8 * Q, 7800, oom=oom, full_us=full)
+        calm(8 * Q - 1, 7800, oom=oom, full_us=full)
+        at(300, 7800, oom=oom, full_us=full, swap_fail=1, swap_current=0)    # a failed request, a free swap: calm
         self.assertEqual(room_of()["need"], Q)                           # 2 · need calm windows since the last sign
         self.closed(first)
         self.closed(second)
@@ -511,6 +524,55 @@ class LinuxPlaces(OwnerAPI):
         calm(Q, 5900, oom=2)
         at(300, 5900, oom=3)
         self.assertEqual(room_of()["need"], 2 * Q)
+
+    def shown(self, *rooms):
+        """The places of box, a server of 4 GB with one agent, at each of these readings of its slice, 300 s apart, the
+        first one after a start of box."""
+        hub.TEAM["agents"].pop("kai", None)
+        self.starts = getattr(self, "starts", 0) + 1
+        out = []
+        for n, room in enumerate(rooms):
+            reading = self.room(dict(HARDENED, **room), boot=f"start {self.starts}")
+            hub.browser_room_seen("box", reading, self.starts * 1e6 + n * 300)
+            out.append(hub.browser_places("box"))
+        return out
+
+    def test_a_failed_swap_request_with_most_of_the_swap_free_takes_no_place(self):
+        """The kernel counts one too for each huge page that it splits, because a swap file takes none whole, and for
+        one account at a swap limit of its own: the counts of three servers of 26 December 2026. The 1.1 s of stall in
+        each window, as in a run of that second case, are no sign either."""
+        for swap, fails in ((967, (0, 34, 114)), (959, (0, 38_528, 38_634)), (1235, (0, 901_019, 901_520))):
+            rooms = [dict(swap_current=swap * MIB, swap_fail=n, full_us=i * 1_100_000) for i, n in enumerate(fails)]
+            with self.subTest(swap=swap):
+                self.assertEqual(self.shown(*rooms), [1, 1, 1])
+        task = self.task("ivy")
+        self.assertIsInstance(task, int, task)              # its browser task starts
+        # and neither holds back the place that a real shortage took, nor counts later, when the swap is full
+        free = dict(swap_current=900 * MIB, oom=1)
+        calm = [dict(free, swap_fail=20 * n) for n in range(1, hub.BROWSER_QUIET + 1)]
+        self.assertEqual(self.shown(dict(free, oom=0), free, *calm), [1, 0] + [0] * (hub.BROWSER_QUIET - 1) + [1])
+        full = dict(swap_current=1907 * MIB)
+        later = dict(swap_fail=50), dict(full, swap_fail=50), dict(full, swap_fail=51)
+        self.assertEqual(self.shown({}, *later), [1, 1, 1, 0])
+
+    def test_a_failed_swap_request_takes_a_place_while_the_swap_is_full(self):
+        """Full: 256 MiB or an eighth is free, of the slice's own limit or of a swap file that is smaller, of which the
+        system's programs hold about 200 MB. A reading that does not say it hides no shortage, and an end at the
+        slice's limit or a stall counts whatever the swap says."""
+        limit, file, no_limit = 1907 * MIB, 4095 * MIB, {"swap_max": None}
+        small = {"memory_max": 5000 * MIB, "swap_total": 1024 * MIB}       # a server that had a swap of its own
+        for room, after in ((dict(swap_current=limit), 0), (dict(swap_current=limit - 256 * MIB), 0),
+                            (dict(swap_current=limit - 256 * MIB - 1), 1), (dict(no_limit, swap_current=limit), 1),
+                            (dict(no_limit, swap_current=file - 212 * MIB), 0),
+                            (dict(no_limit, swap_current=file // 8 * 7), 0),
+                            (dict(no_limit, swap_current=file // 8 * 7 - 1), 1),
+                            (dict(small, swap_current=(1024 - 212) * MIB), 0), (dict(swap_current=None), 0),
+                            (dict(small, swap_max=0), 0), (dict(small, swap_max=None, swap_total=None), 0)):
+            with self.subTest(room=room):
+                self.assertEqual(self.shown(room, dict(room, swap_fail=1)), [1, after])
+        for sign in (dict(oom=1), dict(full_us=6_000_000)):
+            self.assertEqual(self.shown({}, sign), [1, 0], sign)
+        self.assertIn("no place for a browser now", str(self.task("ivy")))
 
     def test_a_browser_task_takes_its_place_and_the_next_one_hears_when_one_is_free(self):
         first = self.task("ivy")

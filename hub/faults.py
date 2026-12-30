@@ -28,6 +28,7 @@ BROWSER_STALL = 5_000_000           # D6: microseconds of `full` stall in 300 s 
 BROWSER_QUIET = 6                   # D6: calm windows in a row that give back one place a shortage took (at first)
 BROWSER_WINDOW = 240                # D6: seconds of readings that a stall is judged over (REPORT_EVERY is 300)
 BROWSER_CALM = BROWSER_STALL // 5   # D6: microseconds of `full` stall in 300 s under which a window is calm
+BROWSER_SWAP_FREE = 256 << 20       # D6: at most so many bytes free, or an eighth: a full swap (browser_swap_full)
 BROWSER_ROOM = "browser_room:"      # kv + server: its counts at its last reading, its stall window, the places that
 #                                     real shortages took and the calm windows toward one's way back (browser_room_seen)
 BROWSER_HOLD = "browser_place:"     # kv + task id: this browser task holds a place of {server} since {since}
@@ -70,9 +71,15 @@ def browser_server(name, team=None):
 def browser_room_seen(server, reading, t0):
     """At each reading of a server's service (Handler.server_status): the places that a real shortage takes away
     (D6), and the ones that come back. A new `oom` count of user.slice (an end at its own limit; a browser's end at its
-    own cap is not counted there), a new `fail` count of its swap, or more than BROWSER_STALL microseconds of `full`
-    stall for each 300 seconds of a window is a sign, and each reading with a sign takes one place. A boot of the
-    server (its boot id, when both counters start again at 0) or a change of its limits or its swap gives all back.
+    own cap is not counted there), a new `fail` count of its swap while that swap is full (browser_swap_full), or more
+    than BROWSER_STALL microseconds of `full` stall for each 300 seconds of a window is a sign, and each reading with a
+    sign takes one place. A boot of the server (its boot id, when both counters start again at 0) or a change of its
+    limits or its swap gives all back.
+
+    **A `fail` count alone is no shortage** (26 December 2026): the kernel adds one also for each huge page that it
+    splits, because a swap file takes none whole, and for each request of one account that is at a swap limit of its
+    own, both with most of the slice's swap free. A swap that was full only for a short time between two readings
+    counts by the other two signs alone.
 
     **Calm windows give one back** (21 November 2026: one stall of an agent's own work took the only place of
     worker-4, and every browser task of its agent was refused for hours, because only a boot or new limits gave it
@@ -91,7 +98,7 @@ def browser_room_seen(server, reading, t0):
     **A reading that could not read a counter changes nothing of it**: a counter that the server had and this reading
     lacks (a read that failed) keeps its last value, closes no window and makes no window calm; a limit that it could
     not read (memory.max, memory.swap.max, SwapTotal) is no new limit, and the reading is skipped. Only a kernel that
-    never gave a stall counter closes its windows on their length, calm while no count grew. A reading whose counters
+    never gave a stall counter closes its windows on their length, calm while no sign came. A reading whose counters
     went down within a window of the last one (an older one that came late) changes nothing; later, its counters are the
     new base (a boot with no boot id). `less` never passes the places that the room gives, nor goes under one while a
     shortage holds one (an agent more can leave the room no place for a while, and the shortage stays). Three readings
@@ -156,7 +163,7 @@ def browser_room_seen(server, reading, t0):
         steady, between, loose = whole("steady"), whole("between"), whole("loose")
         since = old.get("since_back") if type(old.get("since_back")) is int else None
         ran = old.get("ran") is True or (since is not None and browser_uses_all(server))
-        sign = grew("oom") or grew("swap_fail")
+        sign = grew("oom") or (grew("swap_fail") and browser_swap_full(room))
         held = old.get("window_sign") is True             # a sign at a short reading of this window: no calm window
         calm = closed = False
         base_at = old.get("base_at") if isinstance(old.get("base_at"), (int, float)) else old.get("at")
@@ -194,6 +201,16 @@ def browser_room_seen(server, reading, t0):
                      between=between, ran=ran, base_at=base_at, base_full=base_full, window_sign=held, unread=0,
                      loose=loose, lost_at=lost_at)
         browser_kv(BROWSER_ROOM + server, json.dumps(state, sort_keys=True))
+
+
+def browser_swap_full(room):
+    """True when this reading's swap of user.slice is full (D6): of what the slice can have, min(memory.swap.max,
+    SwapTotal), at most an eighth is free, or BROWSER_SWAP_FREE. So a swap file that is full reads as full here too
+    while the programs outside the slice hold no more of it than that (182 to 212 MB on five servers, 26 December
+    2026). True as well for a reading that lacks its use or both limits, so that a failed read hides no shortage."""
+    used, limits = room.get("swap_current"), [room.get(k) for k in ("swap_max", "swap_total")]
+    limit = min((v for v in limits if type(v) is int), default=None)
+    return type(used) is not int or limit is None or limit - used <= max(limit // 8, BROWSER_SWAP_FREE)
 
 
 def browser_room_places(server, room, team=None):
