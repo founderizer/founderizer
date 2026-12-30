@@ -13,6 +13,27 @@ check for a key that holds much. Not counted either: a SCAN of a subquery, of a 
 module plans it)."""
 import re
 
+# Spaces, slice 0: the reads that must take an index of their own, {index: (statement, its values)}. SQLite takes a
+# partial index only for a statement that holds the words of the index's WHERE, or a comparison that needs them: so they
+# say `task_kind IS NOT NULL`, `<> ''` and `<> 0` as written, beside the condition that they are for. And `<>` alone
+# walks the whole index: the range beside it makes the read a search. page_shares_page is no partial index: a share of a
+# later release can name neither an agent nor a person, and the floor (pages_judged) must see it too.
+SPACES_READS = {
+    "pages_epoch": ("SELECT id FROM pages WHERE epoch <> 0 AND epoch < 0", ()),
+    "tasks_kind_open": ("SELECT id FROM tasks WHERE task_kind IS NOT NULL AND task_kind = 'space_wake' AND state = ?",
+                        ("working",)),
+    "pages_locked": ("SELECT id FROM pages WHERE layout_locked <> 0 AND layout_locked > 0", ()),
+    "pages_parts": ("SELECT id, epoch, parts FROM pages WHERE parts <> '' AND parts > ''", ()),
+    "page_versions_kit": ("SELECT page FROM page_versions WHERE kit_major <> 1 AND kit_major > 1", ()),
+    "page_shares_level": ("SELECT page FROM page_shares WHERE level <> 'open' AND level < 'open'", ()),
+    "page_shares_page": ("DELETE FROM page_shares WHERE page=?", (1,)),
+    "page_record_key": ("SELECT first_made, fields_made FROM page_record WHERE page=? AND list=? AND key=? "
+                        "ORDER BY id DESC LIMIT 1", (1, "items", "k1")),
+    "page_tombstones_slot": ("SELECT 1 FROM page_tombstones WHERE kind='slot' AND ref=?", ("S-1",)),
+    "page_lanes_writer": ("SELECT slot_id FROM page_lanes WHERE writer_agent=?", ("agent-one",)),
+    "page_lanes_source": ("SELECT slot_id FROM page_lanes WHERE source_grant=?", ("grant-one",)),
+}
+
 PLAN_SCAN = re.compile(r"SCAN (\w+)(?: USING (?:COVERING )?INDEX (\w+))?(?: \(.*\))?$")
 NOT_ALIASES = {"WHERE", "ON", "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "NATURAL", "USING",
                "GROUP", "ORDER", "LIMIT", "UNION", "EXCEPT", "INTERSECT", "SET", "VALUES", "AS", "INDEXED", "NOT",
@@ -78,3 +99,11 @@ def assert_no_scan(case, db, sql, params=(), tables=None, bounded=()):
     if scanned:
         case.fail(f"reads {', '.join(sorted(scanned))} whole: {' '.join(sql.split())}\n  "
                   + "\n  ".join(plan_lines(db, sql, params)))
+
+
+def assert_index_search(case, db, sql, params, index):
+    """case.fail with the statement and its plan unless it reads no table whole and searches by this index."""
+    assert_no_scan(case, db, sql, params)
+    lines = plan_lines(db, sql, params)
+    if not any(re.match(rf"SEARCH \w+ USING (?:COVERING )?INDEX {index}\b", line) for line in lines):
+        case.fail(f"does not search by {index}: {' '.join(sql.split())}\n  " + "\n  ".join(lines))

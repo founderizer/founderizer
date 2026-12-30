@@ -30,7 +30,8 @@
     }
   };
 
-  // ---- Change listeners (live updates from the box's wait loop) ----
+  // ---- Change listeners (live updates from the box's wait loop; also { list } when the kit re-reads a list after a
+  // write refusal whose outcome is uncertain) ----
   var changeListeners = new Set();
 
   function emitChange(payload) {
@@ -101,8 +102,7 @@
       lists: new Map(),
       revs: new Map(),
       seq: 0,
-      links: [],
-      prepared: []
+      links: []
     };
   }
 
@@ -129,10 +129,6 @@
     if (call === "link") {
       mockState.links.push(String(args.address || ""));
       return Promise.resolve({ ok: true, address: String(args.address || "") });
-    }
-    if (call === "prepare") {
-      mockState.prepared.push(String(args.name || ""));
-      return Promise.resolve({ ok: true, name: String(args.name || "") });
     }
     if (call === "rows") {
       if (args.list != null) {
@@ -314,29 +310,42 @@
     });
   }
 
+  // After "conflict", "no answer", or "hub" (a write whose outcome is uncertain may still have landed),
+  // notify all onChange listeners (including list watchers) with { list } before re-throwing.
+  function rereadIfUncertain(p, listName) {
+    return p.catch(function (err) {
+      var msg = String(err && err.message ? err.message : err || "").toLowerCase();
+      if (msg.indexOf("conflict") !== -1 || msg.indexOf("no answer") !== -1 || msg.indexOf("refused: hub") !== -1) {
+        emitChange({ list: listName });
+      }
+      throw err;
+    });
+  }
+
   function set(listName, key, value, opts) {
     var args = { list: String(listName), op: "put", key: String(key), value: value };
     var rev = extractRevision(opts);
     if (rev !== undefined) args.revision = rev;
-    return callDoor("set", args);
+    return rereadIfUncertain(callDoor("set", args), args.list);
   }
 
   function add(listName, value) {
-    return callDoor("add", { list: String(listName), op: "add", value: value });
+    var name = String(listName);
+    return rereadIfUncertain(callDoor("add", { list: name, op: "add", value: value }), name);
   }
 
   function remove(listName, key, opts) {
     var args = { list: String(listName), op: "remove", key: String(key) };
     var rev = extractRevision(opts);
     if (rev !== undefined) args.revision = rev;
-    return callDoor("remove", args);
+    return rereadIfUncertain(callDoor("remove", args), args.list);
   }
 
   function strike(listName, key, opts) {
     var args = { list: String(listName), op: "strike", key: String(key) };
     var rev = extractRevision(opts);
     if (rev !== undefined) args.revision = rev;
-    return callDoor("strike", args);
+    return rereadIfUncertain(callDoor("strike", args), args.list);
   }
 
   function openLink(url) {
@@ -351,10 +360,6 @@
       return Promise.reject(new Error("openLink only permits http and https URLs"));
     }
     return callDoor("link", { address: parsed.href });
-  }
-
-  function prepare(name) {
-    return callDoor("prepare", { name: String(name) });
   }
 
   function list(name) {
@@ -415,6 +420,32 @@
     }
   }
 
+  function isSafeImageSrc(val) {
+    var raw = String(val == null ? "" : val);
+    // before trim(): a control character (a tab or a line break too) can hide a scheme or a "//" from the checks below
+    if (/[\x00-\x1f\x7f]/.test(raw)) return false;
+    var s = raw.trim();
+    if (!s || s.indexOf("//") === 0 || s.indexOf("\\") !== -1) return false;
+    if (/^data:image\/(?:png|jpe?g|webp|gif)[;,]/i.test(s)) return true;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return false;
+    return true;
+  }
+
+  function safeBarColor(val) {
+    var s = String(val == null ? "" : val).trim().toLowerCase();
+    if (!s) return "";
+    var allowed = false;
+    for (var i = 0; i < COLORS.length; i++) {
+      if (s === COLORS[i]) { allowed = true; break; }
+    }
+    if (!allowed && (/^#([0-9a-f]{2})\1\1$/.test(s) || /^#([0-9a-f])\1\1$/.test(s))) {
+      allowed = true;
+    }
+    if (!allowed) return "";
+    if (global.CSS && typeof global.CSS.supports === "function" && !global.CSS.supports("color", s)) return "";
+    return s;
+  }
+
   function appendChildSafe(parent, child) {
     if (child === null || child === undefined || child === false || child === true) return;
     if (Array.isArray(child)) {
@@ -471,7 +502,9 @@
   function el(tag, attrs, children) {
     var doc = global.document;
     var node = doc.createElement(String(tag));
-    if (attrs !== undefined && (typeof attrs !== "object" || attrs === null || Array.isArray(attrs) || attrs.nodeType)) {
+    // el(tag, children): with no attributes, the second argument is the children (el(tag, null, kids) keeps kids)
+    if (children === undefined && attrs !== undefined &&
+        (typeof attrs !== "object" || attrs === null || Array.isArray(attrs) || attrs.nodeType)) {
       children = attrs;
       attrs = null;
     }
@@ -494,22 +527,52 @@
     return new Date(ms).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
   }
 
+  // The roll that each node shows now: a new count() on the same node ends the one before it.
+  var rolling = new WeakMap();
+
+  function decimals(n) {
+    var s = String(n);
+    var dot = s.indexOf(".");
+    return dot === -1 || /e/i.test(s) ? 0 : Math.min(6, s.length - dot - 1);
+  }
+
+  // A number rolls to its new value in a quarter of a second (README section 17); with reduced motion, or with no
+  // value before, it stands at once. A view that gets no animation frame (hidden) still shows the value at the end.
   function count(node, from, to, fmt) {
     var format = typeof fmt === "function" ? fmt : function (n) { return String(n); };
     if (!node) return;
-    if (look.still || from == null || from === to || typeof global.requestAnimationFrame !== "function") {
+    var token = {};
+    rolling.set(node, token);
+    var a = Number(from);
+    var b = Number(to);
+    if (look.still || from == null || !isFinite(a) || !isFinite(b) || a === b ||
+        typeof global.requestAnimationFrame !== "function") {
       node.textContent = format(to);
       return;
     }
-    var t0 = global.performance ? global.performance.now() : Date.now();
+    var scale = Math.pow(10, Math.max(decimals(a), decimals(b)));
     var ms = 250;
+    var t0 = null;
+    function mine() {
+      return rolling.get(node) === token;
+    }
+    function land() {
+      if (mine()) {
+        rolling.delete(node);
+        node.textContent = format(to);
+      }
+    }
     function step(t) {
+      if (!mine()) return;
+      if (t0 === null) t0 = t;
       var k = Math.min(1, (t - t0) / ms);
+      if (k >= 1 || !node.isConnected) return land();
       var eased = 1 - Math.pow(1 - k, 3);
-      node.textContent = format(Math.round(from + (to - from) * eased));
-      if (k < 1 && node.isConnected) global.requestAnimationFrame(step);
+      node.textContent = format(Math.round((a + (b - a) * eased) * scale) / scale);
+      global.requestAnimationFrame(step);
     }
     global.requestAnimationFrame(step);
+    global.setTimeout(land, ms + 150);
   }
 
   function flash(node) {
@@ -545,31 +608,474 @@
     ]);
   }
 
-  // ---- UI helpers (KPI bar/tiles, tabs, choices, note input, sortable/filterable table) ----
-  function kpiTile(spec) {
-    spec = spec || {};
-    var kids = [
-      el("div", { class: "tv" }, spec.value == null ? "" : String(spec.value)),
-      el("div", { class: "tl" }, spec.label == null ? "" : String(spec.label))
-    ];
-    if (spec.delta != null && spec.delta !== "") {
-      var cls = "td k-delta";
-      if (spec.direction === "up") cls += " up";
-      else if (spec.direction === "down") cls += " down";
-      kids.push(el("div", { class: cls }, String(spec.delta)));
-    }
-    if (Array.isArray(spec.spark) && spec.spark.length) {
-      kids.push(spark(spec.spark));
-    }
-    return el("div", { class: "k-tile" }, kids);
+  function plain(n) {
+    return Number(n).toLocaleString("en-GB");
   }
 
-  function kpiBar(items) {
-    var tiles = [];
-    if (Array.isArray(items)) {
-      for (var i = 0; i < items.length; i++) tiles.push(kpiTile(items[i]));
+  // ---- Bars: thin bars with round tops on one baseline (README section 17) ----
+  // A dim step of the accent for the row of days and the full colour for the newest bar. The value shows beside the
+  // pointer, and over the bar that has the keys: Left and Right move between bars, Home and End go to the ends, and
+  // Enter or Space picks a bar when spec.onPick is set. setItems() draws a new reading at once.
+  function bars(spec) {
+    spec = spec || {};
+    var height = Math.max(80, Number(spec.height) || 150);
+    var format = typeof spec.format === "function" ? spec.format : plain;
+    var unit = spec.unit == null || spec.unit === "" ? "" : " " + String(spec.unit);
+    var pickable = typeof spec.onPick === "function";
+    var items = [];
+    var geo = [];
+    var picked = null;
+    var keyAt = -1;
+    var width = 0;
+    var drawn = 560;
+    var tipAt = -1;
+    var tipHalf = 0;
+    var tipTall = 0;
+    var svg = null;
+    var tip = el("div", { class: "k-tip", hidden: true, "aria-hidden": "true" });
+    var card = el("div", { class: pickable ? "k-card k-bars k-pickable" : "k-card k-bars" }, [tip]);
+
+    function normalize(list) {
+      var out = [];
+      var src = Array.isArray(list) ? list : [];
+      for (var i = 0; i < src.length; i++) {
+        var it = src[i] !== null && typeof src[i] === "object" ? src[i] : { value: src[i] };
+        var n = Number(it.value);
+        var label = it.label == null ? "" : String(it.label);
+        out.push({
+          value: isFinite(n) ? n : 0,
+          label: label,
+          name: it.name == null ? label : String(it.name),
+          color: it.color == null ? null : String(it.color),
+          item: src[i]
+        });
+      }
+      return out;
     }
-    return el("div", { class: "k-tiles" }, tiles);
+
+    function slotAt(i) {
+      return svg ? svg.querySelector('.k-slot[data-i="' + i + '"]') : null;
+    }
+
+    function draw() {
+      var hadKeys = svg !== null && svg.contains(global.document.activeElement);
+      var W = drawn = Math.max(200, Math.round(width || Number(spec.width) || 560));
+      var base = height - 20;
+      var room = base - 24;         // headroom: the value over the tallest bar stays inside the card
+      var n = items.length;
+      var max = 0;
+      for (var m = 0; m < n; m++) max = Math.max(max, items[m].value);
+      var slot = n ? W / n : W;
+      var bw = Math.max(2, Math.min(40, slot * 0.58));
+      var longest = 1;
+      for (var c = 0; c < n; c++) longest = Math.max(longest, items[c].label.length);
+      var every = Math.max(1, Math.ceil(n / Math.max(1, Math.floor(W / (longest * 6.5 + 14)))));
+      if (keyAt >= n || keyAt < 0) keyAt = n - 1;
+      var kids = [];
+      geo = [];
+      for (var i = 0; i < n; i++) {
+        var b = items[i];
+        var bh = max > 0 && b.value > 0 ? Math.max(2, (b.value / max) * room) : 0;
+        var x = i * slot + (slot - bw) / 2;
+        var y = base - bh;
+        var r = Math.min(3, bw / 2, bh);
+        var d = bh > 0
+          ? "M" + x + " " + base + "V" + (y + r) + "A" + r + " " + r + " 0 0 1 " + (x + r) + " " + y + "H" +
+            (x + bw - r) + "A" + r + " " + r + " 0 0 1 " + (x + bw) + " " + (y + r) + "V" + base + "Z"
+          : "M" + x + " " + base + "H" + (x + bw);
+        var cls = "k-bar" + (i === n - 1 && spec.last !== false ? " last" : "") + (i === picked ? " on" : "");
+        geo.push({ x: x + bw / 2, y: y });
+        var barColor = safeBarColor(b.color);
+        kids.push(svgEl("g", {
+          class: "k-slot",
+          "data-i": i,
+          tabindex: i === keyAt ? "0" : "-1",
+          role: pickable ? "button" : "img",
+          "aria-pressed": pickable ? (i === picked ? "true" : "false") : null,
+          "aria-label": (b.name || b.label) + ": " + format(b.value) + unit
+        }, [
+          svgEl("rect", { class: "k-hit", x: i * slot, y: 0, width: slot, height: base }),
+          svgEl("path", { class: cls, d: d, style: barColor ? { "--c": barColor } : null })
+        ]));
+        if (b.label && (n - 1 - i) % every === 0) {
+          kids.push(svgEl("text", { class: "k-lbl", x: x + bw / 2, y: height - 5, "text-anchor": "middle" }, b.label));
+        }
+      }
+      kids.push(svgEl("path", { class: "k-axis", d: "M0 " + (base + 0.5) + "H" + W }));
+      var next = svgEl("svg", {
+        viewBox: "0 0 " + W + " " + height,
+        width: "100%",
+        height: height,
+        role: "group",
+        "aria-label": spec.label == null ? "Bars" : String(spec.label)
+      }, kids);
+      if (svg) card.replaceChild(next, svg);
+      else card.insertBefore(next, tip);
+      svg = next;
+      card.classList.toggle("picked", picked !== null);
+      if (hadKeys && slotAt(keyAt)) slotAt(keyAt).focus({ preventScroll: true });
+    }
+
+    function showTip(i, pointerY) {
+      var b = items[i];
+      var g = geo[i];
+      if (!b || !g || !svg) { tip.hidden = true; return; }
+      if (tipAt !== i || tip.hidden) {
+        var name = b.name || b.label;
+        clear(tip);
+        appendChildSafe(tip, [name, name ? " " : "", el("b", {}, format(b.value)), unit]);
+        tip.hidden = false;
+        tipAt = i;
+        tipHalf = tip.offsetWidth / 2;
+        tipTall = tip.offsetHeight + 8;
+      }
+      var c = card.getBoundingClientRect();
+      var s = svg.getBoundingClientRect();
+      var k = s.width / drawn;
+      var left = s.left - c.left + g.x * k;
+      var top = s.top - c.top + g.y * k;
+      if (pointerY != null) top = Math.min(top, pointerY - c.top);
+      tip.style.left = Math.max(tipHalf + 2, Math.min(c.width - tipHalf - 2, left)) + "px";
+      tip.style.top = Math.max(tipTall, top) + "px";     // inside the chart: it covers nothing over it
+    }
+
+    function keyed() {
+      var a = global.document.activeElement;
+      return a && a.classList && a.classList.contains("k-slot") && card.contains(a) ? Number(a.getAttribute("data-i")) : -1;
+    }
+
+    function moveKeys(i) {
+      if (!items.length) return;
+      var to = Math.max(0, Math.min(items.length - 1, i));
+      var was = slotAt(keyAt);
+      if (was) was.setAttribute("tabindex", "-1");
+      keyAt = to;
+      var g = slotAt(to);
+      g.setAttribute("tabindex", "0");
+      g.focus({ preventScroll: true });
+    }
+
+    function pick(i) {
+      if (!pickable || !items[i]) return;
+      picked = picked === i ? null : i;
+      var all = svg.querySelectorAll(".k-slot");
+      for (var j = 0; j < all.length; j++) {
+        var on = Number(all[j].getAttribute("data-i")) === picked;
+        all[j].setAttribute("aria-pressed", on ? "true" : "false");
+        all[j].querySelector(".k-bar").classList.toggle("on", on);
+      }
+      card.classList.toggle("picked", picked !== null);
+      spec.onPick(picked, picked === null ? null : items[picked].item);
+    }
+
+    function slotOf(ev) {
+      var g = ev.target && ev.target.closest ? ev.target.closest(".k-slot") : null;
+      return g && card.contains(g) ? Number(g.getAttribute("data-i")) : -1;
+    }
+
+    card.addEventListener("pointermove", function (ev) {
+      var i = slotOf(ev);
+      if (i >= 0) showTip(i, ev.clientY);
+      else if (keyed() >= 0) showTip(keyed());
+      else tip.hidden = true;
+    });
+    card.addEventListener("pointerleave", function () {
+      if (keyed() >= 0) showTip(keyed());
+      else tip.hidden = true;
+    });
+    card.addEventListener("focusin", function (ev) {
+      var i = slotOf(ev);
+      if (i < 0) return;
+      keyAt = i;
+      showTip(i);
+    });
+    card.addEventListener("focusout", function (ev) {
+      if (!ev.relatedTarget || !card.contains(ev.relatedTarget)) tip.hidden = true;
+    });
+    card.addEventListener("click", function (ev) {
+      var i = slotOf(ev);
+      if (i < 0) return;
+      pick(i);
+      showTip(i, ev.clientY);       // a tap on the iPhone has no hover: the value shows at the tap
+    });
+    card.addEventListener("keydown", function (ev) {
+      var i = keyed();
+      if (i < 0) return;
+      var to = ev.key === "ArrowRight" ? i + 1 : ev.key === "ArrowLeft" ? i - 1 :
+        ev.key === "Home" ? 0 : ev.key === "End" ? items.length - 1 : null;
+      if (to !== null) {
+        ev.preventDefault();
+        moveKeys(to);
+      } else if (pickable && (ev.key === "Enter" || ev.key === " ")) {
+        ev.preventDefault();
+        pick(i);
+      }
+    });
+
+    function measure() {
+      if (!svg || !card.isConnected) return;
+      var w = Math.round(svg.getBoundingClientRect().width);
+      if (w > 0 && w !== width) {
+        width = w;
+        draw();
+      }
+    }
+
+    if (typeof global.ResizeObserver === "function") {
+      new global.ResizeObserver(measure).observe(card);
+    }
+    global.setTimeout(measure, 0);
+
+    items = normalize(spec.items);
+    draw();
+    card.setItems = function (next) {
+      items = normalize(next);
+      if (picked !== null && picked >= items.length) picked = null;
+      tip.hidden = true;
+      tipAt = -1;
+      draw();
+      return card;
+    };
+    return card;
+  }
+
+  // ---- Pictures as the answers of a point (README section 17, as NeedPictures) ----
+  // Each picture stands whole in its square, two in a row on the iPhone. A press on a picture opens it whole over the
+  // page and picks nothing (Esc, Close or a press anywhere closes it); only the words under it pick.
+  function view(src, words, from) {
+    if (!isSafeImageSrc(src)) return function () {};
+    var doc = global.document;
+    var html = doc.documentElement;
+    var was = html.style.overflow;
+    var close = el("button", { type: "button", class: "k-view-x" }, "Close");
+    var box = el("div", { class: "k-view", role: "dialog", "aria-modal": "true", "aria-label": words, tabindex: "-1" }, [
+      close,
+      el("img", { src: src, alt: words, decoding: "async" }),
+      el("span", {}, words)
+    ]);
+
+    function onKey(ev) {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        end();
+      } else if (ev.key === "Tab") {
+        ev.preventDefault();          // the keys stay in the viewer while it is open
+        close.focus({ preventScroll: true });
+      }
+    }
+
+    function end() {
+      if (!box.parentNode) return;
+      box.parentNode.removeChild(box);
+      html.style.overflow = was;
+      doc.removeEventListener("keydown", onKey, true);
+      if (from && from.isConnected) from.focus({ preventScroll: true });
+    }
+
+    box.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      end();
+    });
+    doc.addEventListener("keydown", onKey, true);
+    html.style.overflow = "hidden";
+    doc.body.appendChild(box);
+    close.focus({ preventScroll: true });
+    return end;
+  }
+
+  function pictures(spec) {
+    spec = spec || {};
+    var listItems = Array.isArray(spec.items) ? spec.items : [];
+    var pickable = typeof spec.onPick === "function";
+    var picked = spec.picked == null ? null : spec.picked;
+    var grid = el("div", { class: "k-pics", role: "group", "aria-label": spec.label == null ? null : String(spec.label) });
+    var cells = [];
+
+    function sync() {
+      for (var i = 0; i < cells.length; i++) {
+        var on = cells[i].key === picked;
+        cells[i].node.classList.toggle("on", on);
+        if (pickable) cells[i].word.setAttribute("aria-pressed", on ? "true" : "false");
+      }
+    }
+
+    for (var i = 0; i < listItems.length; i++) {
+      (function (item, index) {
+        item = item !== null && typeof item === "object" ? item : { src: item };
+        var key = item.key == null ? index : item.key;
+        var label = item.label == null ? "" : String(item.label);
+        var rawSrc = String(item.src == null ? "" : item.src);
+        var src = isSafeImageSrc(rawSrc) ? rawSrc.trim() : "";
+        // a refused source gets no picture and no button that does nothing
+        var see = src
+          ? el("button", {
+            type: "button",
+            class: "k-pic-see",
+            "aria-label": label ? "Open the picture: " + label : "Open the picture",
+            onClick: function () { view(src, label, see); }
+          }, [el("img", { src: src, alt: "", decoding: "async" })])
+          : el("div", { class: "k-pic-see" });
+        var word = pickable
+          ? el("button", {
+            type: "button",
+            class: "k-pic-word",
+            "aria-pressed": "false",
+            onClick: function () {
+              if (picked === key) return;
+              picked = key;
+              sync();
+              spec.onPick(key, item);
+            }
+          }, label)
+          : el("div", { class: "k-pic-word k-pic-cap" }, label);
+        var node = el("div", { class: "k-pic" }, [see, word]);
+        cells.push({ key: key, node: node, word: word });
+        grid.appendChild(node);
+      })(listItems[i], i);
+    }
+    sync();
+    grid.setPicked = function (key) {
+      picked = key == null ? null : key;
+      sync();
+      return grid;
+    };
+    return grid;
+  }
+
+  // ---- A slider for a what-if (README 5.4: "a what-if with sliders") ----
+  // Grey at rest (section 17: the accent never stands on a control), with its value beside its label in tabular
+  // figures. spec.onInput runs at each move, at once, and spec.onChange when the person lets go; range.set(v) shows a
+  // new reading, and its value rolls.
+  var rangeSeq = 0;
+
+  function range(spec) {
+    spec = spec || {};
+    var min = isFinite(Number(spec.min)) ? Number(spec.min) : 0;
+    var max = isFinite(Number(spec.max)) && Number(spec.max) > min ? Number(spec.max) : min + 100;
+    var step = Number(spec.step) > 0 ? Number(spec.step) : 1;
+    var format = typeof spec.format === "function" ? spec.format : plain;
+    var id = "k-range-" + (++rangeSeq);
+    var input = el("input", { type: "range", class: "k-slider", id: id, min: min, max: max, step: step });
+    var out = el("output", { class: "k-range-v", for: id, "aria-hidden": "true" });
+    var node = el("div", { class: "k-range" }, [
+      el("div", { class: "k-range-h" }, [el("label", { for: id }, spec.label == null ? "" : String(spec.label)), out]),
+      input
+    ]);
+    var shown = null;
+
+    function paint(v, roll) {
+      input.style.setProperty("--p", ((v - min) / (max - min)) * 100 + "%");
+      input.setAttribute("aria-valuetext", String(format(v)));
+      if (roll) {
+        count(out, shown, v, format);
+      } else {
+        rolling.delete(out);
+        out.textContent = format(v);
+      }
+      shown = v;
+    }
+
+    input.addEventListener("input", function () {
+      var v = Number(input.value);
+      paint(v, false);
+      if (typeof spec.onInput === "function") spec.onInput(v);
+    });
+    input.addEventListener("change", function () {
+      if (typeof spec.onChange === "function") spec.onChange(Number(input.value));
+    });
+    node.set = function (v) {
+      input.value = String(v);
+      paint(Number(input.value), true);
+      return node;
+    };
+    Object.defineProperty(node, "value", { get: function () { return Number(input.value); } });
+    input.value = String(spec.value == null ? min : spec.value);
+    paint(Number(input.value), false);
+    return node;
+  }
+
+  // ---- UI helpers (KPI bar/tiles, tabs, choices, note input, sortable/filterable table) ----
+  // A large number with its label, a grey delta and a line of small values. A number value with spec.format rolls to
+  // each new reading: tile.update(spec) changes only the fields that it names.
+  function kpiTile(spec) {
+    var tv = el("div", { class: "tv" });
+    var tl = el("div", { class: "tl" });
+    var td = el("div", { class: "td k-delta", hidden: true });
+    var tile = el("div", { class: "k-tile" }, [tv, tl, td]);
+    var now = null;
+    var line = null;
+
+    tile.update = function (next) {
+      var was = now;
+      now = Object.assign({}, was || {}, next || {});
+      var format = typeof now.format === "function" ? now.format : plain;
+      var v = now.value;
+      if (typeof v === "number" && isFinite(v)) {
+        count(tv, was && typeof was.value === "number" ? was.value : null, v, format);
+      } else {
+        rolling.delete(tv);
+        tv.textContent = v == null ? "" : String(v);
+      }
+      tl.textContent = now.label == null ? "" : String(now.label);
+      var hasDelta = now.delta != null && now.delta !== "";
+      td.hidden = !hasDelta;
+      td.textContent = hasDelta ? String(now.delta) : "";
+      td.classList.toggle("up", hasDelta && now.direction === "up");
+      td.classList.toggle("down", hasDelta && now.direction === "down");
+      if (!was || "spark" in (next || {})) {
+        var nextLine = Array.isArray(now.spark) && now.spark.length ? spark(now.spark) : null;
+        if (line) tile.removeChild(line);
+        if (nextLine) tile.appendChild(nextLine);
+        line = nextLine;
+      }
+      return tile;
+    };
+    return tile.update(spec);
+  }
+
+  // A row of tiles that fits each width (393, 620, 1180 px). bar.update(items) gives each tile its new reading.
+  function kpiBar(items) {
+    var wrap = el("div", { class: "k-tiles" });
+    var tiles = [];
+    wrap.update = function (next) {
+      var list = Array.isArray(next) ? next : [];
+      for (var i = 0; i < list.length; i++) {
+        if (tiles[i]) tiles[i].update(list[i]);
+        else wrap.appendChild(tiles[i] = kpiTile(list[i]));
+      }
+      while (tiles.length > list.length) wrap.removeChild(tiles.pop());
+      return wrap;
+    };
+    return wrap.update(items);
+  }
+
+  // ---- A meter for votes and progress (README section 17): the accent on a thin grey track ----
+  // meter(0.4), or meter({ value: 3, max: 5, label: "Monday" }); meter.update(value) moves it to a new reading.
+  function meter(value, spec) {
+    if (value !== null && typeof value === "object") {
+      spec = value;
+      value = spec.value;
+    }
+    spec = spec || {};
+    var max = Number(spec.max) > 0 ? Number(spec.max) : 1;
+    var fill = el("i");
+    var node = el("div", {
+      class: "k-meter",
+      role: "meter",
+      "aria-valuemin": "0",
+      "aria-valuemax": String(max),
+      "aria-label": spec.label == null ? null : String(spec.label)
+    }, [fill]);
+    node.update = function (v) {
+      var n = Number(v);
+      n = isFinite(n) ? Math.max(0, Math.min(max, n)) : 0;
+      fill.style.setProperty("--v", String(n / max));
+      node.setAttribute("aria-valuenow", String(n));
+      if (typeof spec.format === "function") node.setAttribute("aria-valuetext", String(spec.format(n)));
+      return node;
+    };
+    return node.update(value);
   }
 
   function tabs(items, activeId, onSelect) {
@@ -672,6 +1178,10 @@
     return el("div", { class: "k-note" }, kids);
   }
 
+  // A table that sorts and filters, with no sticky part. table.setRows(rows) takes a new reading: each row keeps its
+  // place by its key (spec.rowKey: a field name or a function of the row; else row.key), a row whose shown values did
+  // not change stays as it is (with the scroll, the focus and the pointer on it), and only a changed or a new row gets
+  // the grey tint of 0.3 s. A sort or a filter shows another list, which stands at once.
   function table(spec) {
     spec = spec || {};
     var columns = Array.isArray(spec.columns) ? spec.columns : [];
@@ -680,6 +1190,15 @@
     var sortDir = spec.sortDir === "desc" ? -1 : 1;
     var filterQuery = "";
     var emptyText = spec.emptyText || "No matching rows.";
+    var clickable = typeof spec.onRowClick === "function";
+    var field = typeof spec.rowKey === "string" ? spec.rowKey : "key";
+    var keyOf = typeof spec.rowKey === "function" ? spec.rowKey : function (row) {
+      return row != null && row[field] != null ? row[field] : null;
+    };
+    var shownRows = new Map();
+    var heads = [];
+    var emptyRow = null;
+    var serializer = null;
 
     var root = el("div", { class: "k-tbl-section" });
     var thead = el("thead");
@@ -694,7 +1213,7 @@
         placeholder: spec.filterPlaceholder || "Filter rows",
         onInput: function () {
           filterQuery = filterField.value.trim().toLowerCase();
-          renderBody();
+          renderBody(false);
         }
       });
       root.appendChild(el("div", { class: "k-tbl-bar" }, [filterField]));
@@ -707,34 +1226,93 @@
     }
 
     function renderHead() {
-      clear(thead);
       var tr = el("tr");
       for (var i = 0; i < columns.length; i++) {
         (function (col) {
-          var thCls = col.numeric ? "num" : "";
-          var label = col.label != null ? String(col.label) : String(col.key || "");
-          var suffix = sortBy === col.key ? (sortDir > 0 ? " \u25B2" : " \u25BC") : "";
-          var btn = el("button", {
+          var label = el(col.sortable === false ? "span" : "button", col.sortable === false ? { class: "k-th" } : {
             type: "button",
             onClick: function () {
-              if (col.sortable === false) return;
               if (sortBy === col.key) sortDir = -sortDir;
               else {
                 sortBy = col.key;
                 sortDir = col.numeric ? -1 : 1;
               }
-              renderHead();
-              renderBody();
+              syncHead();
+              renderBody(false);
             }
-          }, label + suffix);
-          tr.appendChild(el("th", { class: thCls }, [btn]));
+          });
+          var th = el("th", { class: col.numeric ? "num" : "", scope: "col" }, [label]);
+          heads.push({ col: col, th: th, label: label });
+          tr.appendChild(th);
         })(columns[i]);
       }
       thead.appendChild(tr);
+      syncHead();
     }
 
-    function renderBody() {
-      clear(tbody);
+    // The head changes in place, so a button that has the keys keeps them after a sort.
+    function syncHead() {
+      for (var i = 0; i < heads.length; i++) {
+        var h = heads[i];
+        var on = sortBy !== null && sortBy === h.col.key;
+        var name = h.col.label != null ? String(h.col.label) : String(h.col.key || "");
+        h.label.textContent = name + (on ? (sortDir > 0 ? " \u25B2" : " \u25BC") : "");
+        h.th.setAttribute("aria-sort", on ? (sortDir > 0 ? "ascending" : "descending") : "none");
+      }
+    }
+
+    function sigOf(content) {
+      if (content == null || content === false || content === true) return "";
+      if (Array.isArray(content)) return content.map(sigOf).join("\u0002");
+      if (typeof content === "object" && typeof content.nodeType === "number") {
+        serializer = serializer || new global.XMLSerializer();
+        return serializer.serializeToString(content);
+      }
+      return String(content);
+    }
+
+    function cellsOf(row) {
+      var out = [];
+      for (var j = 0; j < columns.length; j++) {
+        var col = columns[j];
+        var content;
+        if (typeof col.render === "function") {
+          content = col.render(row);
+        } else {
+          var raw = cellRaw(row, col);
+          content = raw == null ? "" : String(raw);
+        }
+        out.push({ content: content, sig: sigOf(content) });
+      }
+      return out;
+    }
+
+    function makeRow(entry, cells) {
+      var tr = el("tr", clickable ? {
+        class: "k-clickable",
+        tabindex: "0",
+        onClick: function () { spec.onRowClick(entry.row); },
+        onKeydown: function (ev) {
+          if (ev.key === "Enter" && ev.target === tr) {
+            ev.preventDefault();
+            spec.onRowClick(entry.row);
+          }
+        }
+      } : {});
+      entry.tds = [];
+      for (var j = 0; j < columns.length; j++) {
+        var cls = [];
+        if (columns[j].numeric) cls.push("num");
+        if (columns[j].muted) cls.push("mu");
+        var td = el("td", { class: cls.join(" ") }, cells[j].content);
+        entry.tds.push(td);
+        tr.appendChild(td);
+      }
+      entry.tr = tr;
+      entry.sigs = cells.map(function (c) { return c.sig; });
+    }
+
+    function renderBody(fresh, before) {
       var shown = data.filter(function (row) {
         if (!filterQuery) return true;
         for (var i = 0; i < columns.length; i++) {
@@ -760,42 +1338,74 @@
           });
         }
       }
-      if (!shown.length) {
-        tbody.appendChild(el("tr", null, [
-          el("td", { class: "k-empty", colSpan: Math.max(1, columns.length) }, emptyText)
-        ]));
-        return;
-      }
+
+      var next = new Map();
+      var order = [];
+      var changed = [];
       for (var r = 0; r < shown.length; r++) {
-        (function (row) {
-          var trAttrs = typeof spec.onRowClick === "function"
-            ? { class: "k-clickable", onClick: function () { spec.onRowClick(row); } }
-            : null;
-          var tr = el("tr", trAttrs);
-          for (var j = 0; j < columns.length; j++) {
-            var col = columns[j];
-            var tdCls = [];
-            if (col.numeric) tdCls.push("num");
-            if (col.muted) tdCls.push("mu");
-            var content;
-            if (typeof col.render === "function") {
-              content = col.render(row);
-            } else {
-              var raw = cellRaw(row, col);
-              content = raw == null ? "" : String(raw);
-            }
-            tr.appendChild(el("td", { class: tdCls.join(" ") }, content));
+        var row = shown[r];
+        var k = keyOf(row);
+        k = k == null ? "#" + data.indexOf(row) : "=" + String(k);
+        while (next.has(k)) k += "'";
+        var cells = cellsOf(row);
+        var entry = shownRows.get(k);
+        if (!entry) {
+          entry = { row: row };
+          makeRow(entry, cells);
+          if (fresh && before && !before.has(k)) changed.push(entry.tr);
+        } else {
+          entry.row = row;
+          var moved = false;
+          for (var j = 0; j < cells.length; j++) {
+            if (entry.sigs[j] === cells[j].sig) continue;
+            clear(entry.tds[j]);
+            appendChildSafe(entry.tds[j], cells[j].content);
+            entry.sigs[j] = cells[j].sig;
+            moved = true;
           }
-          tbody.appendChild(tr);
-        })(shown[r]);
+          if (moved && fresh) changed.push(entry.tr);
+        }
+        next.set(k, entry);
+        order.push(entry.tr);
       }
+
+      shownRows.forEach(function (entry, k) {
+        if (!next.has(k) && entry.tr.parentNode === tbody) tbody.removeChild(entry.tr);
+      });
+      shownRows = next;
+      if (!order.length) {
+        emptyRow = emptyRow || el("tr", null, [
+          el("td", { class: "k-empty", colSpan: Math.max(1, columns.length) }, emptyText)
+        ]);
+        if (emptyRow.parentNode !== tbody) tbody.appendChild(emptyRow);
+      } else if (emptyRow && emptyRow.parentNode === tbody) {
+        tbody.removeChild(emptyRow);
+      }
+      // only the rows out of place move; a row that had the keys and moved gets them back
+      var keys = global.document.activeElement;
+      for (var p = 0; p < order.length; p++) {
+        if (tbody.children[p] !== order[p]) tbody.insertBefore(order[p], tbody.children[p] || null);
+      }
+      if (keys && keys !== global.document.activeElement && tbody.contains(keys)) keys.focus({ preventScroll: true });
+      for (var f = 0; f < changed.length; f++) flash(changed[f]);
+    }
+
+    function keysOf(rowsNow) {
+      var out = new Set();
+      for (var i = 0; i < rowsNow.length; i++) {
+        var k = keyOf(rowsNow[i]);
+        out.add(k == null ? "#" + i : "=" + String(k));
+      }
+      return out;
     }
 
     renderHead();
-    renderBody();
+    renderBody(false);
     root.setRows = function (nextRows) {
+      var before = keysOf(data);
       data = Array.isArray(nextRows) ? nextRows.slice() : [];
-      renderBody();
+      renderBody(true, before);
+      return root;
     };
     return root;
   }
@@ -811,7 +1421,6 @@
     strike: strike,
     onChange: onChange,
     openLink: openLink,
-    prepare: prepare,
     list: list,
     // Safe DOM helpers
     text: text,
@@ -825,6 +1434,10 @@
     count: count,
     flash: flash,
     spark: spark,
+    bars: bars,
+    pictures: pictures,
+    meter: meter,
+    range: range,
     kpiTile: kpiTile,
     kpiBar: kpiBar,
     tabs: tabs,

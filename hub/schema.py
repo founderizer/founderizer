@@ -36,6 +36,24 @@ def sql_step(sql, problems):
     return problems
 
 
+def tables_made():
+    """The names of the tables that the records have: one that a refused step did not make is not there."""
+    return {r["name"] for r in q("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def kept_triggers(triggers, ready, problems):
+    """The triggers {name: its CREATE TRIGGER} as migrate keeps them. Each is made again only when its words differ, so
+    that a start that changes nothing runs no statement of a trigger (test_older_rows), as older_schema does; and only
+    while `ready`: a trigger that names a column which a refused step did not add would make every write that fires it
+    fail, so then it goes."""
+    for name, words in triggers.items():
+        kept = q1("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,))
+        if kept is not None and (not ready or kept["sql"] != words):
+            sql_step(f"DROP TRIGGER {name}", problems)
+        if ready and (kept is None or kept["sql"] != words):
+            sql_step(words, problems)
+
+
 # An index statement of the schema: SCHEMA's, migrate's and older_schema's are each `CREATE [UNIQUE] INDEX IF NOT
 # EXISTS <name> ON ...`. Group 2 is the name.
 INDEX_STEP = re.compile(r"\s*CREATE\s+(UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)\s+ON\s", re.I)
@@ -221,6 +239,14 @@ def check_schema(path):
     return 1 if problems else 0
 
 
+# What the hub knows of a row of an artifact and of each entry of its record beside the value (hub/db.py says what each
+# one means, above page_rows): the same columns, so an entry can give a row back whole.
+PAGE_ROW_FACTS = {"slot_id": "TEXT", "policy_rev": "INTEGER NOT NULL DEFAULT 1",
+                  "taint": "TEXT NOT NULL DEFAULT 'external_untrusted'", "root_event_id": "TEXT",
+                  "hop_count": "INTEGER NOT NULL DEFAULT 0", "hub_row_id": "TEXT", "channel": "TEXT", "origin": "TEXT",
+                  "open_app": "TEXT", "first_made": "REAL", "fields_made": "TEXT"}
+
+
 def migrate(schema_stepped=False):
     """Add only the columns needed by an existing pilot database, and the indexes that came after it.
 
@@ -297,7 +323,10 @@ def migrate(schema_stepped=False):
                   "job": "INTEGER", "job_name": "TEXT", "plain": "TEXT",
                   # peer tasks (the owner, 19 November 2026): 1 for a task that its requester gave a peer, written
                   # when the task is born and never changed; its giver acts on it while they are peers (lead_left)
-                  "peer": "INTEGER"},
+                  "peer": "INTEGER",
+                  # Spaces, slice 0: the kind of a task that only the hub makes ('space_wake'), NULL for every other
+                  # task. No tool and no route writes it.
+                  "task_kind": "TEXT"},
         # manager_as_lead: which step of the plan next_step came from, so a split step whose parts have all ended
         # counts as no next step, exactly as a single ended task does.
         "goals": {"next_step_id": "INTEGER"},
@@ -778,13 +807,31 @@ def migrate(schema_stepped=False):
         "secrets": {"tag": "TEXT"},
         # made_by, the page rule: the person whose words drove the session that made the artifact (page_person_refused);
         # removed: when page_sweep removed an ended artifact from the store; its row stays for its title (page_remove)
-        "pages": {"made_by": "INTEGER", "removed": "REAL"},
+        # Spaces, slice 0: the newest feature set that the artifact uses (0: none; no step of a start raises it);
+        # layout_locked, 1 only for a starter that Founderizer ships, with the starter's id; the schema hash of the
+        # artifact's own lists; the count and the time of the changes of its content (0: a hub that does not count them
+        # wrote it); and the names of the parts that its declarations use, with a space between two ('': none), which
+        # the release that writes a declaration writes with it
+        "pages": {"made_by": "INTEGER", "removed": "REAL", "epoch": "INTEGER NOT NULL DEFAULT 0",
+                  "layout_locked": "INTEGER NOT NULL DEFAULT 0", "blueprint_id": "TEXT", "schema_sha256": "TEXT",
+                  "content_rev": "INTEGER NOT NULL DEFAULT 0", "content_updated": "REAL NOT NULL DEFAULT 0",
+                  "parts": "TEXT NOT NULL DEFAULT ''"},
         # a removed person's rows (pages_person_rows): the task whose session wrote the row, and the person whose row it
-        # was before a write that this person's words did not drive
-        "page_rows": {"task": "INTEGER", "about": "INTEGER"},
-        "page_record": {"task": "INTEGER", "about": "INTEGER"},
+        # was before a write that this person's words did not drive; and what the hub knows of a row (PAGE_ROW_FACTS)
+        "page_rows": {"task": "INTEGER", "about": "INTEGER", **PAGE_ROW_FACTS},
+        "page_record": {"task": "INTEGER", "about": "INTEGER", **PAGE_ROW_FACTS},
         # the kit that each version of an artifact was written with (page_kit_sha256); '' for a version of before it
-        "page_versions": {"kit_sha256": "TEXT NOT NULL DEFAULT ''"},
+        # Spaces, slice 0: the kit's major version, and the signed blueprint of that version, all NULL or all set; the
+        # first and the last content_rev of its artifact that it was the current one for (0: not counted); and the hash
+        # of the declaration of what it may do (NULL: it has none)
+        # script_hashes: the hashes of its inline scripts (page_version_scripts), a JSON list made at its write; NULL
+        # for a version whose write made none, which is not "no scripts" (that is [])
+        "page_versions": {"kit_sha256": "TEXT NOT NULL DEFAULT ''", "kit_major": "INTEGER NOT NULL DEFAULT 1",
+                          "blueprint_version": "TEXT", "shipped_schema_sha256": "TEXT", "blueprint_sha256": "TEXT",
+                          "blueprint_sig": "TEXT", "blueprint_key_id": "TEXT",
+                          "min_content_rev": "INTEGER NOT NULL DEFAULT 0",
+                          "max_content_rev": "INTEGER NOT NULL DEFAULT 0", "permission_sha256": "TEXT",
+                          "script_hashes": "TEXT"},
         # the floors of an artifact and of its versions in its keeper's counts (PAGE_FLOOR_BYTES, PAGE_VERSION_FLOOR)
         "page_usage": {"floor_bytes": "INTEGER NOT NULL DEFAULT 0"},
         # the maker of the reviewer's runtime when it gave the verdict (hub/tasks.py review_maker); NULL for a verdict
@@ -809,19 +856,15 @@ def migrate(schema_stepped=False):
     # Each removal of a person's handle, by any path (the owner's or a tool's delete, a member device's own leave, a
     # later one), leaves the mark that a bind was there: a removal never makes a later bind of that person a first one
     # (person_bound), and so does a move of a handle to another person. Triggers, so that no path of a later change can
-    # forget it. Each is made again only when its words differ from PERSON_BOUND_TRIGGERS, so that a start that changes
-    # nothing runs no statement of a trigger (test_older_rows), as older_schema does; and only while people has its
-    # column bound: a trigger that names a column which a refused step did not add would make every removal of a
-    # handle fail. The same for a login that leaves, with the table that keeps its salted hash (LOGIN_GONE_TRIGGER).
-    column = "bound" in {r["name"] for r in q("PRAGMA table_info(people)")}
-    table = bool(q("PRAGMA table_info(logins_gone)"))
-    for name, words, ready in (*((name, words, column) for name, words in PERSON_BOUND_TRIGGERS.items()),
-                               ("login_gone_kept", LOGIN_GONE_TRIGGER, table)):
-        kept = q1("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,))
-        if kept is not None and (not ready or kept["sql"] != words):
-            sql_step(f"DROP TRIGGER {name}", problems)
-        if ready and (kept is None or kept["sql"] != words):
-            sql_step(words, problems)
+    # forget it, and only while people has its column bound (kept_triggers).
+    kept_triggers(PERSON_BOUND_TRIGGERS, "bound" in {r["name"] for r in q("PRAGMA table_info(people)")}, problems)
+    # The same for a login that leaves, with the table that keeps its salted hash (LOGIN_GONE_TRIGGER).
+    kept_triggers({"login_gone_kept": LOGIN_GONE_TRIGGER}, bool(q("PRAGMA table_info(logins_gone)")), problems)
+    # Spaces, slice 0: what no writer of this release or of an earlier one takes back, each trigger while the tables
+    # that it names are there too: one of a refused step is missing, and every new artifact would fail on its name
+    made, page_columns = tables_made(), {r["name"] for r in q("PRAGMA table_info(pages)")}
+    for name, words in PAGE_KEPT_TRIGGERS.items():
+        kept_triggers({name: words}, page_trigger_ready(words, made, page_columns), problems)
     # A duty is a title, a sentence and an agent that holds it (owner direction, 19 October 2026). A database that
     # still carries the reaction time and the two authority lists loses those columns here.
     try:
@@ -962,6 +1005,25 @@ def migrate(schema_stepped=False):
         # the ended artifacts that the store still holds, by the time of their end: page_sweep removes those that
         # ended before the fleet's keep, a range of this index and never a read of every artifact
         "CREATE INDEX IF NOT EXISTS pages_ended ON pages(ended) WHERE ended IS NOT NULL AND removed IS NULL",
+        # Spaces, slice 0: the artifacts of an epoch, among which are those of a newer release, which this hub refuses
+        # and keeps (page_sweep), and the open tasks of one kind of the hub's own, at each start (space_wakes_cancel).
+        # Both columns are migrated, so here and not in SCHEMA. A statement uses the first only with the literal words
+        # epoch <> 0
+        "CREATE INDEX IF NOT EXISTS pages_epoch ON pages(epoch) WHERE epoch <> 0",
+        "CREATE INDEX IF NOT EXISTS tasks_kind_open ON tasks(task_kind, state) WHERE task_kind IS NOT NULL",
+        # the other artifacts that this hub can refuse (PAGES_APART_ARMS), and all shares of one (pages_judged)
+        "CREATE INDEX IF NOT EXISTS pages_locked ON pages(layout_locked) WHERE layout_locked <> 0",
+        "CREATE INDEX IF NOT EXISTS pages_parts ON pages(parts) WHERE parts <> ''",
+        "CREATE INDEX IF NOT EXISTS page_versions_kit ON page_versions(kit_major, page) WHERE kit_major <> 1",
+        "CREATE INDEX IF NOT EXISTS page_shares_level ON page_shares(level, page) WHERE level <> 'open'",
+        "CREATE INDEX IF NOT EXISTS page_shares_page ON page_shares(page)",
+        # what people hold of the artifacts' bytes (page_people_bytes): the artifacts, the versions and the counted rows
+        # of the sessions that a person's words drove
+        "CREATE INDEX IF NOT EXISTS pages_made_by ON pages(made_by) WHERE made_by IS NOT NULL AND removed IS NULL",
+        "CREATE INDEX IF NOT EXISTS page_versions_made_by ON page_versions(made_by) WHERE made_by IS NOT NULL",
+        # the kits that the versions name (PAGE_KITS_NAMED): the hourly sweep reads each different one, and not each row
+        "CREATE INDEX IF NOT EXISTS page_versions_kit_sha ON page_versions(kit_sha256)",
+        "CREATE INDEX IF NOT EXISTS page_usage_by ON page_usage(by)",
         "CREATE INDEX IF NOT EXISTS event_unread_task ON events(agent, task) WHERE kind='say' AND read_at IS NULL",
         # the checks of a machine that wait for their report (settle_checks at each pass, the marks of kv that it
         # clears, and each agent's open check): every check that was ever asked for stays in machine_checks
@@ -1167,6 +1229,10 @@ def migrate(schema_stepped=False):
     except Exception as e:      # the start goes on; the fill runs again at the next one (its mark was not written)
         problems.append(f"the artifacts' byte counts: {e}")
     egress_local_merge(problems)        # the outgoing gate's rows of the own machine's ports, from before they were one
+    try:
+        pages_spent_fill()      # what an older release did not leave when it removed an artifact, after a rollback
+    except Exception as e:      # the start goes on, and the next one tries again
+        problems.append(f"the tombstones of removed artifacts: {e}")
     # Not through sql_step and not in SCHEMA: a machine without FTS5 searches with a scan, and must not have that
     # recorded as a refused step, which is what a release reads (memory_search_probe, history_search_probe).
     memory_search_probe()
@@ -1340,6 +1406,8 @@ def fence(agent, tid, context=None):
         raise ToolError("STOP: stale or wrong task attempt. Do not report, deliver, or continue work.")
     if removed_task(tid):       # a task of a removed person's conversation: its sessions do nothing more, on any
         raise ToolError(REMOVED_STOP)       # route that fences them (a tool call, a permission prompt, a delivery)
+    if space_wake_held(t):      # nor do those of a wake of a newer release, and of the work that came from it
+        raise ToolError(SPACE_WAKE_STOP)
     return t
 
 

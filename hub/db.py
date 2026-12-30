@@ -1004,12 +1004,18 @@ CREATE TABLE IF NOT EXISTS server_made_swept(by TEXT PRIMARY KEY, received REAL 
 -- SHA-256, declared typed lists, rows, audit record, message links, and share grants (room for Teams people in stage 2).
 CREATE TABLE IF NOT EXISTS pages(id INTEGER PRIMARY KEY, keeper TEXT NOT NULL, name TEXT NOT NULL,
   title TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL, ended REAL,
-  current_version INTEGER NOT NULL DEFAULT 0, made_by INTEGER, removed REAL);
+  current_version INTEGER NOT NULL DEFAULT 0, made_by INTEGER, removed REAL,
+  epoch INTEGER NOT NULL DEFAULT 0, layout_locked INTEGER NOT NULL DEFAULT 0, blueprint_id TEXT, schema_sha256 TEXT,
+  content_rev INTEGER NOT NULL DEFAULT 0, content_updated REAL NOT NULL DEFAULT 0, parts TEXT NOT NULL DEFAULT '');
 CREATE UNIQUE INDEX IF NOT EXISTS pages_keeper_name ON pages(keeper, name);
 CREATE INDEX IF NOT EXISTS pages_keeper_updated ON pages(keeper, updated DESC);
 CREATE TABLE IF NOT EXISTS page_versions(id INTEGER PRIMARY KEY, page INTEGER NOT NULL, version INTEGER NOT NULL,
   total_bytes INTEGER NOT NULL, own_bytes INTEGER NOT NULL, own_files INTEGER NOT NULL,
-  made_by INTEGER, created REAL NOT NULL, kit_sha256 TEXT NOT NULL);
+  made_by INTEGER, created REAL NOT NULL, kit_sha256 TEXT NOT NULL,
+  kit_major INTEGER NOT NULL DEFAULT 1, blueprint_version TEXT, shipped_schema_sha256 TEXT, blueprint_sha256 TEXT,
+  blueprint_sig TEXT, blueprint_key_id TEXT,
+  min_content_rev INTEGER NOT NULL DEFAULT 0, max_content_rev INTEGER NOT NULL DEFAULT 0, permission_sha256 TEXT,
+  script_hashes TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS page_versions_page_ver ON page_versions(page, version);
 CREATE TABLE IF NOT EXISTS page_files(version_id INTEGER NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL,
   size INTEGER NOT NULL, PRIMARY KEY(version_id, path));
@@ -1017,16 +1023,39 @@ CREATE INDEX IF NOT EXISTS page_files_sha256 ON page_files(sha256);
 CREATE TABLE IF NOT EXISTS page_lists(page INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
   value_type TEXT NOT NULL, spec TEXT NOT NULL DEFAULT '{}', revision INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(page, name));
+-- What the hub knows of a row and of each entry of the record about it, beside the value and its writer. A fact that it
+-- does not know is NULL, and no step guesses it for a row of before the column.
+--   channel: the way in, by the route of the request and never by what the request says: 'page' (page code), 'native'
+--     (a control that Founderizer draws), 'agent' (a tool of an agent's session), 'person_mcp' (a person's AI program).
+--   taint: 'external_untrusted' for a value that is outside text, or of which nobody knows that it is not. '' only for
+--     one that the hub knows to be clean. So the default is the mark. origin: the source that the value came from.
+--   open_app: the open app that the write came through, or the session or connection that stands in its place.
+--   first_made: when the row was first made. An edit, a removal and an undo keep it, so `updated` never stands for it.
+--     The record has it for a removed row, so a key that comes back after the cleaning of its entries (page_sweep) is a
+--     new row, made then. That opens nothing: whoever puts it back can write a new row there with any key.
+--     fields_made: {field: time} as JSON, only for the fields that are younger than their row, so NULL says that each
+--     field is as old as the row. "Only new items" of the field due is then one comparison in SQL, which an unknown
+--     time never passes: COALESCE(json_extract(fields_made, '$."due"'), first_made) >= ?
+--   slot_id, policy_rev, root_event_id, hop_count: the lane, its policy and the chain of wakes, for a later release.
+--   hub_row_id: the hub's own random id of the row, for a reader who may not see its key.
 CREATE TABLE IF NOT EXISTS page_rows(page INTEGER NOT NULL, list TEXT NOT NULL, key TEXT NOT NULL,
   value TEXT NOT NULL, by TEXT NOT NULL, hand TEXT, made_by INTEGER, updated REAL NOT NULL,
   revision INTEGER NOT NULL, struck INTEGER NOT NULL DEFAULT 0, task INTEGER, about INTEGER,
+  slot_id TEXT, policy_rev INTEGER NOT NULL DEFAULT 1, taint TEXT NOT NULL DEFAULT 'external_untrusted',
+  root_event_id TEXT, hop_count INTEGER NOT NULL DEFAULT 0, hub_row_id TEXT,
+  channel TEXT, origin TEXT, open_app TEXT, first_made REAL, fields_made TEXT,
   PRIMARY KEY(page, list, key));
 CREATE INDEX IF NOT EXISTS page_rows_made_by ON page_rows(made_by) WHERE made_by IS NOT NULL;
 CREATE INDEX IF NOT EXISTS page_rows_person ON page_rows(by) WHERE by GLOB 'P-*';
 CREATE TABLE IF NOT EXISTS page_record(id INTEGER PRIMARY KEY, page INTEGER NOT NULL, list TEXT NOT NULL,
   key TEXT NOT NULL, op TEXT NOT NULL, value TEXT NOT NULL, by TEXT NOT NULL, hand TEXT,
-  made_by INTEGER, at REAL NOT NULL, revision INTEGER NOT NULL, task INTEGER, about INTEGER);
+  made_by INTEGER, at REAL NOT NULL, revision INTEGER NOT NULL, task INTEGER, about INTEGER,
+  slot_id TEXT, policy_rev INTEGER NOT NULL DEFAULT 1, taint TEXT NOT NULL DEFAULT 'external_untrusted',
+  root_event_id TEXT, hop_count INTEGER NOT NULL DEFAULT 0, hub_row_id TEXT,
+  channel TEXT, origin TEXT, open_app TEXT, first_made REAL, fields_made TEXT);
 CREATE INDEX IF NOT EXISTS page_record_page ON page_record(page, id);
+-- the newest entry of one row, which knows when a row that went was first made (page_first_made)
+CREATE INDEX IF NOT EXISTS page_record_key ON page_record(page, list, key);
 CREATE INDEX IF NOT EXISTS page_record_by ON page_record(page, by, made_by, id);
 CREATE INDEX IF NOT EXISTS page_record_made_by ON page_record(made_by) WHERE made_by IS NOT NULL;
 CREATE INDEX IF NOT EXISTS page_record_person ON page_record(by) WHERE by GLOB 'P-*';
@@ -1040,6 +1069,45 @@ CREATE TABLE IF NOT EXISTS page_shares(id INTEGER PRIMARY KEY, page INTEGER NOT 
 CREATE UNIQUE INDEX IF NOT EXISTS page_shares_agent ON page_shares(page, agent) WHERE agent IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS page_shares_person ON page_shares(page, person) WHERE person IS NOT NULL;
 CREATE INDEX IF NOT EXISTS page_shares_by_person ON page_shares(person) WHERE person IS NOT NULL;
+-- every share of an artifact, also one of a later release that names neither an agent nor a person (pages_judged)
+CREATE INDEX IF NOT EXISTS page_shares_page ON page_shares(page);
+-- Spaces, slice 0: the one writer class of each list of an artifact with pages.epoch >= 1. slot_id names the lane for
+-- ever: a lane that goes leaves its slot_id in page_tombstones (page_lanes_drop), and no later lane takes it.
+CREATE TABLE IF NOT EXISTS page_lanes(
+  page INTEGER NOT NULL,
+  slot_id TEXT NOT NULL UNIQUE,
+  list TEXT NOT NULL,
+  policy_rev INTEGER NOT NULL DEFAULT 1,
+  writer_class TEXT NOT NULL CHECK(writer_class IN ('agent','human','mirror')),
+  writer_agent TEXT,
+  source_grant TEXT,
+  max_age_sec INTEGER,
+  audience_scope TEXT NOT NULL CHECK(audience_scope IN ('space','restricted')),
+  schema_sha256 TEXT NOT NULL,
+  slot_revision INTEGER NOT NULL DEFAULT 0,
+  mirror_issued_seq INTEGER NOT NULL DEFAULT 0,
+  mirror_applied_seq INTEGER NOT NULL DEFAULT 0,
+  updated REAL NOT NULL,
+  PRIMARY KEY(page, list),
+  CHECK(
+    (writer_class = 'agent'  AND writer_agent IS NOT NULL AND source_grant IS NULL) OR
+    (writer_class = 'human'  AND writer_agent IS NULL     AND source_grant IS NULL) OR
+    (writer_class = 'mirror' AND writer_agent IS NULL     AND source_grant IS NOT NULL
+      AND max_age_sec IS NOT NULL AND max_age_sec > 0 AND audience_scope = 'restricted')
+  ));
+CREATE INDEX IF NOT EXISTS page_lanes_writer ON page_lanes(writer_agent) WHERE writer_agent IS NOT NULL;
+CREATE INDEX IF NOT EXISTS page_lanes_source ON page_lanes(source_grant) WHERE source_grant IS NOT NULL;
+-- What an artifact with pages.epoch >= 1 had and never gets again: its own id once it is removed, the name of a list
+-- that a version dropped, the slot_id of a lane that went. ref is the id, the name or the slot_id as text.
+CREATE TABLE IF NOT EXISTS page_tombstones(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL CHECK(kind IN ('page','list','slot')),
+  page INTEGER NOT NULL,
+  ref TEXT NOT NULL,
+  deleted_at REAL NOT NULL,
+  UNIQUE(kind, page, ref));
+-- a slot_id is spent for the whole fleet, so each new lane looks it up without its artifact (PAGE_KEPT_TRIGGERS)
+CREATE INDEX IF NOT EXISTS page_tombstones_slot ON page_tombstones(ref) WHERE kind='slot';
 -- The kept byte counts of the artifacts (page_usage_add, in the transaction of each write that moves them): one row for
 -- each artifact and writer (page_writer), the versions' bytes and the floors on the keeper's row
 -- (PAGE_FLOOR_BYTES for the artifact, PAGE_VERSION_FLOOR for each kept version), and one row of the fleet's totals

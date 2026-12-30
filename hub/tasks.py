@@ -1081,6 +1081,8 @@ def turn_end_check(t, state, t0, force=False, untaken=False):
     key = f"{attempt}:{state['turns']}"
     if not force and kv_get(f"turn_checked:{tid}") == key:
         return None
+    if space_wake_held(t):              # its session is over: no line brings it on, and nobody is asked to decide
+        return None
     if answer_question_of(tid) is not None:     # B5's way up: no line, and a rest with no answer declines
         done = answer_turn_end(t, state, t0)    # once for each stored turn, as below: a tick decides no old rest again
         if done != "busy":                      # a call in the background: the same turn is decided at its end
@@ -1192,7 +1194,7 @@ def tools_never_came(t, t0):
     with LOCK:
         tid, checked = t["id"], t["attempt"]
         t = q1("SELECT * FROM tasks WHERE id=?", (tid,))
-        if not t or t["state"] in TERMINAL or t["attempt"] != checked or active_hold(tid):
+        if not t or t["state"] in TERMINAL or t["attempt"] != checked or active_hold(tid) or space_wake_held(t):
             return "held"           # ended, started again or held since the caller's check: nothing to decide
         mark, attempt = kv_get(f"no_tools:{tid}") or "", t["attempt"]
         by = manager_name() if lead_left(t["requester"], t) else t["requester"]    # who acts for it, as acts_for
@@ -1379,13 +1381,16 @@ def start_features(agent):
 def attempt_rows(t, reason, event, t0, counted=False):
     """Inside a transaction: the next attempt of task row `t` and its start event. A new attempt number without its
     start event would leave a task that no helper starts. Every new attempt of a task is made here (a restart, a
-    fresh start, a reminder, a usage-limit reset, a resume), so the owner's unread steers move to it here too.
+    fresh start, a reminder, a usage-limit reset, a resume), so the owner's unread steers move to it here too, and so
+    here no task that came from a wake of a newer release gets one (space_wake_held), whoever asks.
 
     So the rule for a conversation task is here as well: it gets no start event. A start opens a window T-<id> with a
     task session's tools beside the conversation's own window, whatever that conversation may use now, and no reply of
     it reaches the person. Its conversation goes on instead (conversation_goes_on_rows), in the same attempt, or after
     a hold in the next one (conversation_attempt_rows)."""
     in_transaction("attempt_rows")
+    if space_wake_held(t):
+        return
     if is_conversation_task(t):
         conversation_goes_on_rows(t, event, t0)
         return conversation_attempt_rows(t, reason, t0) if reason == "resume" else None
@@ -1476,6 +1481,8 @@ def fresh_refusal(t, attempt):
     would be lost with it, or the hub already decides its next start."""
     if t["state"] in TERMINAL:
         return f"{tref(t['id'])} is {t['state']}"
+    if space_wake_held(t):
+        return space_wake_refusal(t["id"])
     if attempt != t["attempt"]:
         return f"{tref(t['id'])} is at attempt {t['attempt']}, not {attempt}"
     if active_hold(t["id"]):
@@ -1803,6 +1810,9 @@ def hold_resume_status(task_id, *, via=None, rows=None):
         return decision("none", f"There is no task {tref(task_id)}.", target=None)
     if t["state"] in TERMINAL or not h:
         return decision("none", f"{tref(task_id)} is not paused or stopped.", target=None)
+    if space_wake_over((task_id,)):
+        return decision("none", f"A newer release of Founderizer started {tref(task_id)}, and this one does not go on "
+                                f"with it.", target=None)
     if h["state"] != "stopped":
         return decision("resend_stop", f"{tref(task_id)} is not confirmed as stopped: its hold is "
                         f"{h['state'].replace('_', ' ')}. Send Pause or Stop again, and resume after the stop is confirmed.")
@@ -2006,6 +2016,8 @@ def t_restart_task(agent, a):
     in_scope(agent, t)
     if t["state"] in TERMINAL:
         raise ToolError(f"{tref(tid)} is already {t['state']}.")
+    if space_wake_held(t):
+        raise ToolError(space_wake_refusal(tid))
     allowed, why = restart_authority(agent, t)
     if not allowed:
         raise ToolError(why)
@@ -2119,7 +2131,8 @@ def restart_continue(hold_id):
         return
     t = q1("SELECT * FROM tasks WHERE id=?", (h["task"],))
     tid, name, t0 = t["id"], tref(t["id"]), now()
-    if h["state"] == "released" or t["state"] in TERMINAL:      # resumed or ended by another way: nothing to add
+    if h["state"] == "released" or t["state"] in TERMINAL or space_wake_held(t):
+        # resumed or ended by another way, or work of a wake that this release does not go on with: nothing to add
         q("UPDATE restart_holds SET state='canceled' WHERE hold=?", (hold_id,))
         return
 
@@ -2240,6 +2253,9 @@ def restart_sweep(t0):
     at the hub's silence time."""
     for r in q(RESTARTS_PENDING):
         h = q1("SELECT h.*, t.owner, t.title FROM holds h JOIN tasks t ON t.id=h.task WHERE h.id=?", (r["hold"],))
+        if h and space_wake_over((h["task"],)):     # restart_task refuses such work, so nobody is told to ask again
+            q("UPDATE restart_holds SET state='canceled' WHERE hold=?", (r["hold"],))
+            continue
         if h and h["state"] == "requested":
             if START_ONCE not in helper_features(h["owner"]) and t0 - r["created"] > CFG["silence"]:
                 told = (r["by"], "say", filed_about(r["by"], "say", h["task"]),
@@ -3220,8 +3236,9 @@ def resume_held(lim, t0, text=None, fresh=False, taken=None):
         else:
             left = conversation_left(t)
             busy = left["turn"] or not left["waits"]
-        if active_hold(t["id"]) or parked(t["id"]) or busy:
-            continue            # a parked task comes back at its own time (reminder_sweep); a running turn needs nothing
+        if active_hold(t["id"]) or parked(t["id"]) or busy or \
+                space_wake_held(t):     # a parked task comes back at its own time (reminder_sweep)
+            continue                    # a running turn needs nothing, and nothing starts a wake of a newer release
         taken.add(t["id"])
         text_t = (text or limit_reset_text)(t)
         again = owes or not own or cut and answer_question_of(t["id"]) is not None or \

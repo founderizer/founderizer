@@ -1969,7 +1969,7 @@ class UiRoutes:
             rows = db_read("SELECT * FROM pages WHERE keeper=? ORDER BY updated DESC, id DESC", (agent,))
         else:
             rows = db_read("SELECT * FROM pages ORDER BY updated DESC, id DESC")
-        return self.json(200, scrub({"db": generation, "pages": [page_summary(r) for r in rows]}),
+        return self.json(200, scrub({"db": generation, "pages": [page_summary(r) for r in pages_shown(rows)]}),
                          {"Cache-Control": "no-store"})
 
     def ui_page_get(self, ref, query):
@@ -1981,7 +1981,7 @@ class UiRoutes:
         pid = int(PAGE_REF.fullmatch(ref).group(1))
         token = page_rev_current(pid)       # before the rows: a write between moves the token, and the app reads again
         row = db_read_one("SELECT * FROM pages WHERE id=?", (pid,))
-        if not row:
+        if not row or not page_shown(row):
             return self.json(404, {"error": f"Couldn’t find item PG-{pid}."})
         ver_raw = query.get("version")
         if ver_raw not in (None, ""):
@@ -1991,34 +1991,32 @@ class UiRoutes:
         else:
             ver = row["current_version"]
         ver_row = db_read_one("SELECT * FROM page_versions WHERE page=? AND version=?", (pid, ver)) if ver else None
-        if ver and not ver_row:
+        file_rows = page_version_files(row, ver_row) if ver_row else []
+        if ver and (not ver_row or file_rows is None):      # also an older one that the app asks for, or one that went
             return self.json(404, {"error": f"PG-{pid} doesn't have version {ver}."})
-        file_rows = db_read("SELECT path, sha256, size FROM page_files WHERE version_id=? ORDER BY path",
-                            (ver_row["id"],)) if ver_row else []
-        files_out, all_hashes, seen_hashes = [], [], set()
+        file_rows = [f for f in file_rows if not page_path_reserved(f["path"])]
+        hashes = []
+        if ver_row and ver_row["script_hashes"] is not None:    # made at its write, from the bytes that the hub serves
+            hashes = json.loads(ver_row["script_hashes"])
+        elif ver_row:       # NULL: a version of before them, with scripts perhaps: made now, under the same bound
+            read = {f["path"]: page_bytes(f["sha256"], f["size"]) for f in file_rows if f["path"].endswith(".html")}
+            try:
+                hashes = page_version_scripts({path: data for path, data in read.items() if data is not None})
+            except Refusal as e:
+                return self.json(409, scrub({"error": f"{page_called(row)} cannot open: {e}"}))
+        files_out = []
         for f in file_rows:
-            if page_path_reserved(f["path"]):
-                continue
             ext = f["path"].rsplit(".", 1)[1] if "." in f["path"] else ""
-            hashes = []
-            if ext == "html":
-                data = page_bytes(f["sha256"], f["size"])
-                if data is not None:
-                    hashes = page_script_hashes(data)
-                    for h in hashes:
-                        if h not in seen_hashes:
-                            seen_hashes.add(h)
-                            all_hashes.append(h)
             files_out.append({
                 "path": f["path"],
                 "type": ext,
                 "mime": PAGE_MIMES.get(ext, "application/octet-stream"),
                 "size": f["size"],
                 "sha256": f["sha256"],
-                "script_hashes": hashes,
+                "script_hashes": hashes if ext == "html" else [],
             })
-        if ver_row:
-            files_out.extend(page_kit_entries())
+        if ver_row:         # exactly the kit that it was written with; none when the hub does not hold that one
+            files_out.extend(page_kit_entries(page_version_kit(ver_row["kit_sha256"]) or {}))
         lists_rows = db_read("SELECT name, kind, value_type, spec, revision FROM page_lists WHERE page=? "
                              "ORDER BY name", (pid,))
         lists_out = [{"name": l["name"], "kind": l["kind"], "type": l["value_type"],
@@ -2028,12 +2026,13 @@ class UiRoutes:
                          "own_bytes": ver_row["own_bytes"], "own_files": ver_row["own_files"],
                          "made_by": ver_row["made_by"], "created": ver_row["created"]} if ver_row else None)
         body = dict(page_summary(row), db=generation, version=version_info, files=files_out,
-                    script_hashes=all_hashes, lists=lists_out, revision=revision, token=token)
+                    script_hashes=hashes, lists=lists_out, revision=revision, token=token)
         return self.json(200, scrub(body), {"Cache-Control": "no-store"})
 
     def ui_page_file(self, ref, rel, query):
         """GET /ui/pages/PG-<id>/files/<path>?db=<gen>[&version=<n>] (feature pages, H12): serve raw artifact file bytes
-        from page_bytes() with strict sandbox headers; never serves a path absent from the version's page_files."""
+        from page_bytes() with strict sandbox headers; never serves a path absent from the version's page_files, nor a
+        file of any other version (page_version_files)."""
         generation = self.ui_pages_gate(query)
         if generation is None:
             return
@@ -2041,7 +2040,7 @@ class UiRoutes:
             return self.json(404, {"error": "Couldn’t find this file in the selected item."})
         pid = int(PAGE_REF.fullmatch(ref).group(1))
         row = db_read_one("SELECT * FROM pages WHERE id=?", (pid,))
-        if not row:
+        if not row or not page_shown(row):
             return self.json(404, {"error": f"Couldn’t find item PG-{pid}."})
         ver_raw = query.get("version")
         if ver_raw not in (None, ""):
@@ -2050,17 +2049,20 @@ class UiRoutes:
             ver = int(ver_raw)
         else:
             ver = row["current_version"]
-        ver_row = db_read_one("SELECT id FROM page_versions WHERE page=? AND version=?", (pid, ver)) if ver else None
-        if ver and not ver_row:
+        ver_row = db_read_one("SELECT * FROM page_versions WHERE page=? AND version=?", (pid, ver)) if ver else None
+        file_rows = page_version_files(row, ver_row) if ver_row else []
+        if ver and (not ver_row or file_rows is None):      # also an older one that the app asks for, or one that went
             return self.json(404, {"error": f"PG-{pid} doesn't have version {ver}."})
-        if rel in PAGE_KIT_BY_PATH:
+        if page_path_reserved(rel):     # the kit's, whatever a row of page_files says
             if not ver_row:
                 return self.json(404, {"error": f"File {rel} is missing from PG-{pid}."})
-            loaded = page_kit_bytes(rel)
-            if loaded is None:
-                return self.json(410, {"error": "Founderizer can’t find the file needed to prepare the output."})
-            data, sha, _ = loaded
-            leaf = rel.rsplit("/", 1)[-1]
+            kit = page_version_kit(ver_row["kit_sha256"])
+            if kit is None:
+                return self.json(410, {"error": PAGE_KIT_GONE})
+            if rel not in kit:
+                return self.json(404, {"error": f"File {rel} is missing from PG-{pid}."})
+            data = kit[rel]
+            sha, leaf = hashlib.sha256(data).hexdigest(), rel.rsplit("/", 1)[-1]
             return self.send(200, data, "application/octet-stream", {
                 "Content-Disposition": f'attachment; filename="{leaf}"',
                 "Content-Security-Policy": "sandbox",
@@ -2068,8 +2070,8 @@ class UiRoutes:
                 "Cache-Control": "no-store",
                 "X-Fleet-SHA256": sha,
             })
-        frow = db_read_one("SELECT path, sha256, size FROM page_files WHERE version_id=? AND path=?",
-                           (ver_row["id"], rel)) if ver_row else None
+        # kit/ is the hub's own: a file that an artifact's version has there is never served
+        frow = None if page_path_reserved(rel) else next((f for f in file_rows if f["path"] == rel), None)
         if not frow:
             return self.json(404, {"error": f"File {rel} is missing from PG-{pid}."})
         data = page_bytes(frow["sha256"], frow["size"])
@@ -2093,7 +2095,7 @@ class UiRoutes:
         pid = int(PAGE_REF.fullmatch(ref).group(1))
         token = page_rev_current(pid)       # before the rows: a write between moves the token, and the app reads again
         row = db_read_one("SELECT * FROM pages WHERE id=?", (pid,))
-        if not row:
+        if not row or not page_shown(row):
             return self.json(404, {"error": f"Couldn’t find item PG-{pid}."})
         all_lists = db_read("SELECT name, kind, value_type, spec, revision FROM page_lists WHERE page=? ORDER BY name",
                             (pid,))
@@ -2177,11 +2179,12 @@ class UiRoutes:
         if not page_write_rate_ok(pid, app_id):         # words that reach the owner's app: no code of the artifact
             return self.json(429, {"error": f"This app has reached the limit of {PAGE_WRITE_RATE_LIMIT} changes per "
                                             "minute for this item."}, {"Retry-After": "1", "Cache-Control": "no-store"})
+        pages_shown(db_read("SELECT * FROM pages WHERE id=?", (pid,)))      # a signature is checked before LOCK alone
         with LOCK:
             if kv_get("db_id") != generation:
                 return self.json(409, refusal_words.answer("hub_changed"))
             page_row = read_row("SELECT * FROM pages WHERE id=?", (pid,))
-            if not page_row:
+            if not page_row or not page_shown(page_row):
                 return self.json(404, {"error": "Couldn’t find this item."})
             if page_row["ended"] is not None:      # before its lists: a removed artifact has none (reader A N2)
                 return self.json(409, scrub({"error": page_ended_words(page_row)}))
@@ -2191,7 +2194,7 @@ class UiRoutes:
             try:
                 key, new_rev, token = page_write_row(
                     page_row, list_row, op, data.get("key"), data.get("value"), "owner", hand, None,
-                    revision=data.get("revision"), agent=None)
+                    revision=data.get("revision"), agent=None, channel="page")
             except ToolError as e:      # its status comes with it (PageRefused), never from its words, which hold the
                 return self.json(getattr(e, "status", 400), scrub(refusal_body(e)))     # title; any other refusal: 400
             total_rev = read_row("SELECT COALESCE(SUM(revision), 0) r FROM page_lists WHERE page=?", (pid,))["r"]
@@ -2214,7 +2217,7 @@ class UiRoutes:
         if generation is None:
             return
         pid = int(PAGE_REF.fullmatch(ref).group(1))
-        if not db_read_one("SELECT 1 FROM pages WHERE id=?", (pid,)):
+        if not pages_shown(db_read("SELECT * FROM pages WHERE id=?", (pid,))):
             return self.json(404, {"error": f"Couldn’t find item PG-{pid}."})
         try:
             raw_wait = float(query.get("wait") if query.get("wait") not in (None, "") else WAIT_MAX)

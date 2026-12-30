@@ -1376,11 +1376,14 @@ def liveness(t0):
             known[agent] = needs_sign_in(agent)
         return known[agent]
 
+    wakes = space_wakes_any()       # asked once in a pass: a fleet with no wake of a newer release asks no more
     # OLDER_OPEN: through the index task_open, which holds the tasks that have not ended. Without it this read went
     # through every task at each pass, 3.9 ms on the first fleet after 26 days (the review of 20 November 2026).
     for t in q(f"SELECT * FROM tasks WHERE state IN ('submitted','working','input-required','auth-required') AND "
                f"{OLDER_OPEN}"):
         tid, owner = t["id"], t["owner"]
+        if wakes and space_wake_held(t):    # its cancel failed at the start: nothing starts it here, and the next start
+            continue                        # of the hub cancels it (space_wakes_cancel)
         if os_user_held(owner):
             # One OS user for each agent: deliberate quiet, with its own words, which the app draws as the orange line
             # of the task's thread. stalled_since stays empty, so the board keeps the task's own mark, and nothing

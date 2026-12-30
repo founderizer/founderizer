@@ -28,6 +28,8 @@ def load_tests(loader, _tests, _pattern):
 
 
 JSON_COLUMNS = {"data", "extra", "body", "result", "detail", "args", "limits", "receipt", "schedule", "spec"}
+# the columns that a CHECK of their table holds to its own words: the row of an agent's lane (page_lanes)
+CHECKED_COLUMNS = {("page_lanes", "writer_class"): "agent", ("page_lanes", "audience_scope"): "space"}
 KV_PREFIX = re.compile(r"[a-z][a-z0-9_]*:")
 
 
@@ -96,7 +98,7 @@ def plant(table, column, value):
             continue                                # the row id
         elif c["notnull"] and c["dflt_value"] is None:       # a JSON column gets an object, any other one a word
             values[c["name"]] = 0 if c["type"].upper() in ("INTEGER", "REAL") else "{}" if c["name"] in JSON_COLUMNS \
-                else f"x-{uuid.uuid4().hex[:8]}"
+                else CHECKED_COLUMNS.get((table, c["name"])) or f"x-{uuid.uuid4().hex[:8]}"
     hub.DB.execute(f"INSERT OR IGNORE INTO {table}({','.join(values)}) VALUES({','.join('?' * len(values))})",
                    tuple(values.values()))
     hub.DB.commit()
@@ -676,6 +678,7 @@ class Columns(unittest.TestCase):
              "released_by", "paused_by", "created_by", "closed_by", "dropped_by", "name", "who", "machine", "target",
              "holder", "author", "runner", "approver", "caller",           # and every column whose name ends in _by
              "give_agent", "sign_in_agent",             # the agent of a card's Give, and of a card's sign-in (F6)
+             "writer_agent",                            # the one agent that writes a list of an artifact (page_lanes)
              "checker"}                                 # the agent that checks an unknown outcome (owner API 1.324)
     NOT_AGENT_KV = {
         "answer_task:": "an answer task: its question's id (hub.ANSWER_KEY, B5's way up)",

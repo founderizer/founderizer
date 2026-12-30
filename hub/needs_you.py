@@ -1334,8 +1334,8 @@ def need_quote_name(m, qu, asking, above, raiser):
                        (number, asker, asking["ask"] if asking is not None else None))
         return need_quote_named(row["text"] if row else None)
     if kind == "PG":
-        row = read_row("SELECT id, keeper, title FROM pages WHERE id=?", (number,))
-        return need_quote_named(row["title"] if row and page_can_read(row, asker) else None)
+        row = read_row("SELECT * FROM pages WHERE id=?", (number,))
+        return need_quote_named(row["title"] if row and page_shown(row) and page_can_read(row, asker) else None)
     mine = {"AM": "SELECT 1 FROM agent_messages WHERE id=? AND ? IN (sender, recipient)",
             "P": "SELECT 1 FROM prompts WHERE id=? AND agent=?",
             "UP": "SELECT 1 FROM reports WHERE id=? AND ? IN (from_agent, to_agent)",
@@ -3483,29 +3483,35 @@ def rows_shape():
 
 
 def rows_team_reads(name):
-    """The rows that rows_team needs, read in the moment of the rows: the resources that a grant line can name."""
+    """The rows that rows_team needs, read in the moment of the rows: for the reports the resources that a grant line
+    can name, and the artifacts that this hub refuses (pages_refused), whose links a report does not show. While
+    artifacts are closed a report shows none at all (pages_for), so nothing of them is read."""
     if name == "reports":
-        return [r["resource"] for r in q("SELECT DISTINCT resource FROM resource_grants WHERE level IS NOT NULL "
-                                         "ORDER BY resource")]
-    return []
+        return ([r["resource"] for r in q("SELECT DISTINCT resource FROM resource_grants WHERE level IS NOT NULL "
+                                          "ORDER BY resource")],
+                pages_refused() if pages_open() else ())
+    return ()
 
 
-def rows_team(name, resources, conf, team, pages=False, pictured=None):
+def rows_team(name, reads, conf, team, pages=False, pictured=None):
     """One digest of every value of team.json that a row of this list can show, or None for a list that shows none:
     the label of each chat app account (a message's origin), and the kind and title of each resource that a grant
-    line can name (report_grants, grant_names). conf and team are chat_apps() and team_read() of the moment of the
-    rows. It reads no row, so it runs after the moment. pages: for the reports, whether the app that reads them gets
-    their artifacts (pages_for, asked in the moment of the rows). So the marks of the head and of each block of the
-    reports change when its word, the computer's word, the owner key or the wall changes it: the Mac keeps a block until
-    its mark changes, and kept, with the old answer, its blocks showed no artifact after its build said "pages", or
-    entries that open to a refusal after the wall shut (reader A's S2 and reader B's 8, 3 December 2026). A reader that
-    gets none has the marks of before. pictured: for the items, what that app gets of their files (pictures_for), in
-    the same way: the app that gets all has the marks of before."""
+    line can name (report_grants, grant_names). reads: rows_team_reads of the moment of the rows; conf and team are
+    chat_apps() and team_read() of it. It reads no row, so it runs after the moment. pages: for the reports, whether the
+    app that reads them gets their artifacts (pages_for, asked in the moment of the rows). So the marks of the head and
+    of each block of the reports change when its word, the computer's word, the owner key or the wall changes it: the
+    Mac keeps a block until its mark changes, and kept, with the old answer, its blocks showed no artifact after its
+    build said "pages", or entries that open to a refusal after the wall shut (reader A's S2 and reader B's 8, 3
+    December 2026). A reader that gets none has the marks of before. The artifacts that this hub refuses are in it too:
+    a rollback and the release after it change no row, and a block that the Mac kept from one of them would show a
+    refused title, or no link where there is one again. pictured: for the items, what that app gets of their files
+    (pictures_for), in the same way: the app that gets all has the marks of before."""
     if name == "messages":
         return rows_digest(sorted([str(account), (value or {}).get("label", account)] for account, value in conf.items()))
     if name == "reports":
+        resources, refused = reads
         named = sorted([rid, list(named)] for rid, named in grant_names(resources, team).items())
-        return rows_digest(named + [["pages"]] if pages else named)
+        return rows_digest(named + [["pages", *refused]] if pages else named)
     lacks = [] if pictured is None else [name for name in (NEED_PICTURES, NEED_FILES) if name not in pictured]
     return rows_digest([["not", *lacks]]) if lacks else None
 
@@ -3626,11 +3632,11 @@ def rows_read(query, app=None):
             pages = pages_for(app) if name == "reports" else False
             pictured = pictures_for(app) if name == "needs" else None
             before = rows_before(name)
-            counted, resources = rows_counted(name, before), rows_team_reads(name)
+            counted, team_reads = rows_counted(name, before), rows_team_reads(name)
             counts = {r["block"]: r for r in q("SELECT block, rev, rows FROM row_blocks WHERE list = ? AND block >= 0 "
                                                "AND block < ?", (name, before // size))}
             conf, team = chat_apps(), team_read()
-        shown = rows_team(name, resources, conf, team, pages, pictured)
+        shown = rows_team(name, team_reads, conf, team, pages, pictured)
         nothing = {"rev": 0, "rows": 0}         # a block that never held a row
         return 200, dict(rows_head(name, before, counted, shown), db=generation, list=name,
                          blocks=[{"from": block * size, "mark": row_block_mark(name, counts.get(block, nothing)["rev"], shown),
@@ -3646,7 +3652,7 @@ def rows_read(query, app=None):
         if start >= rows_before(name):
             return 404, {"error": "no such block of older rows"}, None
         counted = q1("SELECT rev FROM row_blocks WHERE list = ? AND block = ?", (name, start // size))
-        resources = rows_team_reads(name)
+        team_reads = rows_team_reads(name)
         if name == "needs":
             rows = q("SELECT * FROM needs WHERE id >= ? AND id < ? AND answer IS NOT NULL ORDER BY id", (start, end))
             reads = need_reads() if rows else None
@@ -3674,7 +3680,7 @@ def rows_read(query, app=None):
         views = message_views(rows, attached, conf, named)
     answer = {"db": generation, "list": name, "from": start,
               "mark": row_block_mark(name, counted["rev"] if counted else 0,
-                                     rows_team(name, resources, conf, team, pages, pictured)),
+                                     rows_team(name, team_reads, conf, team, pages, pictured)),
               name: views}
     return 200, scrub(answer), {"Cache-Control": "no-store"}
 

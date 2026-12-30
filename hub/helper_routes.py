@@ -1652,9 +1652,12 @@ class HelperRoutes:
                     task, attempt = parse_task(f.get("task")), int(f.get("attempt"))
                 except (ToolError, ValueError, TypeError):
                     return self.json(400, {"error": "a task credential needs task and attempt"})
-                t = q1("SELECT owner, state, attempt FROM tasks WHERE id=?", (task,))
+                t = q1("SELECT * FROM tasks WHERE id=?", (task,))
                 if not t or t["owner"] != agent or t["state"] in TERMINAL or t["attempt"] != attempt:
                     return self.json(409, {"error": "that is not a current task attempt of this agent"})
+                if space_wake_held(t):
+                    return self.json(409, {"error": f"{tref(task)} came from a wake of a newer release of Founderizer, "
+                                                    f"and this one does not run it"})
                 # B5's way up: an answer task starts only while people's chats are kept apart (else answer_sweep
                 # declines its question), and only in the answer form of a helper that still runs it: a helper that
                 # lost it (a rollback) would start the holder's whole session. Its question goes where the design
@@ -1734,10 +1737,19 @@ class HelperRoutes:
         if a.get("role") not in ("worker", "lead"):
             return self.json(409, {"error": "only a worker or a lead has task sessions"})
         named = body.get("task")
-        run = read_row("SELECT id, owner, trigger_id, source_conversation FROM tasks WHERE id=? AND owner=?",
+        run = read_row("SELECT * FROM tasks WHERE id=? AND owner=?",
                        (int(named[2:]), agent)) if isinstance(named, str) and TASK_CONTEXT.fullmatch(named) else None
         if w1_run_task(run):
             log(agent, f"no GitHub token and no MCP access for {tref(run['id'])}: work for one person, locked")
+            return self.json(200, {"repos": {}, "tools": [], "tokens": [], "errors": [], "mcp": {},
+                                   "mcp_problems": []}, {"Cache-Control": "no-store"})
+        if renew and space_wake_agent_open(agent):
+            # A 5xx answer changes no file on the machine, and the helper asks again in a minute (Helper.renew_tokens):
+            # an answer of 200 with no repository took the tokens of the agent's other sessions from them for an hour.
+            return self.json(503, {"error": "a session of a newer release is still open on this machine: ask again"},
+                             {"Cache-Control": "no-store"})
+        if space_wake_held(run):
+            log(agent, f"no GitHub token and no MCP access for {tref(run['id'])}: blocked wake of a newer release")
             return self.json(200, {"repos": {}, "tools": [], "tokens": [], "errors": [], "mcp": {},
                                    "mcp_problems": []}, {"Cache-Control": "no-store"})
         repos, tools, tokens, errors = dict(a.get("repos") or {}), list(a.get("tools") or []), [], []

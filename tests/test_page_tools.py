@@ -151,6 +151,8 @@ class PageTools(DrawsCase):
                         break
             if token:
                 break
+            if not t.is_alive():        # refused before it asked the helper for the files
+                return result["out"], None, None
             time.sleep(0.01)
         self.assertIsNotNone(token, "write_page did not register a pending page_files wait")
         ev = hub.q1("SELECT extra FROM events WHERE agent=? AND kind='page_files' ORDER BY id DESC LIMIT 1", (agent,))
@@ -527,9 +529,10 @@ class PageTools(DrawsCase):
             self.assertTrue(err, text)
             self.assertIn(words, text)
 
-        # Agent byte budget (256 MiB): room for a version's floor and 50 bytes, so the helper's 100 are refused; and
-        # DISK_LOW refusals
-        with patch.object(hub, "PAGE_AGENT_BYTES", hub.page_agent_bytes("wes") + hub.PAGE_VERSION_FLOOR + 50):
+        # Agent byte budget (256 MiB, of which the keeper's versions fill three quarters): room for a version's floor
+        # and 50 bytes, so the helper's 100 are refused; and DISK_LOW refusals
+        room = hub.page_agent_bytes("wes") + hub.PAGE_VERSION_FLOOR + 50
+        with patch.object(hub, "PAGE_AGENT_BYTES", room * hub.PAGE_RESERVE // (hub.PAGE_RESERVE - 1)):
             (text, err), code, _ = self.write_via_helper("wes", ctx, "board", {"index.html": "x" * 100})
         self.assertTrue(err)
         self.assertEqual(code, 413)
@@ -551,7 +554,7 @@ class PageTools(DrawsCase):
             if len(calls) >= 3:
                 raise hub.Refusal(413, "Your artifacts would exceed 256 MiB with this version, so nothing was written.")
             return check(agent, add_bytes, person)
-        for refused, words in ((patch.object(hub, "page_kit_sha256", lambda folder=None: None),
+        for refused, words in ((patch.object(hub, "page_kit_read", lambda folder=None: None),
                                 "The hub cannot read its kit files of artifacts (kit/kit.css, kit/kit.js) now"),
                                (patch.object(hub, "page_budget_check", third_refuses), "with this version")):
             with refused:
@@ -1274,8 +1277,9 @@ class PageTools(DrawsCase):
             self.assertEqual((hub.page_agent_bytes("lena"), hub.page_agent_bytes("wes")), (wes + lena, 0))
             self.assertEqual(hub.q1("SELECT keeper FROM pages WHERE id=1")["keeper"], "lena")
             self.counts_kept()
+            # more bytes than the keeper's own entry of PG-1's record can give (a small row would go in its place)
             text, err = hub.call_tool("lena", "page_data", {"page": "PG-1", "list": "items", "op": "put", "key": "b",
-                                                             "value": "y"}, lctx)
+                                                             "value": "y" * 400}, lctx)
             self.assertTrue(err, text)
             self.assertIn("exceed", text)
             self.assertIsNone(hub.q1("SELECT 1 FROM page_rows WHERE page=1 AND key='b'"))
@@ -1634,11 +1638,17 @@ class PageTools(DrawsCase):
                       'this person that the list does not need, or tell your manager', text)
         # A limit tells such a session no step of its keeper (D4): it ends no artifact and removes no row but Ana's.
         # Bug: "end artifacts that you no longer need", to a session with no end_page.
+        # What people hold is more than half of all the bytes here. With a reserve of one half, a total of two times
+        # what they hold is one whose people's part is full, with room left for the keeper and the owner.
+        people = hub.page_people_bytes()
+        self.assertEqual(people, hub.page_people_bytes("wes"))
+        self.assertGreater(2 * people, hub.page_fleet_bytes())
         for most in ("PAGE_AGENT_BYTES", "PAGE_FLEET_BYTES"):
-            # At three quarters of the total, Ana's write has only the room that Ana's own entries of the record give,
+            # At people's part of the total, Ana's write has only the room that Ana's own entries of the record give,
             # and the keeper's write goes. Bug: a customer's sessions fill the total, and then the keeper's and the
             # owner's writes are refused on each artifact.
-            with patch.object(hub, most, hub.page_fleet_bytes() * 4 // 3):
+            with patch.object(hub, most, 2 * people), patch.object(hub, "PAGE_RESERVE", 2), \
+                    patch.object(hub, "PAGE_PERSON_PART", 1):
                 others = "SELECT COUNT(*) n FROM page_record WHERE made_by IS NOT ?"
                 before = hub.q1(others, (ana,))["n"]
                 self.assertFalse(data(ana_ctx, op="put", key="a", value=77)[1])
@@ -1649,7 +1659,7 @@ class PageTools(DrawsCase):
                 self.assertFalse(data(ctx, op="put", key="k", value=10 ** 300)[1])
             with patch.object(hub, most, 0):
                 version = hub.call_tool("wes", "write_page", {"name": "order-7"}, ana_ctx)
-                for text, err in (version, data(ana_ctx, page="PG-2", op="put", key="a", value=1)):
+                for text, err in (version, data(ana_ctx, page="PG-2", op="put", key="a", value=10 ** 300)):
                     self.assertTrue(err, text)
                     self.assertIn("ell your manager: only your own work, in a session that no person's words drive, "
                                   "frees more", text)
@@ -1663,8 +1673,10 @@ class PageTools(DrawsCase):
                     text, err = hub.call_tool("wes", "write_page", {"name": "pat-board"}, person_task(pat))
                     self.assertTrue(err, text)
                     self.assertIn("Write a smaller version, or tell your manager: ", text)
-            with patch.object(hub, most, (hub.page_fleet_bytes() + hub.PAGE_VERSION_FLOOR) * 4 // 3):
-                (text, err), code, _ = self.write_via_helper("wes", ana_ctx, "order-7", own)    # the helper's answer
+            # room for a version's floor and no byte more: the helper's answer
+            with patch.object(hub, most, hub.page_fleet_bytes() + hub.PAGE_VERSION_FLOOR), \
+                    patch.object(hub, "PAGE_PERSON_PART", 1), patch.object(hub, "PAGE_RESERVE", 10 ** 9):
+                (text, err), code, _ = self.write_via_helper("wes", ana_ctx, "order-7", own)
                 self.assertEqual((err, code), (True, 413), text)
                 self.assertIn("frees more space", text)
         # that step only for a person with such a row of their own sessions (Luis's "l" of an open list), read from

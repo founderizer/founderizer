@@ -2,8 +2,8 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds a Teams part's
 # sealed files; agent artifacts: their files (step A), their tools and their helper route (step B).
 
-import atrest, base64, collections, contextlib, datetime, errno, google, hashlib, json, math, os, page_names, re
-import refusal_words, secrets, stat, threading, time, uuid
+import atrest, base64, collections, contextlib, datetime, errno, google, hashlib, hmac, json, math, os, page_names, re
+import refusal_words, releases, secrets, stat, threading, time, types, uuid
 
 
 # ---------------------------------------------------------------- a Teams part's sealed files (decision D10)
@@ -3133,8 +3133,8 @@ def attachment_sweep(t0):
 
 # ---------------------------------------------------------------- agent artifacts (stage 1, piece 1 step A, dormant)
 # Files live outside git in ~/.fleet/pages under their SHA-256 (separate from ~/.fleet/attachments so attachment_sweep
-# never touches artifact bytes and page_sweep never touches attachments). All artifact tools and routes stay dormant
-# until pages_open() is True.
+# never touches artifact bytes and page_sweep never touches attachments), and the kits that the versions were written
+# with in ~/.fleet/page-kits (page_kits_dir). All artifact tools and routes stay dormant until pages_open() is True.
 PAGE_FILE_MAX = 8 * 1024 * 1024
 PAGE_VERSION_KEEP_BYTES = 64 * 1024 * 1024
 PAGE_SWEEP_EVERY = 3600
@@ -3149,7 +3149,11 @@ PAGE_KIT_FILES = (
     ("kit/kit.css", "kit.css", "css"),
     ("kit/kit.js", "kit.js", "js"),
 )
-PAGE_KIT_BY_PATH = {rel: (disk, ext) for rel, disk, ext in PAGE_KIT_FILES}
+PAGE_KIT_GONE = ("the kit files that this version of the artifact was written with are gone; a new version of it "
+                 "brings the ones of now")
+PAGE_KIT_LIST_NAME = re.compile(r"[0-9a-f]{64}\.json")
+PAGE_KIT_LIST_MAX = 64 * 1024   # the bytes of a stored kit's list of its files (page_kit_list)
+PAGE_KITS_LOCK = threading.Lock()   # a write of a kit (page_kit_keep) and the sweep of the kits (page_kits_sweep)
 
 
 def page_path_valid(rel):
@@ -3177,70 +3181,183 @@ def page_kit_dir():
     return CFG.get("page_kit_dir") or PAGE_KIT_DIR
 
 
-def page_kit_bytes(rel):
-    """Return (data, sha256, ext) for a bundled kit file ('kit/kit.js' or 'kit/kit.css'), or None."""
-    spec = PAGE_KIT_BY_PATH.get(rel)
-    if not spec:
+def page_kit_bytes(rel, folder=None):
+    """(bytes, SHA-256 hex, type) of one file of the kit that this hub's release brings, by its served path
+    ("kit/kit.js"), from `folder` or page_kit_dir(). None when that kit has no such file, or when it cannot be read or
+    is past PAGE_FILE_MAX."""
+    disk, ext = next(((disk, ext) for path, disk, ext in PAGE_KIT_FILES if path == rel), (None, None))
+    if disk is None:
         return None
-    disk, ext = spec
-    path = os.path.join(page_kit_dir(), disk)
     try:
-        with open(path, "rb") as f:
+        with open(os.path.join(page_kit_dir() if folder is None else folder, disk), "rb") as f:
             data = f.read(PAGE_FILE_MAX + 1)
     except OSError:
         return None
-    if len(data) > PAGE_FILE_MAX:
+    return (data, hashlib.sha256(data).hexdigest(), ext) if len(data) <= PAGE_FILE_MAX else None
+
+
+def page_kit_read(folder=None):
+    """{served path: bytes} of the whole kit that this hub's release brings, each file of PAGE_KIT_FILES read once
+    (page_kit_bytes). None when PAGE_KIT_FILES is empty or one of them does not come. Only a new version takes this kit;
+    an older one keeps its own (page_version_kit)."""
+    read = {rel: page_kit_bytes(rel, folder) for rel, _disk, _ext in PAGE_KIT_FILES}
+    return {rel: one[0] for rel, one in read.items()} if read and None not in read.values() else None
+
+
+def page_kit_lines(digests):
+    """The manifest of a kit of these {served path: SHA-256 hex}, the one definition of what a version's kit_sha256
+    hashes: UTF-8 lines "<served path>\t<the SHA-256 hex of the file's bytes>\n", in the order of their served paths'
+    bytes."""
+    return "".join(f"{rel}\t{digests[rel]}\n" for rel in sorted(digests, key=lambda p: p.encode())).encode("utf-8")
+
+
+def page_kit_hash(files):
+    """The kit_sha256 of a kit of these {served path: bytes}: the SHA-256 hex of its manifest (page_kit_lines)."""
+    return hashlib.sha256(page_kit_lines({rel: hashlib.sha256(data).hexdigest()
+                                          for rel, data in files.items()})).hexdigest()
+
+
+def page_kit_manifest(folder=None):
+    """page_kit_lines of the kit that page_kit_read(folder) reads, or None when it reads none."""
+    files = page_kit_read(folder)
+    return None if files is None else page_kit_lines({rel: hashlib.sha256(data).hexdigest()
+                                                      for rel, data in files.items()})
+
+
+def page_kit_sha256(folder=None):
+    """The SHA-256 hex of page_kit_manifest(folder), or None when it is None: the kit that a version written now would
+    have (page_versions.kit_sha256)."""
+    manifest = page_kit_manifest(folder)
+    return None if manifest is None else hashlib.sha256(manifest).hexdigest()
+
+
+# The kits that the kept versions were written with (page_versions.kit_sha256), so that a release that changes the kit
+# changes no artifact that somebody made and read before it. A folder of its own: the page_sweep of an older release,
+# which the hub can go back to, removes each file of ~/.fleet/pages that no page_files row names, and it knows nothing
+# of kits. In it, a file under its own SHA-256, and for each kit its list, "<kit_sha256>.json": {"files": [{"path",
+# "sha256", "size"}]}. The files go to the disk first, then the list, then the row of the version (t_write_page).
+def page_kits_dir_path():
+    """Folder holding the kept kits: CFG['page_kits_dir'] or ~/.fleet/page-kits (resolved at call time, as
+    page_dir_path)."""
+    return CFG.get("page_kits_dir") or os.path.expanduser("~/.fleet/page-kits")
+
+
+def page_kits_dir():
+    path = page_kits_dir_path()
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def page_kit_keep(files):
+    """Keep the kit of these {served path: bytes} in page_kits_dir(), under PAGE_KITS_LOCK: each file under its SHA-256,
+    then its list under its kit_sha256, which this returns. What is there already and whole is only touched, so that a
+    sweep leaves it for the version that comes (store_write); a damaged one is written again. Never call it under LOCK:
+    the sweep holds PAGE_KITS_LOCK while it reads the records."""
+    folder, listed = page_kits_dir(), []
+    kit = page_kit_hash(files)
+
+    def put(name, data):
+        if store_read(folder, name, len(data), hashlib.sha256(data).hexdigest(), PAGE_FILE_MAX) is None:
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(folder, name))
+        store_write(folder, name, data)
+    with PAGE_KITS_LOCK:
+        for rel in sorted(files, key=lambda p: p.encode()):
+            digest = hashlib.sha256(files[rel]).hexdigest()
+            put(digest, files[rel])
+            listed.append({"path": rel, "sha256": digest, "size": len(files[rel])})
+        put(f"{kit}.json", json.dumps({"files": listed}, separators=(",", ":")).encode())
+    return kit
+
+
+def page_kit_list(kit):
+    """[{path, sha256, size}] of the kept kit `kit` (a kit_sha256), or None when the hub keeps none under it or its
+    list is damaged. No name but 64 lowercase hex digits reaches the disk, and the list proves itself: the manifest of
+    its paths and digests (page_kit_lines) hashes to `kit`, and each path is one of kit/."""
+    if not isinstance(kit, str) or not PAGE_SHA.fullmatch(kit):
         return None
-    return data, hashlib.sha256(data).hexdigest(), ext
+    try:
+        with open(os.path.join(page_kits_dir_path(), f"{kit}.json"), "rb") as f:
+            raw = f.read(PAGE_KIT_LIST_MAX + 1)
+        listed = json.loads(raw)["files"] if len(raw) <= PAGE_KIT_LIST_MAX else None
+        digests = {one["path"]: one["sha256"] for one in listed}
+        whole = len(digests) == len(listed) > 0 and all(
+            page_path_valid(one["path"]) and page_path_reserved(one["path"]) and
+            isinstance(one["sha256"], str) and PAGE_SHA.fullmatch(one["sha256"]) and
+            type(one["size"]) is int and 0 <= one["size"] <= PAGE_FILE_MAX for one in listed)
+        return listed if whole and hashlib.sha256(page_kit_lines(digests)).hexdigest() == kit else None
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return None
 
 
-def page_kit_entries():
-    """Manifest entries for the hub's bundled kit files (kit/kit.css, kit/kit.js), marked kit: True."""
+def page_version_kit(kit):
+    """{served path: bytes} of exactly the kit `kit` (a version's kit_sha256), or None when the hub does not hold it
+    whole: the kept one, with the SHA-256 of each file's bytes checked at this read; or, for a version of before the
+    kept kits, the one that this release brings, only when that is the same kit. Never another kit in its place: the
+    version was made and checked with its own, so without it the hub refuses the kit's files until the keeper writes a
+    new version."""
+    folder, files = page_kits_dir_path(), {}
+    for one in page_kit_list(kit) or ():
+        files[one["path"]] = store_read(folder, one["sha256"], one["size"], one["sha256"], PAGE_FILE_MAX)
+    if not files or None in files.values():
+        files = page_kit_read()
+        if files is None or page_kit_hash(files) != kit:
+            return None
+    return files
+
+
+def page_kit_entries(files):
+    """The entries of a kit's files ({served path: bytes}, page_version_kit) in an artifact's manifest, marked kit:
+    True."""
     out = []
-    for rel, _disk, ext in PAGE_KIT_FILES:
-        loaded = page_kit_bytes(rel)
-        if loaded is None:
-            continue
-        data, sha, _ = loaded
+    for rel in sorted(files, key=lambda p: p.encode()):
+        ext = rel.rsplit(".", 1)[1]
         out.append({
             "path": rel,
             "type": ext,
             "mime": PAGE_MIMES.get(ext, "application/octet-stream"),
-            "size": len(data),
-            "sha256": sha,
+            "size": len(files[rel]),
+            "sha256": hashlib.sha256(files[rel]).hexdigest(),
             "script_hashes": [],
             "kit": True,
         })
     return out
 
 
-def page_kit_manifest(folder=None):
-    """The kit's manifest, the one definition of what a version's kit_sha256 hashes: UTF-8 lines "<served path>\t<the
-    SHA-256 hex of the file's bytes>\n", one for each file of PAGE_KIT_FILES, in the order of their served paths'
-    bytes; each file read as page_kit_bytes reads it, from `folder` or page_kit_dir(). None when PAGE_KIT_FILES is
-    empty, or when a file cannot be read or is past PAGE_FILE_MAX."""
-    if not PAGE_KIT_FILES:
-        return None
-    folder = page_kit_dir() if folder is None else folder
-    disks = {rel: disk for rel, disk, _ext in PAGE_KIT_FILES}
-    lines = []
-    for rel in sorted(disks, key=lambda p: p.encode()):
+# each different page_versions.kit_sha256, one search of page_versions_kit_sha for each: no read of every version
+PAGE_KITS_NAMED = (
+    "WITH RECURSIVE kit(sha) AS (SELECT MIN(kit_sha256) FROM page_versions UNION ALL SELECT (SELECT MIN(v.kit_sha256) "
+    "FROM page_versions v WHERE v.kit_sha256 > kit.sha) FROM kit WHERE kit.sha IS NOT NULL) SELECT sha FROM kit WHERE "
+    "sha IS NOT NULL")
+
+
+def page_kits_sweep(t0):
+    """The kept kits that no version names go (page_sweep), with PAGE_KITS_LOCK held from the read of the versions to
+    the last removal, so that no write of a kit comes between them; and what somebody wrote or touched in the last
+    ATTACH_WAIT stays: its version may come next, or a copy of the fleet that is on its way back. The files of each
+    list that stays, stay. While a list that a version names is gone or damaged, or one that stays cannot be read, the
+    hub does not know which files are its own: then no file goes in this pass. How many files went."""
+    folder, gone = page_kits_dir_path(), 0
+    with PAGE_KITS_LOCK:
+        named = {r["sha"] for r in db_read(PAGE_KITS_NAMED)
+                 if PAGE_SHA.fullmatch(r["sha"])}       # "": a version of before the kits' hashes, with none
         try:
-            with open(os.path.join(folder, disks[rel]), "rb") as f:
-                data = f.read(PAGE_FILE_MAX + 1)
+            there = os.listdir(folder)
         except OSError:
-            return None
-        if len(data) > PAGE_FILE_MAX:
-            return None
-        lines.append(f"{rel}\t{hashlib.sha256(data).hexdigest()}\n")
-    return "".join(lines).encode("utf-8")
-
-
-def page_kit_sha256(folder=None):
-    """The SHA-256 hex of page_kit_manifest(folder), or None when it is None: the kit that a version was written with
-    (page_versions.kit_sha256)."""
-    manifest = page_kit_manifest(folder)
-    return None if manifest is None else hashlib.sha256(manifest).hexdigest()
+            return 0
+        kits = {name[:-len(".json")] for name in there if PAGE_KIT_LIST_NAME.fullmatch(name)}
+        for kit in sorted(kits - named):
+            if store_drop_old(os.path.join(folder, f"{kit}.json"), t0):
+                kits.discard(kit)
+                gone += 1
+        lists = [page_kit_list(kit) for kit in kits | named]
+        if None in lists:
+            return gone
+        keep = {one["sha256"] for listed in lists for one in listed}
+        for name in there:
+            if PAGE_SHA.fullmatch(name) and name not in keep and store_drop_old(os.path.join(folder, name), t0):
+                gone += 1
+    return gone
 
 
 def page_dir_path():
@@ -3314,33 +3431,339 @@ def page_bytes(sha256, size):
     return store_read(page_dir_path(), sha256, size, sha256, PAGE_FILE_MAX)
 
 
+# ---- the rollback floors and the signed layouts (Spaces, slice 0)
+#
+# A later release raises the epoch of an artifact, or the major version of its kit, when the artifact first uses what
+# this one does not know, and it writes the names of the parts that the artifact's declarations use on the artifact
+# (pages.parts). A hub that a rollback brought back to this release then does not show, change, share, end, clean or
+# remove that artifact: every route answers 404 and every tool "No artifact found", as for one that does not exist
+# (pages_shown), and the cleaning passes over it (page_sweep, page_remove, pages_spent_fill). So it is with every
+# artifact that this hub refuses, whatever the reason is (pages_judged). The hub starts and works as always for all the
+# others. What reads no word of an artifact for somebody stays as it is on such an artifact: a backup copies its records
+# with all the others (but no file of any artifact: hub/doors.py does not copy page_dir_path() yet); the history search
+# and the error reports hold no title, file or row of one; the removal of a person erases that person's rows on it
+# (pages_person_rows), and the removal or a new name of an agent moves it (pages_move_keeper, AGENT_COLUMNS). The
+# owner's old message keeps its link in the records and shows none of it while this hub refuses the artifact
+# (page_links_shown). Its bytes count in no limit (page_apart_bytes): nobody can end it here.
+#
+# pages.epoch: the newest of these that an artifact uses. It gets the higher number in the transaction of its first use
+# of such a part, and never a lower one again (PAGE_KEPT_TRIGGERS). 0 is an artifact of its keeper alone, as before the
+# epochs. A connection on a person's own computer changes no artifact, so it has no number.
+PAGE_EPOCH_RECORDS = 1          # lanes, tombstones and a shipped starter (layout_locked)
+PAGE_EPOCH_DECLARATIONS = 2     # declarations, also waiting ones, the owner's operations, the keeper's use over MCP
+PAGE_EPOCH_AGENT_GRANTS = 4     # grants to other agents
+PAGE_EPOCH_PEOPLE_GRANTS = 5    # grants to people, to branches and to the company
+PAGE_EPOCH_WAKES = 6            # wake rules
+HUB_MAX_PAGE_EPOCH = PAGE_EPOCH_RECORDS     # the newest pages.epoch that this release knows
+# The parts of a declaration that this release knows, by their names in pages.parts: none yet. An artifact with any
+# other name is closed, whatever its epoch is: a number can say only "newer", and two releases can each add a part
+# under the same one.
+PAGE_PARTS = frozenset()
+HUB_MAX_KIT_MAJOR = 1           # the newest page_versions.kit_major that this release can serve
+# The levels of page_shares by the epoch. From epoch 1 on an artifact takes no share at all, so one with any share is
+# refused: the grants of a later epoch name what they give, and a level of page_shares would give the whole artifact.
+# So the transaction that raises an artifact of epoch 0 takes its shares away.
+PAGE_SHARE_LEVELS = {0: ("open",), PAGE_EPOCH_RECORDS: ()}
+# pages.layout_locked says one thing: this artifact is a starter that Founderizer ships, with a layout that Founderizer
+# signed. It never means "a shared app", and an agent's own app needs no signature for anything. Only the install of a
+# starter sets it, and this release has no such install yet, so no code sets it (test_private_spaces_slice0).
+#
+# The public keys of those layouts: {blueprint_key_id: the 32 bytes of an Ed25519 public key}. A constant of the code
+# and nothing else: no setting, no variable of the environment, no file and no row adds a key. It is empty until the
+# owner decides who holds the first private key, so until then this hub refuses every artifact with a locked layout.
+BLUEPRINT_TRUSTED_KEYS = types.MappingProxyType({})
+BLUEPRINT_PURPOSE = "founderizer-blueprint-v1"      # signed with the rest: no other signature of ours reads as this one
+BLUEPRINT_JSON = types.MappingProxyType({"sort_keys": True, "separators": (",", ":"), "ensure_ascii": False,
+                                         "allow_nan": False})
+BLUEPRINT_SIG = re.compile(r"[0-9a-f]{128}")
+BLUEPRINT_VERDICTS_MOST = 512
+BLUEPRINT_VERDICTS = collections.OrderedDict()      # what page_blueprint_ok proved in this process, the oldest first
+BLUEPRINT_VERDICTS_LOCK = threading.Lock()
+
+
+def blueprint_json(value):
+    """The one canonical form of `value`, as bytes: UTF-8 JSON with sorted keys, no spaces and no escapes of letters.
+    A ValueError for a value that does not read back as itself: NaN, or a key that is no text (1 and "1" would be one
+    key twice)."""
+    raw = json.dumps(value, **BLUEPRINT_JSON).encode("utf-8")
+    if blueprint_read(raw) != value:
+        raise ValueError("this value has no canonical form")
+    return raw
+
+
+def blueprint_read(raw):
+    """The value of canonical bytes (blueprint_json). A ValueError for bytes in any other form, and for an object that
+    holds one key twice, of which each reader could take another value."""
+    def once(pairs):
+        if len({name for name, _ in pairs}) != len(pairs):
+            raise ValueError("a key stands twice in one object")
+        return dict(pairs)
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=once)
+    if json.dumps(value, **BLUEPRINT_JSON).encode("utf-8") != raw:
+        raise ValueError("these bytes are not in the canonical form")
+    return value
+
+
+def blueprint_payload(blueprint_id, blueprint_version, kit_major, shipped_schema_sha256, files):
+    """The bytes that the signature of a layout signs. `files`: (path, SHA-256 hex) of each file of the version,
+    strings.json with the others. The kit is not part of it: the hub serves kit/ from its own files, so a kit/ path
+    among `files` is a ValueError, as is each part that is missing or not of its form."""
+    for name in (blueprint_id, blueprint_version):
+        if not isinstance(name, str) or not name:
+            raise ValueError("a signed layout has an id and a version")
+    if not isinstance(kit_major, int) or isinstance(kit_major, bool) or kit_major < 1:
+        raise ValueError("kit_major is a whole number from 1")
+    rows = sorted([path, sha256] for path, sha256 in files)
+    for path, sha256 in rows:
+        if page_path_reserved(path) or not page_path_valid(path):
+            raise ValueError("a signed layout holds no such path")
+        if not isinstance(sha256, str) or not PAGE_SHA.fullmatch(sha256):
+            raise ValueError("a file of a signed layout has its SHA-256")
+    if not rows or len({path for path, _ in rows}) != len(rows):
+        raise ValueError("a signed layout has files, each path once")
+    if not isinstance(shipped_schema_sha256, str) or not PAGE_SHA.fullmatch(shipped_schema_sha256):
+        raise ValueError("a signed layout has the SHA-256 of its schema")
+    return blueprint_json({"purpose": BLUEPRINT_PURPOSE, "blueprint_id": blueprint_id,
+                           "blueprint_version": blueprint_version, "kit_major": kit_major,
+                           "shipped_schema_sha256": shipped_schema_sha256, "files": rows})
+
+
+def page_blueprint_ok(row, ver, *, trusted_keys=None):
+    """True when version `ver` (a row of page_versions) of the locked artifact `row` (a row of pages), a starter that
+    Founderizer ships, is the layout that a trusted key signed: by the files that the version has now, or by `files` of
+    `ver`, the rows that its caller read and serves (page_version_files). It writes no row. `trusted_keys` is for the
+    tests alone, which pass their own keys here: no call of the hub's gives it (test_private_spaces_slice0).
+
+    The order is the rule. First the key: an id that is not in the ring is refused before anything that an earlier
+    check proved is read, so a key that a release drops stops at once. Then the sizes, which the signature does not
+    hold: one that is no whole number from 0 is no size of a file. Then the hash of the layout, computed again from
+    the stored files at each check, never taken from the row. Then Ed25519, by our own code and by this machine's
+    OpenSSL (releases): a verdict of theirs is kept for the process under everything that it was about, with the
+    version and the digest of its files, so a row that copies the hash, the key and the signature of another version
+    finds nothing.
+
+    OpenSSL is a program and can take half a minute, so no signature is checked under LOCK or in a transaction: there
+    only a kept verdict counts, and without one the answer is None: nobody looked, which is no yes. A caller that holds
+    LOCK gives its artifact to pages_shown before it takes LOCK (ui_page_rows_post, page_blueprints_ahead)."""
+    ring = BLUEPRINT_TRUSTED_KEYS if trusted_keys is None else trusted_keys
+    key_id, sig, claimed = ver["blueprint_key_id"], ver["blueprint_sig"], ver["blueprint_sha256"]
+    if not key_id or key_id not in ring:
+        return False
+    if not isinstance(sig, str) or not BLUEPRINT_SIG.fullmatch(sig) or not isinstance(claimed, str):
+        return False
+    public = bytes(ring[key_id])
+    files = [[f["path"], f["sha256"], f["size"]] for f in (ver["files"] if "files" in ver.keys() else db_read(
+        "SELECT path, sha256, size FROM page_files WHERE version_id=? ORDER BY path", (ver["id"],)))]
+    if any(not isinstance(size, int) or isinstance(size, bool) or size < 0 for _, _, size in files):
+        return False
+    try:
+        files_digest = hashlib.sha256(blueprint_json(files)).hexdigest()
+        payload = blueprint_payload(row["blueprint_id"], ver["blueprint_version"], ver["kit_major"],
+                                    ver["shipped_schema_sha256"], [(path, sha256) for path, sha256, _ in files])
+    except (TypeError, ValueError):
+        return False
+    sha = hashlib.sha256(payload).hexdigest()
+    if not claimed.isascii() or not hmac.compare_digest(sha, claimed):
+        return False
+    proved = (ver["id"], files_digest, sha, key_id, sig, public)
+    with BLUEPRINT_VERDICTS_LOCK:
+        if proved in BLUEPRINT_VERDICTS:
+            BLUEPRINT_VERDICTS.move_to_end(proved)
+            return True
+    try:
+        held("page_blueprint_ok")
+        return None
+    except RuntimeError:
+        pass
+    if getattr(TX, "open", 0):
+        return None
+    signature = bytes.fromhex(sig)
+    if not (releases.verify_signature(public, payload, signature) and
+            releases.openssl_agrees(public, payload, signature)):
+        return False
+    with BLUEPRINT_VERDICTS_LOCK:
+        BLUEPRINT_VERDICTS[proved] = True
+        while len(BLUEPRINT_VERDICTS) > BLUEPRINT_VERDICTS_MOST:
+            BLUEPRINT_VERDICTS.popitem(last=False)
+    return True
+
+
+def page_version_shown(row, ver):
+    """True when this hub may serve version `ver` (its row of page_versions, None when there is none) of artifact
+    `row`: a kit that it has (HUB_MAX_KIT_MAJOR), and for a shipped starter a signature that holds (page_blueprint_ok,
+    whose None goes on). An artifact with no version yet shows as before, but not a locked one."""
+    if ver is None:
+        return row["layout_locked"] == 0
+    return ver["kit_major"] in range(1, HUB_MAX_KIT_MAJOR + 1) and (
+        row["layout_locked"] == 0 or page_blueprint_ok(row, ver))
+
+
+def page_newer(row):
+    """True when artifact `row` (its epoch and its parts) uses what this release does not know: an epoch over
+    HUB_MAX_PAGE_EPOCH, or one that no release gives (under 0, or no whole number, which SQLite keeps as it is), or a
+    part of a declaration whose name is not in PAGE_PARTS. This hub then shows and changes nothing of it, and cleans
+    nothing of it away (pages_judged)."""
+    return row["epoch"] not in range(HUB_MAX_PAGE_EPOCH + 1) or not PAGE_PARTS.issuperset(row["parts"].split())
+
+
+def page_version_files(row, ver):
+    """The files of version `ver` (its row of page_versions) of artifact `row` as this hub may serve them, [(path,
+    sha256, size)] by path, or None when it may not. An app's route holds no LOCK, so between two of its reads the sweep
+    can remove the artifact or the version, and SQLite then gives the id of the deleted version to the next one that is
+    written, of any artifact. So one statement reads the files with what they hang on: this version of this artifact,
+    not removed, with the lock and the parts that `row` has, under the floors of the epoch and the kit. And the check
+    of a locked layout is of these same rows, not of a read before or after them: each path, SHA-256 and size that is
+    served is one that the signed layout has. A version has at least its index.html, so one with no file is one that
+    went."""
+    files = db_read("SELECT f.path, f.sha256, f.size FROM page_files f JOIN page_versions v ON v.id=f.version_id JOIN "
+                    "pages p ON p.id=v.page WHERE v.id=? AND v.page=? AND v.version=? AND p.removed IS NULL AND "
+                    "p.layout_locked=? AND p.parts=? AND p.epoch BETWEEN 0 AND ? AND v.kit_major BETWEEN 1 AND ? "
+                    "ORDER BY f.path", (ver["id"], row["id"], ver["version"], row["layout_locked"], row["parts"],
+                                        HUB_MAX_PAGE_EPOCH, HUB_MAX_KIT_MAJOR))
+    if not files or any(not isinstance(f["size"], int) or isinstance(f["size"], bool) or f["size"] < 0 for f in files):
+        return None
+    if row["layout_locked"] != 0 and not page_blueprint_ok(row, dict(ver, files=files)):
+        return None
+    return files
+
+
+def pages_unknown(rows):
+    """The ids of those of `rows` (whole rows of pages) that hold something that this release does not know: an epoch or
+    a part of a declaration (page_newer), a share of a level that it does not know there (PAGE_SHARE_LEVELS), or a
+    version of a kit that it does not have, the current one or another. A newer release made that version, and this one
+    does not know what that release has beside it, also where an older version is the current one again."""
+    unknown = {row["id"] for row in rows if page_newer(row)}
+    epochs = {row["id"]: row["epoch"] for row in rows if row["id"] not in unknown}
+    for some in id_lists(epochs):
+        marks = ",".join("?" * len(some))
+        unknown.update(share["page"] for share in db_read(
+            f"SELECT page, level FROM page_shares WHERE page IN ({marks})", some)
+            if share["level"] not in PAGE_SHARE_LEVELS.get(epochs[share["page"]], ()))
+        unknown.update(ver["page"] for ver in db_read(
+            f"SELECT page, kit_major FROM page_versions WHERE page IN ({marks})", some)
+            if ver["kit_major"] not in range(1, HUB_MAX_KIT_MAJOR + 1))
+    return unknown
+
+
+def pages_judged(rows):
+    """{id: whether this hub may show and change it} for `rows` (whole rows of pages). False for an artifact with
+    something of its own that this release does not know (pages_unknown), or with a current version that
+    page_version_shown refuses: whatever it does not know, it refuses. None for one that only waits for the check of its
+    signature, which nobody makes under LOCK (page_blueprint_ok): it is not shown either, but it is no artifact that
+    this hub refuses for good. A few reads for all rows, each by a key, and none waits for LOCK (db_read)."""
+    unknown, versions = pages_unknown(rows), {}
+    for some in id_lists(row["id"] for row in rows if row["id"] not in unknown):
+        for ver in db_read("SELECT v.* FROM pages p JOIN page_versions v ON v.page=p.id AND "
+                           f"v.version=p.current_version WHERE p.id IN ({','.join('?' * len(some))})", some):
+            versions[ver["page"]] = ver
+    return {row["id"]: row["id"] not in unknown and page_version_shown(row, versions.get(row["id"])) for row in rows}
+
+
+def pages_shown(rows):
+    """Those of `rows` (whole rows of pages) that this hub may show and change, in their order (pages_judged): the one
+    floor of every route and tool."""
+    judged = pages_judged(rows)
+    return [row for row in rows if judged[row["id"]]]
+
+
+def page_shown(row):
+    """pages_shown for one row of pages."""
+    return bool(pages_shown([row]))
+
+
+# The artifacts that pages_shown can refuse, from the records alone: each one that has something of its own of a later
+# release, which are few beside all the others: an epoch, a part, a lock, another kit than the first, a share of
+# another level than "open". Each arm runs on its own partial index (migrate), never as a compound UNION that SQLite may
+# flatten into table scans, so every read uses SEARCH across SQLite versions.
+PAGES_APART_ARMS = tuple(
+    f"SELECT {one} FROM {table} WHERE {column} <> {usual} AND {column} {side} {usual}"
+    for one, table, column, usual in (("id", "pages", "epoch", "0"),
+                                      ("id", "pages", "layout_locked", "0"), ("id", "pages", "parts", "''"),
+                                      ("page", "page_versions", "kit_major", "1"),
+                                      ("page", "page_shares", "level", "'open'")) for side in "<>")
+
+
+def pages_refused(agent=None, unchecked=True):
+    """The ids of the artifacts that this hub refuses now (pages_judged), of one keeper or of the fleet, in their order.
+    Under LOCK and in a transaction a locked layout whose signature this process did not check yet is among them, but
+    not with `unchecked` False, for a caller that must not take a look that was not made for a no. A hub with no
+    artifact answers at once, also when a step of its start did not add one of the columns."""
+    if db_read_one("SELECT 1 FROM pages WHERE id>0 LIMIT 1") is None:
+        return []
+    ids = set()
+    for arm in PAGES_APART_ARMS:
+        ids.update(r[0] for r in db_read(arm))
+    if not ids:
+        return []
+    rows = []
+    for some in id_lists(sorted(ids)):
+        marks = ",".join("?" * len(some))
+        if agent is None:
+            rows.extend(db_read(f"SELECT * FROM pages WHERE id IN ({marks}) ORDER BY id", some))
+        else:
+            rows.extend(db_read(f"SELECT * FROM pages WHERE id IN ({marks}) AND keeper=? ORDER BY id",
+                                (*some, agent)))
+    rows.sort(key=lambda r: r["id"])
+    judged = pages_judged(rows)
+    return [row["id"] for row in rows if not judged[row["id"]] and (unchecked or judged[row["id"]] is not None)]
+
+
+def page_blueprints_ahead(agent, args):
+    """call_tool, before the LOCK of a tool: the signature of each locked artifact that the call names (`page`, or one
+    of `files`), by its PG-<id> or by its folder name, is checked now, so that the tool finds the verdict under LOCK
+    (page_blueprint_ok). It answers nothing: the tool itself says what the session may do."""
+    if not pages_open():
+        return
+    files = args.get("files")
+    for ref in (args.get("page"), *(files if isinstance(files, list) else ())):
+        ref = ref.strip() if isinstance(ref, str) else ""
+        found = PAGE_REF.fullmatch(ref.upper())
+        if found:
+            pages_shown(db_read("SELECT * FROM pages WHERE id=? AND layout_locked<>0", (int(found.group(1)),)))
+        elif PAGE_NAME.fullmatch(ref):
+            pages_shown(db_read("SELECT * FROM pages WHERE keeper=? AND name=? AND layout_locked<>0", (agent, ref)))
+
+
 def page_sweep(t0):
     """Each PAGE_SWEEP_EVERY, in transactions of their own, none over the whole fleet (reader A N3): (1) the record
     entries older than the fleet's keep of the chat files (attachment_keep()) go, of every artifact, an ended one too,
     which takes no write (rule 2 of the record), PAGE_SWEEP_BATCH in one transaction; (2) each artifact whose end is
     older than that keep leaves the store, one in a transaction (page_remove), and its row of `pages` stays for its
     title; (3) old artifact versions over PAGE_VERSION_KEEP_BYTES go (always keeping each artifact's current_version);
-    (4) the files in page_dir_path() that no version names and that nothing wrote in the last ATTACH_WAIT. No clock
-    removes or ends a live artifact: only its keeper ends it. Never touches ~/.fleet/attachments."""
+    (4) the files in page_dir_path() that no version names and that nothing wrote in the last ATTACH_WAIT, and the kept
+    kits that no version names (page_kits_sweep): neither while a copy of the fleet waits for the next start to take it
+    (stage_restore), because its records name files that these do not. No clock removes or ends a live artifact: only
+    its keeper ends it. Never touches ~/.fleet/attachments.
+
+    It runs while artifacts are closed too. An artifact that this hub refuses, whatever the reason is (pages_refused),
+    loses nothing in any step: this hub does not know what its entries, its end and its versions mean in the release
+    that made it. And while the store holds one, step 4 waits, because a newer release can name a file in a table that
+    this one does not read; one that left the store has no file any more."""
     if t0 - float(kv_get("page_sweep_at") or 0) < PAGE_SWEEP_EVERY:
         return
     kv_set("page_sweep_at", t0)
     old = t0 - attachment_keep()
-    aged = 0
+    refused, waits = set(pages_refused()), False
+    aged, last = 0, (float("-inf"), 0)
     while True:
         with area("quiet"), transaction():      # no screen of the owner's shows the record
             # INDEXED BY: with no statistics SQLite reads every entry through page_record_by to skip the sort of
-            # GROUP BY; this reads the oldest entries of a range of page_record_at, in its order
-            ids = [r["id"] for r in DB.execute("SELECT id FROM page_record INDEXED BY page_record_at WHERE at<? "
-                                               "ORDER BY at LIMIT ?", (old, PAGE_SWEEP_BATCH)).fetchall()]
+            # GROUP BY; this reads the oldest entries of a range of page_record_at, in its order, from the last one that
+            # it read on, so the entries that stay (refused) are read once and never fill a batch again
+            found = DB.execute("SELECT id, page, at FROM page_record INDEXED BY page_record_at WHERE at<? AND "
+                               "(at, id)>(?, ?) ORDER BY at, id LIMIT ?", (old, *last, PAGE_SWEEP_BATCH)).fetchall()
+            ids = [r["id"] for r in found if r["page"] not in refused]
             for some in id_lists(ids):
                 page_rows_delete("page_record", f"id IN ({','.join('?' * len(some))})", some)
         aged += len(ids)
-        if len(ids) < PAGE_SWEEP_BATCH:
+        if len(found) < PAGE_SWEEP_BATCH:
             break
+        last = found[-1]["at"], found[-1]["id"]
     removed = 0
     for r in db_read("SELECT id FROM pages WHERE ended IS NOT NULL AND removed IS NULL AND ended<? ORDER BY id",
                      (old,)):
+        if r["id"] in refused:      # page_remove asks once more, and finds what this pass kept about a signature
+            continue
         with area("quiet"), transaction():      # no screen changes: an ended artifact opens no more already
             if not page_remove(r["id"], old, t0):
                 continue
@@ -3350,6 +3773,9 @@ def page_sweep(t0):
     # its writes take LOCK; only this sweep deletes a version, and a version that was current stays
     dropped = []
     for p in db_read("SELECT id, current_version FROM pages WHERE removed IS NULL"):
+        if p["id"] in refused:
+            waits = True
+            continue
         vers = db_read("SELECT id, version, total_bytes FROM page_versions WHERE page=? ORDER BY version DESC",
                        (p["id"],))
         kept = 0
@@ -3369,20 +3795,22 @@ def page_sweep(t0):
                 page_usage_add(r["page"], PAGE_KEEPER, versions=-r["b"], floor=-r["n"] * PAGE_VERSION_FLOOR)
             DB.execute(f"DELETE FROM page_files WHERE version_id IN ({marks})", tuple(some))
             DB.execute(f"DELETE FROM page_versions WHERE id IN ({marks})", tuple(some))
-    named = {r["sha256"] for r in db_read("SELECT DISTINCT sha256 FROM page_files")}
-    folder = page_dir_path()
-    try:
-        there = os.listdir(folder)
-    except OSError:
-        there = []
-    files = 0
-    for name in there:
-        if name in named or not PAGE_SHA.fullmatch(name) or not store_drop_old(os.path.join(folder, name), t0):
-            continue
-        files += 1
-    if aged or removed or dropped or files:
+    files = kits = 0
+    if not waits and not (CFG.get("db_path") and os.path.exists(CFG["db_path"] + RESTORE_SUFFIX)):
+        named = {r["sha256"] for r in db_read("SELECT DISTINCT sha256 FROM page_files")}
+        folder = page_dir_path()
+        try:
+            there = os.listdir(folder)
+        except OSError:
+            there = []
+        for name in there:
+            if name in named or not PAGE_SHA.fullmatch(name) or not store_drop_old(os.path.join(folder, name), t0):
+                continue
+            files += 1
+        kits = page_kits_sweep(t0)
+    if aged or removed or dropped or files or kits:
         log("hub", f"page sweep: {aged} record entries aged out, {removed} ended artifacts removed, {len(dropped)} old "
-                   f"versions pruned, {files} files removed")
+                   f"versions pruned, {files} files removed, {kits} files of old kits removed")
 
 
 def page_remove(pid, old, t0):
@@ -3390,11 +3818,15 @@ def page_remove(pid, old, t0):
     holds it, leaves the store: its versions, their files' rows, its lists, rows, record and kept counts go, and its
     bytes and floors leave its keeper's total and the fleet's (they counted until now). Its row of `pages` (id, keeper,
     name, title, ended) stays with `removed`, so the grey title under an old message still shows (the design's section
-    6), and its links to messages and its shares stay. True when it went."""
+    6), and its links to messages stay. The shares of one of epoch 0 stay too. One of epoch 1 leaves the tombstones of
+    its id and of each lane's slot_id, its lanes go, and its removal is final (PAGE_KEPT_TRIGGERS). One that this hub
+    refuses stays whole: page_shown is asked here once more. True when it went."""
     in_transaction("page_remove")
-    row = DB.execute("SELECT ended, removed FROM pages WHERE id=?", (pid,)).fetchone()
-    if not row or row["removed"] is not None or row["ended"] is None or row["ended"] >= old:
+    row = DB.execute("SELECT * FROM pages WHERE id=?", (pid,)).fetchone()
+    if not row or row["removed"] is not None or row["ended"] is None or row["ended"] >= old or not page_shown(row):
         return False
+    if row["epoch"] >= 1:
+        page_spent(pid, t0)
     for u in DB.execute("SELECT * FROM page_usage WHERE page=?", (pid,)).fetchall():
         page_usage_add(pid, u["by"], versions=-u["version_bytes"], rows=-u["row_bytes"], record=-u["record_bytes"],
                        floor=-u["floor_bytes"])
@@ -3404,6 +3836,100 @@ def page_remove(pid, old, t0):
         DB.execute(f"DELETE FROM {table} WHERE page=?", (pid,))
     DB.execute("UPDATE pages SET removed=? WHERE id=?", (t0, pid))
     return True
+
+
+def page_spent(pid, t0):
+    """Inside the caller's transaction: what the removal of artifact `pid` of epoch 1 or later leaves: the tombstones of
+    its id and of each lane's slot_id. Its lanes go. It has no share: with one this hub refuses it (PAGE_SHARE_LEVELS),
+    and then removes nothing of it."""
+    in_transaction("page_spent")
+    page_tombstone("page", pid, pid, t0)
+    page_lanes_drop("page=?", (pid,), t0)
+
+
+def pages_spent_fill():
+    """At each start (migrate): a release from before the epochs, to which a rollback went, removes an artifact of any
+    epoch by its own rule: it sets `removed`, and leaves the lanes with no tombstone. Each such artifact gets here what
+    page_spent leaves, at the time of its removal. One that has it is not written again, so a start that finds nothing
+    writes nothing. One with something that this release does not know (pages_unknown) stays as it is, for the start of
+    a release that knows it: its row of pages and its lanes hold its id and its slot_ids until then. The signature of a
+    removed starter is no question here: its versions are gone, so no release can check one any more."""
+    with transaction():
+        for p in DB.execute("SELECT * FROM pages p WHERE p.epoch <> 0 AND p.epoch > 0 AND p.removed IS NOT NULL AND ("
+                            "NOT EXISTS (SELECT 1 FROM page_tombstones t WHERE t.kind='page' AND t.page=p.id) OR "
+                            "EXISTS (SELECT 1 FROM page_lanes l WHERE l.page=p.id))").fetchall():
+            if not pages_unknown([p]):
+                page_spent(p["id"], p["removed"])
+
+
+# Spaces, slice 0: what an artifact with pages.epoch >= 1 never takes back, kept by the records themselves (migrate,
+# kept_triggers), so that no writer of this release, of a later one or of an earlier one after a rollback can break it:
+# its epoch never decreases, its lock stays, its removal stays, and an id, a list name or a slot_id with a tombstone
+# comes back on no row, neither on a new one (*_spent) nor by a change of one that is there (*_taken). An artifact of
+# epoch 0 keeps the rules of before: a version can drop a list and a later one can declare it again. The id's trigger
+# runs after the insert: before it SQLite does not know the id that it gives.
+PAGE_KEPT_TRIGGERS = {
+    "page_epoch_kept": "CREATE TRIGGER page_epoch_kept BEFORE UPDATE OF epoch ON pages WHEN NEW.epoch < OLD.epoch "
+                       "BEGIN SELECT RAISE(ABORT, 'the epoch of an artifact never decreases'); END",
+    "page_lock_kept": "CREATE TRIGGER page_lock_kept BEFORE UPDATE OF layout_locked ON pages WHEN "
+                      "OLD.layout_locked <> 0 AND NEW.layout_locked IS NOT OLD.layout_locked "
+                      "BEGIN SELECT RAISE(ABORT, 'a locked layout stays locked'); END",
+    "page_removed_kept": "CREATE TRIGGER page_removed_kept BEFORE UPDATE OF removed ON pages WHEN OLD.epoch >= 1 AND "
+                         "OLD.removed IS NOT NULL AND NEW.removed IS NOT OLD.removed "
+                         "BEGIN SELECT RAISE(ABORT, 'a removed artifact stays removed'); END",
+    "page_id_spent": "CREATE TRIGGER page_id_spent AFTER INSERT ON pages WHEN EXISTS (SELECT 1 FROM page_tombstones "
+                     "WHERE kind='page' AND page=NEW.id) "
+                     "BEGIN SELECT RAISE(ABORT, 'the id of a removed artifact is never used again'); END",
+    "page_list_spent": "CREATE TRIGGER page_list_spent BEFORE INSERT ON page_lists WHEN EXISTS (SELECT 1 FROM "
+                       "page_tombstones t JOIN pages p ON p.id=t.page WHERE t.kind='list' AND t.page=NEW.page AND "
+                       "t.ref=NEW.name AND p.epoch >= 1) "
+                       "BEGIN SELECT RAISE(ABORT, 'the name of a dropped list is never used again'); END",
+    "page_slot_spent": "CREATE TRIGGER page_slot_spent BEFORE INSERT ON page_lanes WHEN EXISTS (SELECT 1 FROM "
+                       "page_tombstones WHERE kind='slot' AND ref=NEW.slot_id) "
+                       "BEGIN SELECT RAISE(ABORT, 'a slot_id is never used again'); END",
+    "page_id_taken": "CREATE TRIGGER page_id_taken BEFORE UPDATE OF id ON pages WHEN NEW.id IS NOT OLD.id AND EXISTS "
+                     "(SELECT 1 FROM page_tombstones WHERE kind='page' AND page=NEW.id) "
+                     "BEGIN SELECT RAISE(ABORT, 'the id of a removed artifact is never used again'); END",
+    "page_list_taken": "CREATE TRIGGER page_list_taken BEFORE UPDATE OF page, name ON page_lists WHEN (NEW.page IS NOT "
+                       "OLD.page OR NEW.name IS NOT OLD.name) AND EXISTS (SELECT 1 FROM page_tombstones t JOIN pages p "
+                       "ON p.id=t.page WHERE t.kind='list' AND t.page=NEW.page AND t.ref=NEW.name AND p.epoch >= 1) "
+                       "BEGIN SELECT RAISE(ABORT, 'the name of a dropped list is never used again'); END",
+    "page_slot_taken": "CREATE TRIGGER page_slot_taken BEFORE UPDATE OF slot_id ON page_lanes WHEN NEW.slot_id IS NOT "
+                       "OLD.slot_id AND EXISTS (SELECT 1 FROM page_tombstones WHERE kind='slot' AND ref=NEW.slot_id) "
+                       "BEGIN SELECT RAISE(ABORT, 'a slot_id is never used again'); END"}
+# the tables, and the columns of pages, that a step of the start can fail to make and that those triggers name
+PAGE_KEPT_TABLES = frozenset({"pages", "page_lists", "page_lanes", "page_tombstones"})
+PAGE_KEPT_COLUMNS = frozenset({"epoch", "layout_locked", "removed"})
+
+
+def page_trigger_ready(words, tables, columns):
+    """True when the records have what the trigger `words` of PAGE_KEPT_TRIGGERS names before its BEGIN: its own tables
+    among `tables` and its own columns among `columns`, those of pages. One missing table takes away only the rules
+    that ask it."""
+    named = set(re.findall(r"\w+", words.partition("BEGIN")[0]))
+    return named & PAGE_KEPT_TABLES <= tables and named & PAGE_KEPT_COLUMNS <= columns
+
+
+def page_tombstone(kind, page_id, ref, t0):
+    """Inside the caller's transaction: `ref` of artifact `page_id` never comes back (page_tombstones,
+    PAGE_KEPT_TRIGGERS). kind: "page" (its id), "list" (a list's name) or "slot" (a lane's slot_id). A second one of
+    the same keeps the time of the first."""
+    in_transaction("page_tombstone")
+    DB.execute("INSERT INTO page_tombstones(kind,page,ref,deleted_at) VALUES(?,?,?,?) "
+               "ON CONFLICT(kind, page, ref) DO NOTHING", (kind, page_id, str(ref), t0))
+
+
+def page_lanes_drop(where, args, t0):
+    """Inside the caller's transaction: the lanes that `where` finds go, each whole: a lane with no writer would break
+    the CHECK of page_lanes. The slot_id of each one on an artifact with epoch >= 1 leaves its tombstone, so no later
+    lane takes it. A list with no lane is its keeper's alone. The floor of the epoch does not hold this: the removal of
+    an agent takes its name out of the artifacts of a newer release too."""
+    in_transaction("page_lanes_drop")
+    for lane in DB.execute(f"SELECT page, slot_id FROM page_lanes WHERE {where}", args).fetchall():
+        # asked for a lane alone: the removal of an agent names no column of pages that a refused step did not add
+        if DB.execute("SELECT 1 FROM pages WHERE id=? AND epoch>=1", (lane["page"],)).fetchone():
+            page_tombstone("slot", lane["page"], lane["slot_id"], t0)
+    DB.execute(f"DELETE FROM page_lanes WHERE {where}", args)
 
 
 def pages_person_rows(pid, kept=()):
@@ -3417,14 +3943,21 @@ def pages_person_rows(pid, kept=()):
     page_made_by_words names it "a removed person", and the work that the person asked for, which goes on (open_work),
     still writes its own artifact (the readers of the page rule, round 4).
 
+    **The rule for a row that another session wrote last** (`about`): it goes whole, also when its value is the keeper's
+    or the owner's alone. Its key can be the person's name, and nothing in the row says that it is not, so the hub does
+    not keep the value under a key that it cannot clear: the removal errs to the side of the person. Only `kept` keeps
+    such a row. The same rule holds for each list, whatever a new version does with it. No agent, no person and no clock
+    starts it: person_remove is its only caller, and only the owner's own route calls that.
+
     A row holds what the person said, and the removal clears the words of the person's sessions (removed_words_rows).
     `kept`: the tasks that the removal keeps with their words and results (open_work's, owner API 1.393: "The work that
     the person asked for stays"), whose rows stay. A row is of the task of the person's that wrote it last, so one that
     the person changed in the chat since goes. A `ref` row of the keeper's that names a key which goes keeps that key. A
     row from before the column `task` is of no task, so it goes. Each statement searches one index (`by` GLOB 'P-*' in
     page_rows_person and page_record_person, made_by in the *_made_by ones, about in the *_about ones), never the whole
-    table (Chat and files' read, 3 December 2026). The ids of the artifacts whose rows changed, each list at a new
-    revision: person_remove wakes their readers after its commit."""
+    table (Chat and files' read, 3 December 2026). No floor stands before this erasure: it takes the person's rows from
+    an artifact of a newer release's epoch too, which no route and no tool of this hub shows. The ids of the artifacts
+    whose rows changed, each list at a new revision: person_remove wakes their readers after its commit."""
     in_transaction("pages_person_rows")
     DB.execute("DELETE FROM page_shares WHERE person=?", (pid,))
     kept, lists = set(kept), set()
@@ -3447,9 +3980,13 @@ def pages_move_keeper(agent, above, t0):
     or to the manager when no agent of the team has that name (a reporting line that names an agent that is gone). No
     artifact keeps the name of an agent that is gone: once free_name frees the name, a new agent of it would keep them,
     read the owner's rows, and name, share and end them. A name that the receiver keeps already takes -<id> (then
-    -<id>-2 and on, while that is taken too), so the UNIQUE index of a keeper's names never fails the whole removal;
-    the receiver's own share grants on them go, as it keeps them now. With no agent to receive them (a team with no
-    manager), each one ends under the deleted agent's spent name (spent_name), which no agent can have.
+    -<id>-2 and on, while that is taken too), so the UNIQUE index of a keeper's names never fails the whole removal.
+    With no agent to receive them (a team with no manager), each one ends under the deleted agent's spent name
+    (spent_name), which no agent can have, but one that this hub refuses (pages_judged) does not end: its end is for
+    the release that shows it.
+
+    Every share of each of them goes: the agent that is gone gave them, and an artifact starts closed with a new keeper,
+    which gives its own. Also of one that this hub refuses, so that it does not come back open with a newer release.
 
     Its total of bytes (page_keeper_bytes) goes with them, into one row with the receiver's, or under the spent name:
     those artifacts stay in the store until page_sweep removes them, so their bytes stay in the fleet's total, and no
@@ -3465,11 +4002,15 @@ def pages_move_keeper(agent, above, t0):
     DB.execute("DELETE FROM page_keeper_bytes WHERE agent IN (?,?)", (agent, keeper))
     if total:
         DB.execute("INSERT INTO page_keeper_bytes(agent,bytes) VALUES(?,?)", (keeper, total))
-    owned = DB.execute("SELECT id, name FROM pages WHERE keeper=? ORDER BY id", (agent,)).fetchall()
+    owned = DB.execute("SELECT * FROM pages WHERE keeper=? ORDER BY id", (agent,)).fetchall()
     if not owned:
         return
+    judged = pages_judged(owned)            # before their shares go, which can be the reason of a refusal
+    DB.execute("DELETE FROM page_shares WHERE page IN (SELECT id FROM pages WHERE keeper=?)", (agent,))
     if receiver is None:
-        DB.execute("UPDATE pages SET keeper=?, ended=COALESCE(ended, ?) WHERE keeper=?", (keeper, t0, agent))
+        for r in owned:
+            DB.execute("UPDATE pages SET keeper=?, ended=COALESCE(ended, ?) WHERE id=?",
+                       (keeper, t0 if judged[r["id"]] else None, r["id"]))
         return
     taken = {r["name"] for r in DB.execute("SELECT name FROM pages WHERE keeper=?", (receiver,)).fetchall()}
     for r in owned:
@@ -3480,7 +4021,6 @@ def pages_move_keeper(agent, above, t0):
             more += 1
         taken.add(new_name)
         DB.execute("UPDATE pages SET keeper=?, name=? WHERE id=?", (receiver, new_name, r["id"]))
-        DB.execute("DELETE FROM page_shares WHERE page=? AND agent=?", (r["id"], receiver))
 
 
 # ---------------------------------------------------------------- agent artifacts: tools and helper route (step B)
@@ -3492,6 +4032,7 @@ PAGE_KEY_WORDS = "key must use A-Z, a-z, 0-9, ., _, - (1 to 64 characters, start
 PAGE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)?\Z")
 PAGE_FILES = 100
 PAGE_TOTAL_MAX = 24 * 1024 * 1024
+PAGE_SCRIPT_HASHES_MAX = 64     # the different inline scripts of one version, which its Content-Security-Policy names
 PAGE_BODY_MAX = 34 * 1024 * 1024
 # Limits are bytes, not counts (the design's section 3): no limit on how many artifacts an agent keeps. So that many
 # small artifacts and versions are not free, each artifact that the store holds (live, or ended and not removed yet:
@@ -3499,7 +4040,8 @@ PAGE_BODY_MAX = 34 * 1024 * 1024
 # on top of its bytes, also in the 64 MiB of older versions that page_sweep keeps of an artifact.
 PAGE_AGENT_BYTES = 256 * 1024 * 1024        # all bytes of an agent's artifacts: versions, rows, record and floors
 PAGE_FLEET_BYTES = 2 * 1024 * 1024 * 1024   # all bytes of the fleet's artifacts
-PAGE_RESERVE = 4                            # one part in so many of both that people's sessions leave free (page_most)
+PAGE_RESERVE = 4                            # one part in so many of both that each side leaves the other (page_rooms)
+PAGE_PERSON_PART = 8                        # one part in so many of an agent's bytes that one person's sessions fill
 PAGE_FLOOR_BYTES = 64 * 1024                # what each artifact that the store holds counts, on top of its bytes
 PAGE_VERSION_FLOOR = 4 * 1024               # what each kept version counts, on top of its bytes
 PAGE_WAIT = 30
@@ -3515,10 +4057,13 @@ PAGE_ROW_MAX = 8 * 1024
 # room of people's sessions). A writer (page_writer) is "keeper" (a session of the keeper agent), "keeper:<person>" (one
 # that this person's words drive), "owner" or "P-<id>" (a person). A session is never a writer of its own.
 # - Only ROWS over a limit refuse a write; a full record never refuses one.
-# - Rows: at most PAGE_ROWS_MAX for one artifact without those of people's sessions, and a writer who is not the keeper
-#   at most PAGE_WRITER_ROWS_MAX of them. On top of these, the sessions of one person have PAGE_PERSON_ROWS_MAX, and
-#   those of all people PAGE_WRITER_ROWS_MAX. All rows of an artifact that a person's session made have one
-#   PAGE_ROWS_MAX.
+# - Rows: at most PAGE_ROWS_MAX for one artifact without those of people's sessions, whoever made it, and a writer who
+#   is not the keeper at most PAGE_WRITER_ROWS_MAX of them. On top of these, the sessions of one person have
+#   PAGE_PERSON_ROWS_MAX, and those of all people PAGE_WRITER_ROWS_MAX. On an artifact that a person's session made,
+#   that person's sessions have what its other rows leave of PAGE_ROWS_MAX. So a customer's rows never stop the keeper's
+#   or the owner's own write on that customer's artifact.
+# - A log list only grows, but for its struck rows: op "remove" takes a struck row away for good, with its bytes, by the
+#   rule of a strike (the keeper, or the row's own writer). A row that nobody struck stays.
 # - Record: each writer, the keeper too, keeps at most PAGE_WRITER_RECORD_MAX of its own entries of one artifact, and
 #   the sessions of one person PAGE_PERSON_RECORD_MAX. When a write passes it, THAT writer's own oldest entries go,
 #   never another writer's. A session with no known person (NO_PERSON) takes none away: it only adds rows, so its
@@ -3526,20 +4071,16 @@ PAGE_ROW_MAX = 8 * 1024
 #   new version drops their list, and after attachment_keep() (page_sweep).
 # - Every row, record and version byte of an artifact, and its floors, count in its KEEPER's total (PAGE_AGENT_BYTES)
 #   and the fleet's (PAGE_FLEET_BYTES), whoever wrote them: many writers meet the keeper's limit and cannot grow one
-#   artifact past a budget. A row or version write that would pass one is refused; a row write first trims its
-#   writer's own oldest record entries of the artifact.
+#   artifact past a budget. Inside each total, people's sessions and the keeper's versions each leave the other one part
+#   in PAGE_RESERVE, and the sessions of one person fill one part in PAGE_PERSON_PART of the agent's (page_rooms). A row
+#   or version write that would pass one is refused; a row write first trims its writer's own oldest record entries of
+#   the artifact, and never more of them than the write itself adds.
 PAGE_ROWS_MAX = 4 * 1024 * 1024             # an artifact's rows, of all its writers but people's sessions
 PAGE_WRITER_ROWS_MAX = 1 * 1024 * 1024      # the rows of one artifact of a writer who is not the keeper
 PAGE_WRITER_RECORD_MAX = 1 * 1024 * 1024    # the record entries of one artifact of each writer, the keeper's too
 PAGE_PERSON_RECORD_MAX = 256 * 1024     # the record entries of one artifact that one person's sessions wrote
 PAGE_PERSON_ROWS_MAX = 256 * 1024       # the rows of one artifact that one person's sessions wrote; all people's:
-#                                         PAGE_WRITER_ROWS_MAX. Open until artifacts open: a log list gets room only
-#                                         from a version without it, because its rows are never removed;
-#                                         and a removal deletes what the keeper or the owner wrote last in a row of the
-#                                         person's (pages_person_rows), also a value that is theirs alone; and all
-#                                         people's sessions share what PAGE_RESERVE leaves of an agent's total: one
-#                                         person's artifacts, or the keeper's kept versions, can fill it, and then the
-#                                         other people's writes that add bytes are refused
+#                                         PAGE_WRITER_ROWS_MAX
 # The bytes that a row or a record entry counts, in SQL and in Python (page_entry_size): its value's UTF-8 bytes, its
 # key and list (ASCII by PAGE_KEY and PAGE_LIST_NAME) and 64 for the rest of the row.
 PAGE_ENTRY_SQL = "LENGTH(CAST(value AS BLOB)) + LENGTH(key) + LENGTH(list) + 64"
@@ -3820,18 +4361,22 @@ def page_writers(page_row):
 
 
 def page_can_read(page_row, agent):
-    """True when `agent` is the keeper or has a share row in page_shares. A reviewer (gate step 7) reads only its own
-    pages: a share is another agent's (t_share_page refuses it), also one from before the mark."""
+    """True when `agent` is the keeper, or has a share of level "open" on an artifact of epoch 0 (page_shares). Any
+    other level gives nothing. On a later epoch only the keeper reads here: the shares of a Space are of its lists, and
+    the release that reads them brings that check. A reviewer (gate step 7) reads only its own pages: a share is another
+    agent's (t_share_page refuses it), also one from before the mark."""
     if page_row["keeper"] == agent:
         return True
     if is_reviewer(agent):
         return False
-    return read_row("SELECT 1 FROM page_shares WHERE page=? AND agent=?", (page_row["id"], agent)) is not None
+    share = read_row("SELECT level FROM page_shares WHERE page=? AND agent=?", (page_row["id"], agent))
+    return share is not None and share["level"] == "open" and page_row["epoch"] == 0
 
 
 def page_find(agent, ref, rule, own_only=False):
     """Resolve `ref` ('PG-<id>' or keeper's folder name) to a row of `pages`, enforcing access: `rule` is the session's
-    PageRule, as page_session_check gave it (page_person_refused)."""
+    PageRule, as page_session_check gave it (page_person_refused). One that the floor refuses (pages_shown) is not
+    found."""
     if not isinstance(ref, str) or not ref.strip():
         raise ToolError("page must name an artifact id (such as PG-1) or folder name.")
     raw = ref.strip()
@@ -3842,7 +4387,7 @@ def page_find(agent, ref, rule, own_only=False):
         row = read_row("SELECT * FROM pages WHERE keeper=? AND name=?", (agent, raw))
     else:
         raise ToolError("page must be an id like PG-1 or a lowercase folder name (a-z, 0-9, -).")
-    if not row:
+    if not row or not page_shown(row):
         raise ToolError(f"No artifact found for {raw}.")
     if own_only:
         if row["keeper"] != agent:
@@ -3880,10 +4425,13 @@ def page_record_chat_read(agent, rows, read_at, more=False):
 
 
 def page_person_allowed(page_id, pid):
-    """True when person `pid` was explicitly given artifact `page_id` (stage 2; always False in stage 1)."""
+    """True when person `pid` was explicitly given artifact `page_id` (stage 2; always False in stage 1): a share of
+    level "open" on an artifact of epoch 0, as page_can_read. It opens free words, so any other level opens none."""
     if not page_id or not is_person(pid) or pid == NO_PERSON:
         return False
-    return read_row("SELECT 1 FROM page_shares WHERE page=? AND person=?", (page_id, pid)) is not None
+    share = read_row("SELECT s.level, p.epoch FROM page_shares s JOIN pages p ON p.id=s.page WHERE s.page=? AND "
+                     "s.person=?", (page_id, pid))
+    return share is not None and share["level"] == "open" and share["epoch"] == 0
 
 
 def page_free_words(agent, page_id=None):
@@ -4004,6 +4552,19 @@ def page_parse_config(raw_bytes):
             if target not in parsed or parsed[target][0] != "agent":
                 raise Refusal(400, f"list {lname!r}: ref target {target!r} must be a declared agent list")
     return parsed, title
+
+
+def page_version_scripts(files):
+    """The hashes of the inline scripts of a version's files ({path: bytes}), each once, from the bytes that the hub
+    serves: the HTML files in the order of their paths, and in each one its scripts from its start
+    (page_script_hashes). A version with more than PAGE_SCRIPT_HASHES_MAX is refused, never cut: the app's policy would
+    leave the others out, and the artifact would stop in the middle."""
+    found = dict.fromkeys(one for path in sorted(files) if path.endswith(".html")
+                          for one in page_script_hashes(files[path]))
+    if len(found) > PAGE_SCRIPT_HASHES_MAX:
+        raise Refusal(413, f"its HTML files have {len(found)} different inline scripts, and one version may have at "
+                           f"most {PAGE_SCRIPT_HASHES_MAX}: put the code into .js files")
+    return list(found)
 
 
 def page_secret_check(files, agent, stop=lambda: False, queued=lambda waits: None):
@@ -4171,17 +4732,34 @@ def page_usage_fill():
         kv_set_rows(PAGE_USAGE_FILLED, now())
 
 
-def page_agent_bytes(agent):
+def page_apart_bytes(agent=None):
+    """The kept bytes of the artifacts that this hub refuses (pages_refused: a newer epoch, part or kit, a share that
+    it does not know, a locked layout that fails), of one keeper or of the fleet. They count in no limit of this hub,
+    which lets nobody end one of them: with them, a rollback could shut an agent's or the fleet's room for ever. They
+    count again in the release that shows them. The floor of the disk (page_disk_check) holds with them. A starter whose
+    signature was not checked yet does count: the limits are read under LOCK, where nobody checks one, and a look that
+    was not made must not give its keeper more room."""
+    return sum(read_row("SELECT COALESCE(SUM(version_bytes + row_bytes + record_bytes + floor_bytes), 0) b FROM "
+                        f"page_usage WHERE page IN ({','.join('?' * len(some))})", some)["b"]
+               for some in id_lists(pages_refused(agent, unchecked=False)))
+
+
+def page_agent_bytes(agent, room=-1):
     """All kept bytes of the artifacts that `agent` keeps, whoever wrote them: its row of page_keeper_bytes (or the sum
-    of its few rows), never a sum over its artifacts."""
-    return read_row("SELECT COALESCE(SUM(bytes), 0) b FROM page_keeper_bytes WHERE agent=?", (agent,))["b"]
+    of its few rows), never a sum over its artifacts, without those that this hub refuses (page_apart_bytes). room: a
+    write asks only whether the total is over that much, so a total that is not comes as it is: few writes come near a
+    limit, and the read of what is refused looks at each artifact of a later epoch, under LOCK."""
+    total = read_row("SELECT COALESCE(SUM(bytes), 0) b FROM page_keeper_bytes WHERE agent=?", (agent,))["b"]
+    return total if total <= room else total - page_apart_bytes(agent)
 
 
-def page_fleet_bytes():
-    """All kept bytes of the fleet's artifacts: the one row of the fleet's totals."""
+def page_fleet_bytes(room=-1):
+    """All kept bytes of the fleet's artifacts: the one row of the fleet's totals, without those that this hub refuses
+    (page_apart_bytes). room: as page_agent_bytes."""
     row = read_row("SELECT version_bytes + row_bytes + record_bytes + floor_bytes b FROM page_usage WHERE page=0 AND "
                    "by=''")
-    return row["b"] if row else 0
+    total = row["b"] if row else 0
+    return total if total <= room else total - page_apart_bytes()
 
 
 def page_version_cost(total_bytes, new):
@@ -4191,14 +4769,14 @@ def page_version_cost(total_bytes, new):
 
 
 def page_agent_removable(agent, made_by=None):
-    """True when `agent` keeps a live artifact with a row that it may remove: one in a list of kind open or agent (a log
-    list keeps its rows, and an ended artifact takes no writes); in a session that a person's words drive (`made_by`),
-    one that this person's sessions wrote (none for NO_PERSON, which removes no row), read from those rows
-    (page_rows_made_by), which their shares bound. Read only for the words of a refusal (rounds 1 and 2, readers A N7
-    and B NIT 4), under LOCK. The keeper's read goes by the lists, never by the rows (round 3, readers A S1 and B SHOULD
-    1): the agent's live artifacts by the keeper's index of pages, their lists by the key of page_lists, and for each
-    open or agent list one probe of page_rows by its key (page, list). So a keeper whose rows are all in log lists costs
-    one probe for each open or agent list, not a read of every row."""
+    """True when `agent` keeps a live artifact with a row that it may remove: one in a list of kind open or agent (of a
+    log list only the struck rows go, which no index holds, and an ended artifact takes no writes); in a session that a
+    person's words drive (`made_by`), one that this person's sessions wrote (none for NO_PERSON, which removes no row),
+    read from those rows (page_rows_made_by), which their shares bound. Read only for the words of a refusal (rounds 1
+    and 2, readers A N7 and B NIT 4), under LOCK. The keeper's read goes by the lists, never by the rows (round 3,
+    readers A S1 and B SHOULD 1): the agent's live artifacts by the keeper's index of pages, their lists by the key of
+    page_lists, and for each open or agent list one probe of page_rows by its key (page, list). So a keeper whose rows
+    are all in log lists costs one probe for each open or agent list, not a read of every row."""
     if made_by == NO_PERSON:
         return False
     if made_by is not None:     # from that person's own rows, at most their share of each artifact
@@ -4211,28 +4789,82 @@ def page_agent_removable(agent, made_by=None):
                     "r.list=l.name) LIMIT 1", (agent,)) is not None
 
 
-def page_most(most, made_by):
-    """The bytes of a total (PAGE_AGENT_BYTES, PAGE_FLEET_BYTES) that a write may fill: all, or in a session that a
-    person's words drive (`made_by`) all but the reserve, so that no person's messages fill the room in which the keeper
-    and the owner write their rows."""
-    return most if made_by is None else most - most // PAGE_RESERVE
+def page_people_bytes(agent=None, person=None):
+    """The kept bytes that people hold in the artifacts that `agent` keeps (None: of the whole fleet), of one `person`
+    or of all: the rows and record entries of the sessions that their words drive ("keeper:<id>") and of their own hand
+    ("P-<id>"), and the versions and artifacts that such a session wrote, each with its floor. An artifact that this hub
+    refuses counts in no limit (page_apart_bytes), so what people hold of it is left out here too. Read from the indexes
+    of what people hold (page_usage_by, page_versions_made_by, pages_made_by), never from the keeper's own rows, and
+    only near a limit (page_rooms). It waits for no LOCK."""
+    low, high = (0, 2 ** 63 - 1) if person is None else (person, person)
+    last = "~" if person is None else str(person)       # "~" comes after each digit
+    first = "" if person is None else str(person)
+    # "+": no index for the keeper, or SQLite starts from each artifact that the agent ever had
+    whose, args = ("", ()) if agent is None else (" AND +p.keeper=?", (agent,))
+
+    def held(which, args):
+        rows = sum(read_row("SELECT COALESCE(SUM(u.row_bytes + u.record_bytes), 0) b FROM page_usage u JOIN pages p ON "
+                            f"p.id=u.page WHERE u.by>=? AND u.by<=?{which}", (kind + first, kind + last, *args))["b"]
+                   for kind in (f"{PAGE_KEEPER}:", "P-"))
+        versions = read_row("SELECT COALESCE(SUM(v.total_bytes), 0) + COUNT(*) * ? b FROM page_versions v JOIN pages p "
+                            f"ON p.id=v.page WHERE v.made_by>=? AND v.made_by<=?{which}",
+                            (PAGE_VERSION_FLOOR, low, high, *args))["b"]
+        return rows + versions + PAGE_FLOOR_BYTES * read_row(
+            f"SELECT COUNT(*) n FROM pages p WHERE p.made_by>=? AND p.made_by<=? AND p.removed IS NULL{which}",
+            (low, high, *args))["n"]
+    return held(whose, args) - sum(held(f" AND p.id IN ({','.join('?' * len(some))})", some)
+                                   for some in id_lists(pages_refused(agent)))
+
+
+def page_rooms(agent, add_bytes, person=None, version=False):
+    """[(the bytes held, the most, what)]: each limit of a write of `add_bytes` to an artifact that `agent` keeps, as
+    the counts are now. `person`: the person whose words or hand write (NO_PERSON for one that the hub cannot name),
+    None for the keeper's own work and the owner's. `version`: the write is a version. No side can stop the other:
+
+    - every write stays inside the agent's total (PAGE_AGENT_BYTES, "agent") and the fleet's (PAGE_FLEET_BYTES,
+      "fleet");
+    - what people hold of each total (page_people_bytes) leaves one part in PAGE_RESERVE of it, for the keeper and the
+      owner;
+    - what the keeper's own versions may fill of each total leaves one part in PAGE_RESERVE of it too, for people and
+      for the rows: so kept versions stop neither a person's write nor a row of the keeper's or the owner's;
+    - one person holds at most one part in PAGE_PERSON_PART of an agent's total ("person"), so one customer's artifacts
+      do not stop another customer's.
+
+    What people hold is counted only for a write that comes near its limit, and so is what this hub refuses
+    (page_agent_bytes, page_fleet_bytes). It waits for no LOCK."""
+    rooms = []
+    for most, whose, what in ((PAGE_AGENT_BYTES, agent, "agent"), (PAGE_FLEET_BYTES, None, "fleet")):
+        part, own = most - most // PAGE_RESERVE, most // PAGE_PERSON_PART
+        first = own if person is not None and whose is not None else part if person is not None or version else most
+        first = min(first, most) - add_bytes        # a total under each limit of this write needs no closer count
+        held = page_fleet_bytes(first) if whose is None else page_agent_bytes(agent, first)
+        rooms.append((held, most, what))
+        if (person is not None or version) and held + add_bytes > part:
+            people = page_people_bytes(whose)
+            rooms.append((held - people if person is None else people, part, what))
+        if person is not None and whose is not None and held + add_bytes > own:
+            rooms.append((page_people_bytes(whose, person), own, "person"))
+    return rooms
 
 
 def page_budget_check(agent, add_bytes, person=None):
-    """Check the disk floor, and the bytes of the agent (PAGE_AGENT_BYTES) and of the fleet (PAGE_FLEET_BYTES) from
-    their kept counts with `add_bytes` more: versions, rows, record and floors together. Raise Refusal when one does
-    not fit, with only the steps that the session has (D4): `person` is its rule's (page_session_rule). No count of
-    artifacts: limits are bytes."""
+    """Check the disk floor, and the limits of the agent, of the fleet and of one person (page_rooms) from their kept
+    counts with `add_bytes` more: versions, rows, record and floors together. Raise Refusal when one does not fit, with
+    only the steps that the session has (D4): `person` is its rule's (page_session_rule). No count of artifacts: limits
+    are bytes."""
     page_disk_check(page_dir())
-    agent_most, fleet_most, rows = page_most(PAGE_AGENT_BYTES, person), page_most(PAGE_FLEET_BYTES, person), ","
-    if page_agent_bytes(agent) + add_bytes > agent_most:
-        full = f"Your artifacts would exceed {agent_most // MIB} MiB"
+    over = next(((most, what) for held, most, what in page_rooms(agent, add_bytes, person, version=True)
+                 if held + add_bytes > most), None)
+    if over is None:
+        return
+    (most, what), rows = over, ","
+    if what == "fleet":
+        full = f"The fleet's artifacts would exceed {most // MIB / 1024:.3g} GiB"
+    else:
+        whose = "What this person holds of your" if what == "person" else "Your"
+        full = f"{whose} artifacts would exceed {most // MIB} MiB"
         if page_agent_removable(agent, person):
             rows = ", remove rows," if person is None else ", remove rows of this person that the lists do not need,"
-    elif page_fleet_bytes() + add_bytes > fleet_most:
-        full = f"The fleet's artifacts would exceed {fleet_most // MIB / 1024:.3g} GiB"
-    else:
-        return
     steps = (f"{rows} or tell your manager: {PAGE_PERSON_STEP}" if person is not None else
              f"{rows} or end artifacts that you no longer need: the hub removes an ended artifact, and its space comes "
              f"back, {page_keep_words()} after its end")
@@ -4296,14 +4928,17 @@ def page_check_value(page_id, list_row, value, agent=None):
 def page_record_drop(page_id, by, made_by, need):
     """Inside the caller's transaction: the oldest record entries of one writer (page_writer) of one artifact go, until
     `need` bytes are free or none of them is left, with their kept bytes; none when no conversation matches the session
-    that writes (NO_PERSON, page_row_own). It reads them in the order of page_record_by (page, by, made_by, id), and no
-    further than it needs. The bytes that went."""
+    that writes (NO_PERSON, page_row_own). The entries are the ones that page_usage counts for that writer: of the
+    keeper's sessions those of one `made_by`, and of any other writer each entry of its `by`, whatever `made_by` says (a
+    person's own hand, "P-<id>", is one writer). It reads them in the order of page_record_by (page, by, made_by, id),
+    and no further than it needs. The bytes that went."""
     in_transaction("page_record_drop")
     if need <= 0 or made_by == NO_PERSON:
         return 0
     freed, drop = 0, []
-    found = DB.execute(f"SELECT id, {PAGE_ENTRY_SQL} AS size FROM page_record WHERE page=? AND by=? AND made_by IS ? "
-                       "ORDER BY id", (page_id, by, made_by))
+    own, args = (" AND made_by IS ?", (made_by,)) if page_row_person({"by": by}) is None else ("", ())
+    found = DB.execute(f"SELECT id, {PAGE_ENTRY_SQL} AS size FROM page_record WHERE page=? AND by=?{own} "
+                       "ORDER BY id", (page_id, by, *args))
     for r in found:
         drop.append(r["id"])
         freed += r["size"]
@@ -4348,10 +4983,11 @@ def page_keep_words():
 PAGE_PERSON_STEP = "only your own work, in a session that no person's words drive, frees more space"
 
 
-def page_full_words(page_row, by, what, made_by=None):
-    """The words of a row write that a limit refuses (`what`: "artifact", "share", "people", "agent" or "fleet"): what
-    is full, and only steps that this writer can take or ask for. The keeper removes rows of its agent and open lists
-    and writes versions; in a session that a person's words drive (`made_by`) it removes only that person's rows, and
+def page_full_words(page_row, by, what, most, made_by=None):
+    """The words of a row write that a limit refuses (`what`: "artifact", "share", "people", "agent", "fleet" or
+    "person"; `most`: its bytes): what is full, and only steps that this writer can take or ask for. The keeper removes
+    rows of its agent and open lists and struck rows of a log list, and writes versions; another writer removes a struck
+    row only of its own. In a session that a person's words drive (`made_by`) it removes only that person's rows, and
     the keeper's own work frees more (PAGE_PERSON_STEP); another writer removes rows of open lists (its own ones for its
     share) and asks the keeper for a version. Ending an artifact gives its space back only when the hub removes it,
     after page_keep_words()."""
@@ -4366,25 +5002,26 @@ def page_full_words(page_row, by, what, made_by=None):
         kinds = ("open", "agent") if keeper else ("open",)
         own, args = ((" AND r.made_by=?", (made_by,)) if person else (" AND r.by=?", (by,)) if what == "share" else
                      ("", ()))
+        struck, theirs = ("", ()) if keeper else (" AND r.by=?", (by,))
         removable = made_by != NO_PERSON and read_row(
-            f"SELECT 1 FROM page_rows r JOIN page_lists l ON l.page=r.page AND l.name=r.list WHERE "
-            f"r.page=? AND r.struck=0 AND l.kind IN ({','.join('?' * len(kinds))}){own} LIMIT 1",
-            (page_row["id"], *kinds, *args))
+            f"SELECT 1 FROM page_rows r JOIN page_lists l ON l.page=r.page AND l.name=r.list WHERE r.page=? AND "
+            f"(r.struck=0 AND l.kind IN ({','.join('?' * len(kinds))}) OR r.struck=1 AND l.kind='log'{struck}){own} "
+            f"LIMIT 1", (page_row["id"], *kinds, *theirs, *args))
         steps = ["remove rows of this person that the list does not need" if person else
                  "remove rows that it no longer needs" if what == "artifact" else
                  "remove rows of yours that it no longer needs"] if removable else []
     if what in ("artifact", "share", "people"):
-        head = (f"The rows of {called} would exceed {PAGE_ROWS_MAX // MIB} MiB" if what == "artifact" else
-                f"Your rows on {called} would exceed your {PAGE_WRITER_ROWS_MAX // MIB} MiB share"
+        head = (f"The rows of {called} would exceed {most // MIB} MiB" if what == "artifact" else
+                f"Your rows on {called} would exceed your {most // MIB} MiB share"
                 if what == "share" else f"The rows that people's sessions wrote on {called} are at their limit")
         steps.append(version)
     else:
-        agent_most, fleet_most = page_most(PAGE_AGENT_BYTES, made_by), page_most(PAGE_FLEET_BYTES, made_by)
-        head = (f"The fleet's artifacts would exceed {fleet_most // MIB / 1024:.3g} GiB" if what == "fleet" else
-                f"Your artifacts would exceed {agent_most // MIB} MiB" if keeper else
-                f"The artifacts of {who} would exceed {agent_most // MIB} MiB")
+        whole = f"{'Your artifacts' if keeper else f'The artifacts of {who}'} would exceed {most // MIB} MiB"
+        head = (f"The fleet's artifacts would exceed {most // MIB / 1024:.3g} GiB" if what == "fleet" else
+                whole if what == "agent" else
+                f"What {'this person holds' if person else 'you hold'} of {whole[0].lower()}{whole[1:]}")
         ends = ("end artifacts that you no longer need" if keeper else
-                f"ask {who} to end artifacts that it no longer needs" if what == "agent" else
+                f"ask {who} to end artifacts that it no longer needs" if what != "fleet" else
                 "ask the agents to end artifacts that they no longer need")
         steps.append(f"{ends}: the hub removes an ended artifact, and its space comes back, {page_keep_words()} after "
                      f"its end")
@@ -4394,14 +5031,29 @@ def page_full_words(page_row, by, what, made_by=None):
     return f"{head}, so nothing was written. {first[0].upper()}{first[1:]}."
 
 
-def page_write_row(page_row, list_row, op, key, value, by, hand, made_by, revision=None, agent=None, task=None):
+def page_first_made(page_id, lname, key, row, t0):
+    """(first_made, fields_made) of row `key` of list `lname` after a write at `t0` (hub/db.py, page_rows). `row` is
+    the row as it stands, or None. One that stands keeps both, also a time that nobody knows (NULL). A key that went and
+    comes back, by an undo or by a new row under it, takes both from its newest entry in the record: the same item is
+    not new because somebody took it away for a moment. Only a key that neither of the two knows is made now. Called
+    under LOCK."""
+    if row is None:
+        row = read_row("SELECT first_made, fields_made FROM page_record WHERE page=? AND list=? AND key=? "
+                       "ORDER BY id DESC LIMIT 1", (page_id, lname, key))
+    return (t0, None) if row is None else (row["first_made"], row["fields_made"])
+
+
+def page_write_row(page_row, list_row, op, key, value, by, hand, made_by, revision=None, agent=None, task=None,
+                   channel=None):
     """Enforce list kind, writer permission (page_writers), revision check, the limits of rows and record (condition 6,
-    at PAGE_ROWS_MAX), guard, and the audit record with each writer's own pruning and the kept byte counts
-    (page_usage), in one transaction. Called under LOCK by page_data (and by door routes in step C). `by` is
-    PAGE_KEEPER for the keeper's own write, "owner" for the owner's apps, and "P-<id>" for a person whom page_writers
-    names: never an agent's name. `task`: the task of the session that writes, whose rows a person's removal keeps while
-    it keeps that task (pages_person_rows). Its refusals can reach the owner's app, so they name the artifact by its
-    title.
+    at PAGE_ROWS_MAX) and of the totals (page_rooms), guard, and the audit record with each writer's own pruning and the
+    kept byte counts (page_usage), in one transaction. Called under LOCK by page_data (and by door routes in step C).
+    `by` is PAGE_KEEPER for the keeper's own write, "owner" for the owner's apps, and "P-<id>" for a person whom
+    page_writers names: never an agent's name. `task`: the task of the session that writes, whose rows a person's
+    removal keeps while it keeps that task (pages_person_rows). `channel`: the way in, which the caller knows from its
+    own route ("page" or "agent" today; None: unknown). Nothing here knows yet where a value came from or what its
+    session read, so each value that it writes, over a clean one too, has the mark of outside text and no origin (the
+    defaults of page_rows). Its refusals can reach the owner's app, so they name the artifact by its title.
     (key, the list's new revision, the wait token of this change): the token comes from page_notify under the
     caller's LOCK, so no later write's token can stand in for it (HC-6)."""
     if page_row["ended"] is not None:
@@ -4417,7 +5069,7 @@ def page_write_row(page_row, list_row, op, key, value, by, hand, made_by, revisi
         raise PageRefused(403, f"Only the keeper ({writers['keeper']}) may write the agent list {list_row['name']}.")
     if op not in ("put", "add", "remove", "strike"):
         raise PageRefused(400, "op must be read, put, add, remove, or strike.")
-    if kind == "log" and op in ("put", "remove"):
+    if kind == "log" and op == "put":
         raise PageRefused(400, "A log list is append-only: use op='add' or op='strike'.")
     if kind != "log" and op == "strike":
         raise PageRefused(400, "op='strike' is only for log lists; use op='remove' instead.")
@@ -4454,6 +5106,11 @@ def page_write_row(page_row, list_row, op, key, value, by, hand, made_by, revisi
     elif op == "remove":
         if existing is None:
             raise PageRefused(404, f"Row {key} does not exist in {lname}.")
+        if kind == "log" and not existing["struck"]:
+            raise PageRefused(400, "A log list is append-only: use op='add' or op='strike'. op='remove' takes only a "
+                                   "struck row away, for good.")
+        if kind == "log" and not is_keeper and existing["by"] != by:
+            raise PageRefused(403, "Only the row's writer or the keeper may remove a struck log row.")
         if revision is not None and existing["revision"] != revision:
             raise PageRefused(409, f"Revision conflict on {lname}/{key}: expected {revision}, current is "
                                    f"{existing['revision']}.")
@@ -4485,6 +5142,7 @@ def page_write_row(page_row, list_row, op, key, value, by, hand, made_by, revisi
     about = None if about == made_by else about
     if op in ("remove", "strike") or (about is not None and made_by is None):
         task = existing["task"]
+    first_made, fields_made = page_first_made(pid, lname, key, existing, t0)
     with area("quiet"), transaction():
         rows, record = collections.Counter(), collections.Counter()
         for u in DB.execute("SELECT by, row_bytes, record_bytes FROM page_usage WHERE page=?", (pid,)).fetchall():
@@ -4493,44 +5151,49 @@ def page_write_row(page_row, list_row, op, key, value, by, hand, made_by, revisi
         after[old_writer] -= old_size
         after[writer] += new_size
         person, people = ":" in writer, {w for w in after if ":" in w}      # the sessions that a person's words drive
-        # the keeper's total and the fleet's as they are before this write: every byte of the artifact counts in them
-        totals = ((page_agent_bytes(page_row["keeper"]), page_most(PAGE_AGENT_BYTES, made_by), "agent"),
-                  (page_fleet_bytes(), page_most(PAGE_FLEET_BYTES, made_by), "fleet"))
+        # the limits of the totals as they are before this write: every byte of the artifact counts in them. A person's
+        # own hand ("P-<id>") is that person there, as a session that their words drive is
+        rooms = page_rooms(page_row["keeper"], new_size + entry,
+                           made_by if made_by is not None else page_row_person({"by": by}))
         # Only rows over a limit refuse a write. People's rows take no room from the keeper's own sessions, the other
-        # writers and the owner, and those take none from the people's share, but on an artifact that a person's
-        # session made.
+        # writers and the owner, whoever made the artifact, and those take none from the people's share, but on an
+        # artifact that this person's session made, where that person has what the other rows leave.
         if person and page_row["made_by"] != made_by:
             limits = [("people", {writer}, PAGE_PERSON_ROWS_MAX), ("people", people, PAGE_WRITER_ROWS_MAX)]
         else:
-            apart = not person and page_row["made_by"] is None
-            limits = [("artifact", after.keys() - people if apart else after.keys(), PAGE_ROWS_MAX)]
+            limits = [("artifact", after.keys() if person else after.keys() - people, PAGE_ROWS_MAX)]
             if not is_keeper:
                 limits.append(("share", {writer}, PAGE_WRITER_ROWS_MAX))
         for what, whose, most in limits:
             held = sum(after[w] for w in whose)
             if held > most and held > sum(rows[w] for w in whose):
-                raise PageRefused(413, page_full_words(page_row, by, what, made_by))
+                raise PageRefused(413, page_full_words(page_row, by, what, most, made_by))
         # the record: when this entry puts its writer past its share, that writer's own oldest entries go, never
         # another writer's, and a full record refuses no write
         share = PAGE_PERSON_RECORD_MAX if person else PAGE_WRITER_RECORD_MAX
         grow = new_size - old_size + entry - page_record_drop(pid, by, made_by, record[writer] + entry - share)
-        # a write that adds bytes must leave the keeper's total and the fleet's within their limits: first more of
-        # its writer's own oldest entries go; a write that still does not fit is refused, and the transaction takes
-        # back what went. A remove always goes (it frees its row's bytes and adds a smaller entry), so space can free; a
-        # smaller value or a strike still adds its entry, and at a limit it goes only when its writer's own oldest
-        # entries can give the room.
-        if grow > 0:
-            for held, most, what in totals:
-                if held + grow > most:
-                    grow -= page_record_drop(pid, by, made_by, held + grow - most)
-                    if held + grow > most:
-                        raise PageRefused(413, page_full_words(page_row, by, what, made_by))
+        # A write that adds bytes must leave each total within its limits: first more of its writer's own oldest entries
+        # go, never more than this write adds. What was over a limit before it (the versions of others, an artifact that
+        # came with its bytes) is not this writer's history to pay for. A write that still does not fit is refused, and
+        # the transaction takes back what went. A remove always goes (it frees its row's bytes and adds a smaller
+        # entry), so space can free; a smaller value or a strike still adds its entry, and at a limit it goes only when
+        # its writer's own oldest entries can give the room.
+        for held, most, what in rooms:
+            over = min(grow, held + grow - most)
+            if over > 0:
+                grow -= page_record_drop(pid, by, made_by, over)
+                if grow > 0 and held + grow > most:
+                    raise PageRefused(413, page_full_words(page_row, by, what, most, made_by))
         if op in ("put", "add"):
-            DB.execute("INSERT INTO page_rows(page,list,key,value,by,hand,made_by,updated,revision,struck,task,about) "
-                       "VALUES(?,?,?,?,?,?,?,?,?,0,?,?) ON CONFLICT(page,list,key) DO UPDATE SET "
+            DB.execute("INSERT INTO page_rows(page,list,key,value,by,hand,made_by,updated,revision,struck,task,about,"
+                       "channel,first_made,fields_made) VALUES(?,?,?,?,?,?,?,?,?,0,?,?,?,?,?) "
+                       "ON CONFLICT(page,list,key) DO UPDATE SET "
                        "value=excluded.value, by=excluded.by, hand=excluded.hand, made_by=excluded.made_by, "
                        "updated=excluded.updated, revision=excluded.revision, struck=0, task=excluded.task, "
-                       "about=excluded.about", (pid, lname, key, raw, by, hand, made_by, t0, new_rev, task, about))
+                       "about=excluded.about, channel=excluded.channel, taint=excluded.taint, origin=excluded.origin, "
+                       "open_app=excluded.open_app, root_event_id=excluded.root_event_id, hop_count=excluded.hop_count",
+                       (pid, lname, key, raw, by, hand, made_by, t0, new_rev, task, about, channel, first_made,
+                        fields_made))
         elif op == "remove":
             DB.execute("DELETE FROM page_rows WHERE page=? AND list=? AND key=?", (pid, lname, key))
         else:
@@ -4538,9 +5201,10 @@ def page_write_row(page_row, list_row, op, key, value, by, hand, made_by, revisi
                        (t0, new_rev, pid, lname, key))
         DB.execute("UPDATE page_lists SET revision=? WHERE page=? AND name=?", (new_rev, pid, lname))
         DB.execute("UPDATE pages SET updated=? WHERE id=?", (t0, pid))
-        DB.execute("INSERT INTO page_record(page,list,key,op,value,by,hand,made_by,at,revision,task,about) "
-                   "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (pid, lname, key, op, raw, by, hand, made_by, t0, new_rev, task, about))
+        DB.execute("INSERT INTO page_record(page,list,key,op,value,by,hand,made_by,at,revision,task,about,channel,"
+                   "first_made,fields_made) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (pid, lname, key, op, raw, by, hand, made_by, t0, new_rev, task, about, channel, first_made,
+                    fields_made))
         if old_size:
             page_usage_add(pid, old_writer, rows=-old_size)
         page_usage_add(pid, writer, rows=new_size, record=entry)
@@ -4610,8 +5274,8 @@ def pages_kept(agent):
     start_text asks inside admit_task's transaction."""
     if not pages_open() or shell_off(agent):
         return []
-    return read_rows("SELECT id, name, title, updated FROM pages WHERE keeper=? AND ended IS NULL "
-                     "ORDER BY updated DESC, id DESC", (agent,))
+    return pages_shown(read_rows("SELECT * FROM pages WHERE keeper=? AND ended IS NULL "
+                                 "ORDER BY updated DESC, id DESC", (agent,)))
 
 
 def pages_start_text(agent, chat=False):
@@ -4665,13 +5329,25 @@ def page_fence(agent, context=None):
 
 def page_version_check(agent, name, rule, total_bytes, lists=None):
     """Under LOCK: the row of the artifact `name` that `agent` keeps, or None for a new one, once a version of
-    `total_bytes` with `lists` may be written there: the artifact has not ended, the session with `rule` may write over
-    it (page_version_refused), and the bytes fit (page_budget_check). Else a ToolError. write_page asks before its
-    helper sends the files, before the first file is written, so that a refused version leaves none in the store, and
-    in the transaction of the version."""
+    `total_bytes` with `lists` may be written there: this hub shows it (pages_shown), its layout is not locked, the
+    artifact has not ended, `lists` brings back no list that one of epoch 1 dropped (page_tombstones), the session with
+    `rule` may write over it (page_version_refused), and the bytes fit (page_budget_check). Else a ToolError.
+    write_page asks before its helper sends the files, before the first file is written, so that a refused version
+    leaves none in the store, and in the transaction of the version."""
     row = read_row("SELECT * FROM pages WHERE keeper=? AND name=?", (agent, name))
+    if row and not page_shown(row):         # first, so that no other answer says what a refused one is
+        raise ToolError(f"No artifact found for {name}, and the name is not free; choose a new name.")
+    if row and row["layout_locked"]:
+        raise ToolError(f"The layout of {name} is locked: it is a starter that Founderizer ships, so write_page writes "
+                        f"no version of it; choose a new name.")
     if row and row["ended"] is not None:
         raise ToolError(f"PG-{row['id']} ({name}) has ended; choose a new name.")
+    if row and lists and row["epoch"] >= 1:
+        spent = [r["ref"] for r in read_rows("SELECT ref FROM page_tombstones WHERE kind='list' AND page=? ORDER BY "
+                                             "ref", (row["id"],)) if r["ref"] in lists]
+        if spent:
+            raise ToolError(f"An earlier version of PG-{row['id']} ({name}) dropped the list {spent[0]}, and its name "
+                            f"is not used again there; choose another name for the list.")
     refused = page_version_refused(rule, row, lists) if row else None
     if refused:
         raise ToolError(refused)
@@ -4753,11 +5429,15 @@ def t_write_page(agent, a):
             raise ToolError(f"Refused pages/{name}/: file path {path!r} is reserved for the hub's kit")
     if json_title is not None:
         guard(agent, json_title)
-    # each refusal that needs no file before the first file is written: the kit, what page_version_check refuses, and a
-    # new artifact with no title, so a refused version leaves no file in the store (reader A S2, and in round 2 S1); the
-    # transaction below checks again
-    kit = page_kit_sha256()         # the kit that this version is written with: read before LOCK, as its files
-    if kit is None:
+    # each refusal that needs no file before the first file is written: the inline scripts, the kit, what
+    # page_version_check refuses, and a new artifact with no title, so a refused version leaves no file in the store
+    # (reader A S2, and in round 2 S1); the transaction below checks again
+    try:
+        scripts = page_version_scripts(files)
+    except Refusal as e:
+        raise ToolError(f"Refused pages/{name}/: {e}") from None
+    kit_files = page_kit_read()     # the kit that this version is written with: read before LOCK, as its files
+    if kit_files is None:
         raise ToolError(f"The hub cannot read its kit files of artifacts "
                         f"({', '.join(rel for rel, _disk, _ext in PAGE_KIT_FILES)}) now, so no version was written. "
                         f"Call write_page again later.")
@@ -4772,6 +5452,7 @@ def t_write_page(agent, a):
         except Refusal as e:
             raise ToolError(str(e)) from None
         written.append((path, sha, len(data)))
+    kit = page_kit_keep(kit_files)      # on the disk before the row that names it
     own_bytes = total_bytes
     own_files = len(written)
     with LOCK:
@@ -4807,8 +5488,9 @@ def t_write_page(agent, a):
                     "INSERT INTO pages(keeper,name,title,created,updated,current_version,made_by) "
                     "VALUES(?,?,?,?,?,?,?)", (agent, name, title, t0, t0, ver, made_by)).lastrowid
             vid = DB.execute(
-                "INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,made_by,created,kit_sha256) "
-                "VALUES(?,?,?,?,?,?,?,?)", (pid, ver, total_bytes, own_bytes, own_files, made_by, t0, kit)).lastrowid
+                "INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,made_by,created,kit_sha256,"
+                "script_hashes) VALUES(?,?,?,?,?,?,?,?,?)",
+                (pid, ver, total_bytes, own_bytes, own_files, made_by, t0, kit, json.dumps(scripts))).lastrowid
             for path, sha, size in written:
                 DB.execute("INSERT INTO page_files(version_id,path,sha256,size) VALUES(?,?,?,?)",
                            (vid, path, sha, size))
@@ -4818,11 +5500,19 @@ def t_write_page(agent, a):
             for dropped in set(old_lists) - set(lists):
                 DB.execute("DELETE FROM page_lists WHERE page=? AND name=?", (pid, dropped))
                 page_list_empty(pid, dropped)
+                if row["epoch"] >= 1:
+                    page_tombstone("list", pid, dropped, t0)
+                    page_lanes_drop("page=? AND list=?", (pid, dropped), t0)
             for lname, (kind, vtype, spec) in lists.items():
                 spec_json = page_spec(spec)
                 if lname in old_lists:
                     old = old_lists[lname]
-                    if old["kind"] != kind or old["value_type"] != vtype:
+                    other, was = old["kind"] != kind or old["value_type"] != vtype, json.loads(old["spec"] or "{}")
+                    values = other or any(was.get(key) != spec.get(key) for key in ("choices", "ref"))
+                    if values and row["epoch"] >= 1:
+                        # its lane was made for the values that the list took before: it is its keeper's alone now
+                        page_lanes_drop("page=? AND list=?", (pid, lname), t0)
+                    if other:
                         page_list_empty(pid, lname)
                         DB.execute("UPDATE page_lists SET kind=?, value_type=?, spec=?, revision=revision+1 "
                                    "WHERE page=? AND name=?", (kind, vtype, spec_json, pid, lname))
@@ -4869,7 +5559,7 @@ def t_page_data(agent, a):
         raise ToolError(f"Refused: a row that is not this session's names {key} of {lname}. Choose another key.")
     key, new_rev, _ = page_write_row(
         page_row, list_row, op, key, a.get("value"), PAGE_KEEPER, None, rule.person,
-        revision=a.get("revision"), agent=agent, task=context_task(getattr(CALL, "context", None)))
+        revision=a.get("revision"), agent=agent, task=context_task(getattr(CALL, "context", None)), channel="agent")
     return f"PG-{page_row['id']} {lname}/{key}: {op} ok (rev {new_rev})."
 
 
@@ -4943,13 +5633,33 @@ def t_read_page(agent, a):
     return "\n".join(lines)
 
 
+def page_share_put(page_row, t0, agent=None, person=None):
+    """Inside the caller's transaction: the one writer of page_shares. It gives one agent, or one person once artifacts
+    are shipped (the wall of pages_open), a share of level "open" of an artifact of epoch 0. A later epoch takes none:
+    its shares are of its lists."""
+    in_transaction("page_share_put")
+    if page_row["epoch"] != 0:
+        raise ToolError(PAGE_SHARE_CLOSED)
+    if person is not None and not PAGES_SHIPPED:
+        raise ToolError("Refused: no artifact is shared with a person yet.")
+    column, who = ("agent", agent) if person is None else ("person", person)
+    DB.execute(f"INSERT INTO page_shares(page,{column},level,created) VALUES(?,?,'open',?) ON CONFLICT(page,{column}) "
+               f"WHERE {column} IS NOT NULL DO NOTHING", (page_row["id"], who, t0))
+
+
+PAGE_SHARE_CLOSED = ("Refused: share_page is not for this artifact. Its lists have writers and readers of their own, "
+                     "which only the owner changes.")
+
+
 def t_share_page(agent, a):
     """share_page: keeper grants or revokes agent 'open' access to its artifact. Only agents of the fleet: it takes no
-    people (Teams' piece 6 adds them)."""
+    people (Teams' piece 6 adds them), and no artifact of a later epoch than 0 (page_share_put)."""
     rule = page_session_check(agent, "share_page")
     page_row = page_find(agent, a.get("page"), rule, own_only=True)
     if page_row["ended"] is not None:
         raise ToolError(f"PG-{page_row['id']} has ended and cannot be shared.")
+    if page_row["epoch"] != 0:
+        raise ToolError(PAGE_SHARE_CLOSED)
     grant = a.get("agents")
     revoke = a.get("revoke")
     team = agents()
@@ -4972,9 +5682,7 @@ def t_share_page(agent, a):
             for other in (grant or ()):
                 if other == agent:
                     continue
-                DB.execute("INSERT INTO page_shares(page,agent,person,level,created) VALUES(?,?,NULL,'open',?) "
-                           "ON CONFLICT(page,agent) WHERE agent IS NOT NULL DO UPDATE SET level='open'",
-                           (pid, other, t0))
+                page_share_put(page_row, t0, agent=other)
             for other in (revoke or ()):
                 DB.execute("DELETE FROM page_shares WHERE page=? AND agent=?", (pid, other))
     shared = [r["agent"] for r in read_rows(

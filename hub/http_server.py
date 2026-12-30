@@ -632,7 +632,10 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                                if agent_key(agent) is not None else keyless_words(agent))
         row = q1("SELECT * FROM session_credentials WHERE sha256=?", (hashlib.sha256(token.encode()).hexdigest(),)) \
             if token else None
-        if row and row["revoked"] is None and row["agent"] == agent and binding_matches(row, context):
+        # a credential from before a rollback, of a wake of the newer release or of work that came from one, is as an
+        # invalid one, also while the start could not cancel its task (space_wakes_cancel)
+        if row and row["revoked"] is None and row["agent"] == agent and binding_matches(row, context) and not (
+                row["kind"] == "task" and space_wake_held(q1("SELECT * FROM tasks WHERE id=?", (row["task"],)))):
             self.credential = row["sha256"]     # the session that calls (chat_listed)
             if os_user_held(agent):         # one OS user for each agent: a sibling could hold this credential
                 return self.refuse(agent, "os_user_shared", f"{shown_role(agent)} {os_user_hold_reason(agent)}, "
@@ -1742,6 +1745,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                     return self.json(404, {"error": "unknown agent"})
                 worker = conf.get("role") in ("worker", "lead")
                 rows, tasks_of, answers = delivery_rows(agent, worker)
+                rows = space_wake_events_left(rows)     # after a rollback: none of a wake whose cancel failed
                 runtimes.clear()
                 # plan C5: a conversation's event stays until its session read the message, for a helper that
                 # waits for that read (conversation_reads); an older one takes it at its ack, as before
@@ -1811,6 +1815,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                         continue        # a quiet message comes with the agent's next read; nothing is typed for it
                     if r["kind"] in ("task", "say") and t and t["delivery_hold"]:
                         continue        # nothing is typed into a held session (active_hold)
+
                     if tasked(r) and r["kind"] in ("task", "say") and t and t["owner"] == agent and \
                             t["state"] not in TERMINAL and not is_conversation_task(t) and \
                             (tref(t["id"]) in (query.get("alive") or "").split(",") or
@@ -2074,7 +2079,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             waiting = {r["id"] for r in q("SELECT id FROM tasks WHERE state='submitted'")}
             rows = [r for r in q("SELECT * FROM events WHERE agent=? AND kind='task' ORDER BY id", (agent,))
                     if r["task"] in waiting]
-            last = newest
+            rows, last = space_wake_events_left(rows), newest
         else:
             deadline, own = now() + wait, "agent:" + agent
             while True:
@@ -2104,6 +2109,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                     and not (r["kind"] == "deposit" and json.loads(r["extra"] or "{}").get("deposit") not in carried)
                     and not (r["kind"] == "withdraw" and json.loads(r["extra"] or "{}").get("withdraw") not in taken)
                     and r["kind"] != "place"]       # Targets left the hub: a placement from before asks nobody
+            rows = space_wake_events_left(rows)
             if os_user_held(agent):
                 # One OS user for each agent: the batch ends before the first event that the hold keeps, and the
                 # cursor stays below it, so the helper gets it again once the hold ends and nothing is lost.
@@ -3592,6 +3598,10 @@ def main():
     settle_avatars()            # each agent with no avatar its avatar, at first by the apps' rule (UI-API.md 1.426)
     settle_item_keys()          # once: a key in a standing item of before the check of its write (B-790)
     catalog_started()           # the record of what the catalog had, before the central vault's thread reads it
+    try:
+        space_wakes_cancel()        # after a rollback: the open tasks that a newer release started by itself
+    except Exception:           # a fault of it stops no start: space_wake_held gives no such task to a machine
+        print_fault()
     try:
         settle_ended_sessions()     # T-12849: the credentials of the sessions that ended before this start
     except Exception:           # a fault of it stops no start: the tick's step ends them at its next pass

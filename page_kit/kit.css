@@ -173,6 +173,14 @@ body {
   transform: scale(.98);
 }
 
+/* a finger on a touch screen: the acting button is 44 px high (stage2/look/BRIEF.md, section 5) */
+@media (pointer: coarse) {
+  .k-btn {
+    height: 44px;
+    padding: 0 14px;
+  }
+}
+
 .k-btn:hover:not(:disabled) {
   background: var(--surface-btn-hover);
 }
@@ -229,10 +237,77 @@ body {
   flex: 1;
 }
 
-/* KPI tiles */
+/* range(): a what-if slider, grey at rest; its value in tabular figures */
+.k-range {
+  margin-top: 10px;
+}
+
+.k-range-h {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.k-range-h label {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.k-range-v {
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.k-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 28px;
+  margin: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.k-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, rgba(255, 255, 255, .42) var(--p, 0%), rgba(255, 255, 255, .12) var(--p, 0%));
+}
+
+.k-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border: 0;
+  border-radius: 50%;
+  background: #D6D6D6;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .5);
+  transition: background-color .15s;
+}
+
+.k-slider:hover::-webkit-slider-thumb,
+.k-slider:active::-webkit-slider-thumb {
+  background: #FFFFFF;
+}
+
+.k-range .k-slider:focus-visible {
+  outline: none;
+}
+
+.k-range .k-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px rgba(255, 255, 255, .55);
+}
+
+/* KPI tiles: as many in a row as fit (two at 393 px, four at 620 and 1180 px), never wider than the page */
 .k-tiles {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
   gap: 9px;
   margin-top: 14px;
 }
@@ -324,7 +399,6 @@ body {
 
 .k-bar {
   fill: var(--c, color-mix(in srgb, var(--k-a) 32%, #3A3A3A));
-  cursor: pointer;
   transition: opacity .15s, fill .15s;
 }
 
@@ -332,8 +406,49 @@ body {
   fill: var(--c, var(--k-a));
 }
 
-.k-bar:hover {
+.k-bar:hover,
+.k-slot:hover .k-bar {
   filter: brightness(1.25);
+}
+
+/* bars(): one baseline, labels under it, the value in .k-tip */
+.k-bars {
+  padding: 12px 14px 8px;
+}
+
+.k-bars svg {
+  overflow: visible;
+}
+
+.k-slot .k-hit {
+  fill: transparent;
+}
+
+.k-pickable .k-slot {
+  cursor: pointer;
+}
+
+.k-bars .k-slot:focus,
+.k-bars .k-slot:focus-visible {
+  outline: none;
+}
+
+.k-bars .k-slot:focus-visible .k-bar {
+  stroke: rgba(255, 255, 255, .6);
+  stroke-width: 1.5;
+}
+
+.k-axis {
+  fill: none;
+  stroke: rgba(255, 255, 255, .14);
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+
+.k-lbl {
+  fill: #8A8A8A;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .k-card.picked .k-bar {
@@ -383,7 +498,7 @@ body {
 /* Pictures as choices: picture opens whole, caption picks */
 .k-pics {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 184px));
+  grid-template-columns: repeat(auto-fill, minmax(min(140px, 100%), 1fr));
   gap: 9px;
   margin-top: 10px;
 }
@@ -431,21 +546,36 @@ body {
   background: rgba(255, 255, 255, .05);
 }
 
+.k-pic-cap {
+  cursor: default;
+}
+
+.k-pic-cap:hover {
+  background: none;
+}
+
+/* inside the frame: the picture's edge clips anything outside it */
+.k-pic-see:focus-visible,
+.k-pic-word:focus-visible {
+  outline-offset: -2px;
+}
+
 .k-pic.on {
   border-color: var(--k-a);
   box-shadow: 0 0 0 1px var(--k-a);
   background: var(--k-soft);
 }
 
+/* The whole picture over the page: a press anywhere, Close or Esc closes it */
 .k-view {
-  position: absolute;
-  left: 0;
-  right: 0;
-  z-index: 5;
+  position: fixed;
+  inset: 0;
+  z-index: 50;
   display: grid;
   place-content: center;
   justify-items: center;
-  gap: 10px;
+  gap: 12px;
+  padding: 52px 16px 20px;
   background: rgba(14, 14, 14, .94);
   cursor: zoom-out;
   animation: k-in .15s ease-out;
@@ -453,13 +583,41 @@ body {
 
 .k-view img {
   display: block;
-  max-width: min(88%, 560px);
+  max-width: min(100%, 960px);
+  max-height: calc(100vh - 120px);
+  object-fit: contain;
   border-radius: 10px;
 }
 
 .k-view span {
   color: #C8C8C8;
   font-size: 12.5px;
+  text-align: center;
+}
+
+.k-view-x {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .08);
+  border: 1px solid rgba(255, 255, 255, .12);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background-color .15s;
+}
+
+.k-view-x:hover {
+  background: rgba(255, 255, 255, .14);
+}
+
+.k-view-x:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, .55);
+  outline-offset: 1px;
 }
 
 /* Meters & change highlight */
@@ -477,7 +635,7 @@ body {
   background: var(--k-a);
   transform-origin: left;
   transform: scaleX(var(--v, 0));
-  transition: transform .3s ease-out;
+  transition: transform .25s ease-out;
 }
 
 .k-flash {
@@ -532,10 +690,17 @@ body {
   cursor: pointer;
   width: 100%;
   text-align: inherit;
+  white-space: nowrap;
 }
 
 .k-tbl th button:hover {
   color: var(--text);
+}
+
+.k-tbl th .k-th {
+  display: block;
+  padding: 8px 13px 6px;
+  white-space: nowrap;
 }
 
 .k-tbl td {
@@ -554,6 +719,7 @@ body {
 
 .k-tbl .num {
   text-align: right;
+  white-space: nowrap;
 }
 
 .k-tbl .mu {
@@ -565,6 +731,18 @@ body {
   color: var(--text-muted);
   background: var(--surface);
   font-size: 13px;
+}
+
+/* five columns fit the iPhone's width with no word broken over lines */
+@media (max-width: 520px) {
+  .k-tbl td {
+    padding: 7px 8px;
+  }
+
+  .k-tbl th button,
+  .k-tbl th .k-th {
+    padding: 8px 8px 6px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -579,17 +757,33 @@ body {
   .k-meter i,
   .k-chips button,
   .k-pic,
-  .k-pic-word {
+  .k-pic-word,
+  .k-view-x {
+    transition: none;
+  }
+
+  .k-slider::-webkit-slider-thumb {
     transition: none;
   }
 }
 
 @media (max-width: 520px) {
-  .k-tiles {
+  .k-pics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .k-pics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .k-view-x {
+    height: 36px;
+    padding: 0 14px;
+  }
+
+  .k-slider {
+    height: 36px;
+  }
+
+  .k-slider::-webkit-slider-thumb {
+    width: 22px;
+    height: 22px;
+    margin-top: -9px;
   }
 }

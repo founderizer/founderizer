@@ -147,8 +147,8 @@ class PageCase(DrawsCase):
             ).lastrowid
             vid = hub.DB.execute(
                 "INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,made_by,created,kit_sha256) "
-                "VALUES(?,1,?,?,?,NULL,?,'')",
-                (pid, total, total, len(written), t0),
+                "VALUES(?,1,?,?,?,NULL,?,?)",
+                (pid, total, total, len(written), t0, hub.page_kit_sha256()),
             ).lastrowid
             for rel, sha, sz in written:
                 hub.DB.execute("INSERT INTO page_files(version_id,path,sha256,size) VALUES(?,?,?,?)",

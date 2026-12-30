@@ -2,7 +2,7 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds agent artifacts: the
 # apps' routes, the twin wait and the links (step C); an agent's files in chats.
 
-import base64, bisect, collections, contextlib, hashlib, html, html.parser, io, json, os, re, refusal_words, secrets
+import base64, bisect, collections, contextlib, hashlib, html, io, json, os, re, refusal_words, secrets
 import struct, threading, uuid, zlib
 
 
@@ -91,47 +91,89 @@ def page_write_rate_ok(page_id, app_id, t0=None):
         return True
 
 
-class PageScriptParser(html.parser.HTMLParser):
-    """Extract inline <script> bodies (without a src attribute) from HTML for CSP script_hashes."""
+# The steps of page_script_hashes through an HTML file, as a browser's tokenizer takes them (the HTML standard, 13.2.5):
+# a comment, a "<!", "<?" or "</" of no element, or a tag; the end of a comment; a tag's attributes, with their values;
+# the end of an element whose content is text only; and the marks inside a script.
+PAGE_HTML_STEP = re.compile(r"<(?:(!--)|([!?]|/(?![a-zA-Z]))|(/?)([a-zA-Z][^ \t\n\f/>]*))")
+PAGE_HTML_COMMENT_END = re.compile(r"-->|(?<!<!)--!>")
+PAGE_HTML_TAG = re.compile(r"""([^>=]*)(?:(>)|=[ \t\n\f]*(?:"[^"]*"|'[^']*'|[^ \t\n\f>"'][^ \t\n\f>]*|(?=>)))""")
+PAGE_HTML_TEXT = {name: re.compile(rf"</{name}(?=[ \t\n\f/>])", re.IGNORECASE | re.ASCII) for name in (
+    "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript")}
+PAGE_HTML_SCRIPT = re.compile(r"<!--|-->|<(/?)script(?=[ \t\n\f/>])", re.IGNORECASE | re.ASCII)
 
-    def __init__(self):
-        super().__init__(convert_charrefs=False)
-        self._in_script = False
-        self._buf = []
-        self.hashes = []
-        self._seen = set()
 
-    def handle_starttag(self, tag, attrs):
-        if tag.lower() == "script":
-            names = {k.lower() for k, _ in attrs}
-            if "src" not in names:
-                self._in_script = True
-                self._buf = []
-
-    def handle_data(self, data):
-        if self._in_script:
-            self._buf.append(data)
-
-    def handle_endtag(self, tag):
-        if tag.lower() == "script" and self._in_script:
-            body = "".join(self._buf)
-            self._in_script = False
-            self._buf = []
-            if body:
-                digest = "sha256-" + base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode("ascii")
-                if digest not in self._seen:
-                    self._seen.add(digest)
-                    self.hashes.append(digest)
+def page_script_end(text, at):
+    """The place of the "</script" that ends the script whose text begins at `at`, or -1. A script with "<!--" and
+    then "<script" in it goes on after the next "</script" (the standard's double escaped state)."""
+    escaped = 0                         # 1 after "<!--", 2 after a "<script" in there
+    while True:
+        m = PAGE_HTML_SCRIPT.search(text, at)
+        if not m:
+            return -1
+        at = m.end()
+        if m.group() == "<!--":
+            escaped, at = max(escaped, 1), m.start() + 2        # "<!-->" is an end too
+        elif m.group() == "-->":
+            escaped = 0
+        elif not m.group(1):
+            escaped = 2 if escaped else 0
+        elif escaped == 2:
+            escaped = 1
+        else:
+            return m.start()
 
 
 def page_script_hashes(data):
-    """Compute CSP sha256-<base64> hashes for all non-empty inline <script> blocks in HTML bytes."""
-    if not data:
-        return []
-    parser = PageScriptParser()
-    parser.feed(data.decode("utf-8", "replace"))
-    parser.close()
-    return parser.hashes
+    """The CSP hashes ("sha256-<base64>") of the inline scripts (a <script> with no src, and not empty) of the bytes of
+    an HTML file, each once, in their order. It hashes what a browser hashes: the script's text after the standard's
+    reading of the file ("\r\n" and "\r" are "\n"). Each step goes on from the last one's end, so its time grows with
+    the file's length only: any session that writes an artifact sends these bytes, and html.parser needs more than 20
+    seconds for 50 KB of "<a ", and stops with an error at "<![<"."""
+    text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n").replace("\0", "\ufffd")
+    found, at = {}, 0
+    while True:
+        m = PAGE_HTML_STEP.search(text, at)
+        if not m:
+            break
+        comment, other, end_tag, name = m.groups()
+        if comment:
+            closed = PAGE_HTML_COMMENT_END.search(text, m.start() + 2)
+            if not closed:
+                break
+            at = closed.end()
+            continue
+        if other:
+            at = text.find(">", m.end()) + 1
+            if not at:
+                break
+            continue
+        at, attributes, name = m.end(), set(), name.lower()
+        while True:
+            piece = PAGE_HTML_TAG.match(text, at)
+            if not piece:               # the file ends in the tag: no element
+                return list(found)
+            at = piece.end()
+            attributes.update(piece.group(1).lower().replace("/", " ").split())
+            if piece.group(2):
+                break
+        if end_tag:
+            continue
+        if name == "script":
+            end = page_script_end(text, at)
+            if end < 0:                 # a script that does not end does not run
+                break
+            if end > at and "src" not in attributes:
+                body = text[at:end].encode("utf-8")
+                found["sha256-" + base64.b64encode(hashlib.sha256(body).digest()).decode("ascii")] = True
+            at = end
+        elif name == "plaintext":
+            break
+        elif name in PAGE_HTML_TEXT:
+            closed = PAGE_HTML_TEXT[name].search(text, at)
+            if not closed:
+                break
+            at = closed.start()
+    return list(found)
 
 
 def page_summary(row):
@@ -146,6 +188,15 @@ def page_summary(row):
         "updated": row["updated"],
         "ended": row["ended"],
     }
+
+
+def page_links_shown(rows):
+    """Those of `rows` (page_links with the whole row of their artifact, pages) whose artifact this hub shows
+    (pages_shown): one that it refuses gives no title under an old message either. The link stays in the records, so
+    the release that knows the artifact shows it again (rows_team moves the marks of the older reports then). A removed
+    artifact keeps its title, as before."""
+    shown = {row["id"] for row in pages_shown({row["id"]: row for row in rows}.values())}
+    return [row for row in rows if row["id"] in shown]
 
 
 def page_link_view(row):
@@ -167,11 +218,12 @@ def page_link_view(row):
 
 def page_link_rows(agent, page_ids):
     """Validate PG-<id> refs named in files of message_owner/tell_owner: only the keeper may name a non-ended artifact
-    that has a saved version. read_row only; links are inserted by page_links_carry inside the message transaction."""
+    that has a saved version and that this hub shows (pages_shown). read_row and db_read only; links are inserted by
+    page_links_carry inside the message transaction."""
     rows = []
     for pid in page_ids:
         row = read_row("SELECT * FROM pages WHERE id=?", (pid,))
-        if not row or row["keeper"] != agent:
+        if not row or row["keeper"] != agent or not page_shown(row):
             raise ToolError(f"PG-{pid} is not an artifact that you keep: only an artifact's keeper may name it in "
                             f"files. Nothing was sent.")
         if row["ended"] is not None:
@@ -198,15 +250,14 @@ def report_page_ids(report_id):
 
 
 def carried_pages(report_ids):
-    """{report_id: [page_link_view]} of artifacts linked to these owner reports."""
+    """{report_id: [page_link_view]} of artifacts linked to these owner reports (page_links_shown)."""
     if not report_ids:
         return {}
     out = {}
     for chunk in id_lists(list(report_ids)):
         marks = ",".join("?" * len(chunk))
-        for r in q(f"SELECT pl.report, p.id, p.name, p.title, p.keeper, p.ended "
-                   f"FROM page_links pl JOIN pages p ON p.id=pl.page "
-                   f"WHERE pl.report IN ({marks}) ORDER BY pl.created, pl.page", chunk):
+        for r in page_links_shown(q(f"SELECT pl.report, p.* FROM page_links pl JOIN pages p ON p.id=pl.page "
+                                    f"WHERE pl.report IN ({marks}) ORDER BY pl.created, pl.page", chunk)):
             out.setdefault(r["report"], []).append(page_link_view(r))
     return out
 
@@ -214,25 +265,22 @@ def carried_pages(report_ids):
 def page_links_window(before=None):
     """Read linked artifacts for /ui/state reports inside state_moment() (window when `before` is int, else all)."""
     if before is not None:
-        return q("SELECT pl.report, p.id, p.name, p.title, p.keeper, p.ended "
-                 "FROM page_links pl JOIN pages p ON p.id=pl.page "
-                 "WHERE pl.report >= ? OR pl.report < 0 ORDER BY pl.created, pl.page", (before,))
-    return q("SELECT pl.report, p.id, p.name, p.title, p.keeper, p.ended "
-             "FROM page_links pl JOIN pages p ON p.id=pl.page ORDER BY pl.created, pl.page")
+        return page_links_shown(q("SELECT pl.report, p.* FROM page_links pl JOIN pages p ON p.id=pl.page "
+                                  "WHERE pl.report >= ? OR pl.report < 0 ORDER BY pl.created, pl.page", (before,)))
+    return page_links_shown(q("SELECT pl.report, p.* FROM page_links pl JOIN pages p ON p.id=pl.page "
+                              "ORDER BY pl.created, pl.page"))
 
 
 def page_links_between(start, end):
     """Read linked artifacts for one /ui/older reports block inside state_moment()."""
-    return q("SELECT pl.report, p.id, p.name, p.title, p.keeper, p.ended "
-             "FROM page_links pl JOIN pages p ON p.id=pl.page "
-             "WHERE pl.report >= ? AND pl.report < ? ORDER BY pl.created, pl.page", (start, end))
+    return page_links_shown(q("SELECT pl.report, p.* FROM page_links pl JOIN pages p ON p.id=pl.page "
+                              "WHERE pl.report >= ? AND pl.report < ? ORDER BY pl.created, pl.page", (start, end)))
 
 
 def page_links_for_report(report_id):
     """Read linked artifacts for one owner report (cursor_row)."""
-    return read_rows("SELECT pl.report, p.id, p.name, p.title, p.keeper, p.ended "
-                     "FROM page_links pl JOIN pages p ON p.id=pl.page "
-                     "WHERE pl.report=? ORDER BY pl.created, pl.page", (report_id,))
+    return page_links_shown(read_rows("SELECT pl.report, p.* FROM page_links pl JOIN pages p ON p.id=pl.page "
+                                      "WHERE pl.report=? ORDER BY pl.created, pl.page", (report_id,)))
 
 
 def attachment_view(row):

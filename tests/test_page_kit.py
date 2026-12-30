@@ -5,11 +5,16 @@
 - GET /ui/pages/PG-<id>/files/kit/kit.js and kit/kit.css serve exact bundled bytes with H12 sandbox headers (on Mac and
   enrolled devices), and cannot be shadowed by page_files or agent uploads.
 - write_page / POST /helper/pages/<agent> refuses any agent file path under kit/ (case-insensitive).
-- Kit file routes stay 409 dormant while not pages_open() or on a keyless hub."""
+- Kit file routes stay 409 dormant while not pages_open() or on a keyless hub.
+- kit.js re-reads a list after a write refusal whose outcome is uncertain (a text check that needs no Node), and Node
+  runs kit.js for the behavior itself: test_kit_write_reread_in_node, test_kit_pictures_src_check_in_node and
+  test_kit_bars_color_check_in_node."""
 import base64
 import hashlib
 import json
 import re
+import shutil
+import subprocess
 import threading
 import time
 import unittest
@@ -112,8 +117,8 @@ class PageKit(DrawsCase):
             ).lastrowid
             vid = hub.DB.execute(
                 "INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,made_by,created,kit_sha256) "
-                "VALUES(?,1,?,?,?,NULL,?,'')",
-                (pid, total, total, len(written), t0),
+                "VALUES(?,1,?,?,?,NULL,?,?)",
+                (pid, total, total, len(written), t0, hub.page_kit_sha256()),
             ).lastrowid
             for rel, sha, sz in written:
                 hub.DB.execute("INSERT INTO page_files(version_id,path,sha256,size) VALUES(?,?,?,?)",
@@ -121,7 +126,10 @@ class PageKit(DrawsCase):
         return pid
 
     def test_kit_assets_safe_and_compliant(self):
-        """Bundled kit.js and kit.css are non-empty, avoid unsafe JS sinks/network APIs and forbidden app accent hexes."""
+        """Bundled kit.js and kit.css are non-empty, avoid unsafe JS sinks/network APIs and forbidden app accent hexes,
+        and kit.js sends only the door calls that the closed box knows: the box refuses any other call and pauses a page
+        that floods it with refused calls, and the prepared message went out with the owner's "a click is a decision"
+        (28 November), so no `prepare`."""
         js_path = Path(ROOT) / "page_kit" / "kit.js"
         css_path = Path(ROOT) / "page_kit" / "kit.css"
         self.assertTrue(js_path.is_file(), "page_kit/kit.js missing")
@@ -134,10 +142,17 @@ class PageKit(DrawsCase):
         for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
                           "eval", "Function(", "fetch(", "XMLHttpRequest"):
             self.assertNotIn(forbidden, js, f"kit.js must not contain {forbidden}")
-        for expected in ("FleetPage", "fleet", "webkit", "chrome", "openLink", "onChange",
-                         "rows", "strike", "textContent", "createTextNode", "table", "tabs", "choices",
-                         "noteInput", "kpiBar", "kpiTile"):
+        for expected in ("FleetPage", "fleet", "webkit", "chrome", "textContent", "createTextNode"):
             self.assertIn(expected, js, f"kit.js missing {expected}")
+        self.assertEqual(set(re.findall(r'callDoor\("(\w+)"', js)),
+                         {"who", "rows", "set", "add", "remove", "strike", "link"})
+        # (the exported surface of window.fleet; rules/pages.md names rows, set, add and onChange, and sends the agent to kit.js for the form of each function)
+        api = re.search(r"\n  var api = \{\n(.*?)\n  \};", js, re.S)
+        self.assertEqual(set(re.findall(r"^ +(\w+):", api.group(1), re.M)), {
+            "who", "rows", "set", "put", "add", "remove", "strike", "onChange", "openLink", "list",
+            "text", "el", "svgEl", "clear", "COLORS", "look", "clock", "count", "flash", "spark", "bars",
+            "kpiTile", "kpiBar", "tabs", "choices", "noteInput", "table", "setBridge", "resetMock", "_emitChange",
+            "pictures", "meter", "range"})
 
         css_low = css.lower()
         for bad_hex in ("#f0983c", "#635bff"):
@@ -274,6 +289,130 @@ class PageKit(DrawsCase):
             code, _, body = self.json_call(f"/ui/pages/PG-{pid}/files/{rel}?db={DB}")
             self.assertEqual(code, 409, (rel, body))
             self.assertEqual(body["error"], hub.PAGES_CLOSED_WORDS)
+
+    def test_kit_write_reread_text_contract(self):
+        """A write that may have landed (conflict, no answer, hub) makes the page re-read its list, so the person does
+        not see an old row; this text check runs where Node is absent."""
+        js = (Path(ROOT) / "page_kit" / "kit.js").read_text(encoding="utf-8")
+        body = re.search(r"\n  function rereadIfUncertain\(p, listName\) \{\n(.*?)\n  \}\n", js, re.S)
+        self.assertIsNotNone(body, "kit.js lost rereadIfUncertain")
+        for word in ("conflict", "no answer", "refused: hub", "emitChange", "throw err"):
+            self.assertIn(word, body.group(1))
+        for write in ("set", "add", "remove", "strike"):
+            self.assertIn(f'rereadIfUncertain(callDoor("{write}"', js)
+
+    def _run_kit_node(self, body_js):
+        """Runs page_kit/kit.js in a Node vm with a small DOM, then body_js inside an async main() with `fleet` bound."""
+        js_path = Path(ROOT) / "page_kit" / "kit.js"
+        script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(process.argv[1], "utf8");
+function makeNode(tag) {
+  return {
+    tagName: tag, nodeType: 1, ownerDocument: doc, attrs: {}, style: { props: {}, setProperty(k, v) { this.props[k] = v; } },
+    children: [], classList: { toggle() {} },
+    setAttribute(k, v) { this.attrs[k] = v; },
+    addEventListener() {},
+    appendChild(c) { this.children.push(c); return c; },
+    insertBefore(c) { this.children.push(c); return c; },
+    replaceChild(n) { this.children = [n]; return n; },
+    querySelectorAll() { return []; },
+    getBoundingClientRect() { return { width: 400, height: 200 }; },
+  };
+}
+const doc = {
+  createElement: (t) => makeNode(t),
+  createElementNS: (_ns, t) => makeNode(t),
+  createTextNode: (s) => ({ text: s }),
+};
+const ctx = {
+  window: null,
+  setTimeout, clearTimeout,
+  CSS: { supports: (p, v) => p === "color" && /^#[0-9a-f]{3,6}$/i.test(v) },
+  document: doc,
+};
+ctx.window = ctx;
+vm.runInNewContext(code, ctx);
+const fleet = ctx.fleet;
+async function main() {
+""" + body_js + r"""
+  console.log("KIT_NODE_CHECKS_OK");
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run([shutil.which("node"), "-e", script, str(js_path)],
+                              capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("KIT_NODE_CHECKS_OK", proc.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "node is required to execute page_kit/kit.js")
+    def test_kit_write_reread_in_node(self):
+        """Each write that may have landed (conflict, no answer, hub) re-reads its list once and still fails to the
+        page; a write that surely did not land (no press, rate) re-reads nothing."""
+        self._run_kit_node(r"""
+  const changes = [];
+  fleet.onChange((ev) => changes.push(ev));
+  let nextErr = null;
+  fleet.setBridge(() => Promise.reject(nextErr));
+  const writes = {
+    set: () => fleet.set("steps", "k1", 1),
+    add: () => fleet.add("steps", 1),
+    remove: () => fleet.remove("steps", "k1"),
+    strike: () => fleet.strike("steps", "k1"),
+  };
+  const cases = [["refused: conflict", 1], ["refused: no answer", 1], ["refused: hub", 1],
+                 ["refused: no press", 0], ["refused: rate", 0]];
+  for (const [name, write] of Object.entries(writes)) {
+    for (const [words, rereads] of cases) {
+      const before = changes.length;
+      nextErr = new Error(words);
+      let thrown = null;
+      try { await write(); } catch (e) { thrown = e; }
+      if (thrown !== nextErr) throw new Error(name + " must re-throw " + words);
+      const got = changes.slice(before);
+      if (got.length !== rereads || got.some((ev) => ev.list !== "steps")) {
+        throw new Error(name + " after " + words + ": " + JSON.stringify(got));
+      }
+    }
+  }
+""")
+
+    @unittest.skipUnless(shutil.which("node"), "node is required to execute page_kit/kit.js")
+    def test_kit_pictures_src_check_in_node(self):
+        """pictures() shows a page's own picture or a raster data: URL, and refuses any other source (a scheme, a
+        protocol-relative address, or one that a control character hides) with no picture and no dead button."""
+        self._run_kit_node(r"""
+  const good = ["  img/a.png  ", "data:image/png;base64,AA==", "data:image/png,AA", "data:image/jpg;base64,AA=="];
+  const bad = ["https://example.invalid/x.png", "javascript:alert(1)", "data:image/svg+xml,<svg/>", "//evil/x.png",
+               "\x01https://evil/x.png", "/\t/evil/x.png", "img/\na.png"];
+  const pics = fleet.pictures({ items: good.concat(bad).map((src) => ({ src, label: "a" })) });
+  good.forEach((src, i) => {
+    const see = pics.children[i].children[0];
+    const img = see.children[0];
+    if (see.tagName !== "button" || !img || img.tagName !== "img" || img.attrs.src !== src.trim()) {
+      throw new Error("refused a good source: " + JSON.stringify(src));
+    }
+  });
+  bad.forEach((src, i) => {
+    const see = pics.children[good.length + i].children[0];
+    if (see.tagName === "button" || see.children.some((c) => c.tagName === "img")) {
+      throw new Error("took a bad source: " + JSON.stringify(src));
+    }
+  });
+""")
+
+    @unittest.skipUnless(shutil.which("node"), "node is required to execute page_kit/kit.js")
+    def test_kit_bars_color_check_in_node(self):
+        """bars() paints a bar only in a palette colour or a neutral grey, so a page cannot load a url() or shout red."""
+        self._run_kit_node(r"""
+  const colors = [...fleet.COLORS, "#888888", "#aaa", "url(https://evil/x)", "#ff0000"];
+  const card = fleet.bars({ items: colors.map((color, i) => ({ label: String(i), value: i + 1, color })) });
+  const svg = card.children.find((c) => c.tagName === "svg");
+  const got = svg.children.filter((c) => c.tagName === "g").map((g) => g.children[1].style.props["--c"] || null);
+  const want = [...fleet.COLORS, "#888888", "#aaa", null, null];
+  if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error("bar colors: " + JSON.stringify(got));
+""")
 
 
 if __name__ == "__main__":

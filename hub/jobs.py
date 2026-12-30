@@ -128,6 +128,8 @@ def task_job(agent, a, follows, parent, step, case_id):
         first = named_task(agent, job)          # a narrowed pair's task is no job to join, as an id of no task
         if not first:
             raise ToolError(f"There is no task {tref(job)} whose job this task could join.")
+        if space_wake_held(first):
+            raise ToolError(space_wake_refusal(job))
         # The ask of the job's own task is no second piece of work: the manager may name both, as its rules for an
         # ask and for a job each ask.
         if case_id or (own_ask and ask_message(agent, a["ask"])["request_id"] != first["ask"]):
@@ -724,11 +726,20 @@ def create_task_repo_refs(agent, a, f):
 def admit_task(requester, f, trigger_id=None, trigger_run=None):
     """A new task, its first attempt and its start event, as plain statements inside the caller's transaction().
     Returns the task ID. Details that begin with an opening of start_task's are refused (ToolError) for every task that
-    start_task did not open (chat_opening_refusal), whatever route gives them."""
+    start_task did not open (chat_opening_refusal), whatever route gives them, and so is a task that goes on with work
+    of a wake of a newer release, or is a part of it (space_wake_over)."""
     in_transaction("admit_task")
     wrong = chat_opening_refusal(f["details"]) if f.get("label") != "owner" else None    # only start_task's own
     if wrong:
         raise ToolError(wrong)
+    if f.get("label") == "owner" and space_wake_over((f["follows"],)):
+        f = {**f, "follows": None}      # start_task: the owner's own message opens its work, which then follows none
+    for above in (f["follows"], f.get("project_before"), f["parent"]):
+        if space_wake_over((above,)):           # the hub would never start it (space_wake_held)
+            raise ToolError(space_wake_refusal(above))
+    # a job that the hub itself names (task_job, answer_admit_rows): the task is one without it. A caller's own word for
+    # one is refused in task_job
+    job = None if space_wake_over((f.get("job"),)) else f.get("job")
     generation = DB.execute("SELECT v FROM kv WHERE k='db_id'").fetchone()
     t0 = now()
     label, closed = task_birth_label(f)         # b5-privacy.md, R1: who may read its rows, from its birth
@@ -741,7 +752,7 @@ def admit_task(requester, f, trigger_id=None, trigger_run=None):
                      (unused_id("tasks"), f["title"], f["details"], f["done_when"], f["needs"], f["goal"], f["goal_id"],
                       f["parent"], f.get("step"), f["owner"], requester, "submitted", f["follows"], t0, t0,
                       f["case_id"], trigger_id, trigger_run, f.get("why"), f.get("responsibility"),
-                      f.get("duty_case"), f.get("ask"), f.get("job"), f.get("job_name"),
+                      f.get("duty_case"), f.get("ask"), job, f.get("job_name"),
                       1 if f.get("peer") else None, f.get("source_conversation"))).lastrowid
     DB.execute("INSERT INTO task_labels(task,label,closed) VALUES(?,?,?)", (tid, label, closed))
     for ref in f.get("repo_refs") or ():   # section 3.1: only admit_task writes direction 'in', checked by its caller
@@ -931,6 +942,210 @@ def t_cancel_task(agent, a):
     cancel_subtasks(tid, reason)
     left = case_left_open(case_id=t["duty_case"]) if t["duty_case"] else None
     return f"{tref(tid)} is canceled." + (" " + case_left_open_text(left) if left else "")
+
+
+# ---- the wakes of a later release (Spaces, slice 0)
+#
+# A later release starts tasks by itself when a row of an artifact changes: tasks.task_kind is SPACE_WAKE. This release
+# cannot check what may start one, so after a rollback to it none of them runs on, nor any work that came from one: its
+# parts at any depth, the tasks that follow one of these, take one over or join its job, and the ones that answer its
+# question (space_wake_links_sql), which have no task_kind of their own. The start of the hub ends the credentials
+# of their sessions and cancels each one that is open, before its timers and its server run (main). And space_wake_held
+# refuses each of them at every place that lets a session work (session_allowed, fence), starts one (helper_session,
+# Handler.events) or brings a task back (attempt_rows, hold_resume_status, liveness), so that a cancel that failed runs
+# nothing either. The release that starts them turns the constant off in its own code.
+CANCEL_SPACE_WAKES_ON_BOOT = True
+SPACE_WAKE = "space_wake"
+# the events that start work of a task or bring it on; its stop, its control and its other ends still go out
+SPACE_WAKE_EVENTS = ("task", "say", "signin", "handover", "create", "capture", "request")
+SPACE_WAKE_STOP = ("STOP: this task came from a wake of a newer release of Founderizer, which this one does not run. "
+                   "Do not report, deliver, or continue work.")
+SPACE_WAKE_REASON = "this release of the hub runs no wake of a newer one, and no work that came from one."
+
+
+def space_wake_refusal(tid):
+    """The words for new work, or a new session, of task `tid` that space_wake_held holds back."""
+    return (f"{tref(tid)} came from a wake of a newer release of Founderizer, whose work this one does not go on with. "
+            f"Give the work as a new task that names no such task in follows, parent or job.")
+
+
+def space_wakes_any():
+    """True when the records hold a wake of a newer release, by one look into tasks_kind_open: a hub with none asks no
+    more than this. Records without the column, which a refused step of the start did not add, hold none."""
+    try:
+        return CANCEL_SPACE_WAKES_ON_BOOT and db_read_one(
+            "SELECT 1 FROM tasks WHERE task_kind IS NOT NULL AND task_kind='space_wake' LIMIT 1") is not None
+    except sqlite3.OperationalError as e:
+        if "no such column" not in str(e):
+            raise
+        return False
+
+
+def space_wake_links_sql(task):
+    """The tasks that row `task` came from, for an IN: the one that it is a part of, the one whose job it joined, the
+    one that it follows, or takes over as a redacted handoff, which names it beside its row (project_before_sql), and,
+    for the answer task of a person's question (ANSWER_KEY), the one that asks."""
+    return (f"{task}.parent, {task}.job, {project_before_sql(task)}, (SELECT asked.task FROM kv JOIN questions asked "
+            f"ON asked.id=CAST(kv.v AS INTEGER) WHERE kv.k='{ANSWER_KEY}' || {task}.id)")
+
+
+def space_wake_over(ids):
+    """True when one of the tasks `ids` (None: no task) is a wake or came from one, whatever the state of the tasks
+    between (space_wake_links_sql). Each task on the way is read once, by its id."""
+    ids = [tid for tid in ids if tid is not None]
+    if not ids or not space_wakes_any():
+        return False
+    return db_read_one(
+        f"WITH RECURSIVE above(id) AS (SELECT id FROM tasks WHERE id IN ({','.join('?' * len(ids))}) UNION SELECT a.id "
+        f"FROM above JOIN tasks t ON t.id=above.id JOIN tasks a ON a.id IN ({space_wake_links_sql('t')})) SELECT "
+        f"1 FROM above CROSS JOIN tasks t ON t.id=above.id WHERE t.task_kind='space_wake' LIMIT 1", ids) is not None
+
+
+def space_wake_held(t):
+    """True when task row `t` (or None) is a wake or came from one (space_wake_over): this release runs no session of
+    it."""
+    return t is not None and space_wake_over((t["id"],))
+
+
+def space_wake_below_sql():
+    """Every wake, and every task that came from one (space_wake_over), as `below`, for the statement that comes after
+    it. The links of all tasks are read once: DISTINCT keeps SQLite from reading them again for each task of `below`."""
+    return ("WITH RECURSIVE links(id, above) AS (SELECT DISTINCT t.id, a.id FROM tasks t CROSS JOIN tasks a ON a.id IN "
+            f"({space_wake_links_sql('t')})), below(id) AS (SELECT id FROM tasks WHERE task_kind IS NOT NULL AND "
+            "task_kind='space_wake' UNION SELECT l.id FROM below b CROSS JOIN links l ON l.above=b.id)")
+
+
+def space_wake_agent_open(agent):
+    """True while a session of a wake, or of work that came from one, can still run on the machine of `agent`: a
+    renewal gives a new GitHub token to every live window of the agent, so until then it gives none
+    (helper_integrations). Such a session can run from before the end of its task, or from before this start for a task
+    whose cancel failed, until a window list that the helper took SESSION_LIST_MARGIN after that lacks its window. But
+    no longer than SESSION_END_GRACE, as the credential of an ended session (sessions_over): a window that never closes
+    must not take the repositories from the agent's other sessions for ever. So only the agent's tasks of that time are
+    asked where they came from (space_wake_over): the records keep an old wake for ever, and each renewal asks here."""
+    if not space_wakes_any():
+        return False
+    row = db_read_one("SELECT alive, alive_ts FROM agents WHERE name=?", (agent,))
+    listed_at, windows = (row["alive_ts"] or 0, (row["alive"] or "").split(",")) if row else (0, [])
+    after = now() - SESSION_END_GRACE
+    since = {t["id"]: t["delivered"] for t in db_read("SELECT id, delivered FROM tasks WHERE delivered>=? AND +owner=?",
+                                                      (after, agent))}
+    if STARTED >= after:
+        since.update((t["id"], STARTED) for t in db_read(f"SELECT id FROM tasks WHERE owner=? AND {OPEN_TASK}",
+                                                         (agent,)))
+    return space_wake_over([tid for tid, at in since.items()
+                            if listed_at < at + SESSION_LIST_MARGIN or tref(tid) in windows])
+
+
+def space_wake_events_left(rows):
+    """`rows` of events without those that would start or bring on the work of a task that this release does not run
+    (SPACE_WAKE_EVENTS, space_wake_over)."""
+    named = {r["task"] for r in rows if r["task"] and r["kind"] in SPACE_WAKE_EVENTS}
+    if not named or not space_wakes_any():
+        return rows
+    held = {tid for tid in named if space_wake_over((tid,))}
+    return [r for r in rows if not (r["task"] in held and r["kind"] in SPACE_WAKE_EVENTS)]
+
+
+def space_wake_sessions_end():
+    """The credentials of each task session of a wake, and of the work that came from one, end now, whatever the state
+    of its task: the cancel of a task leaves them good until its window is gone (sessions_over), and a session from
+    before the rollback wrote on with one."""
+    t0 = now()
+    held = [r["sha256"] for r in q("SELECT c.sha256, t.* FROM session_credentials c JOIN tasks t ON t.id=c.task WHERE "
+                                   "c.kind='task' AND c.revoked IS NULL") if space_wake_held(r)]
+    with transaction():
+        for sha256 in held:
+            DB.execute("UPDATE session_credentials SET revoked=? WHERE sha256=? AND revoked IS NULL", (t0, sha256))
+
+
+def space_wakes_cancel():
+    """At the hub's start (main), before a timer or a request can start work: first the credentials of these sessions
+    end (space_wake_sessions_end). Then each open task of kind SPACE_WAKE, in any state that is not in TERMINAL, ends as
+    a requester's cancel ends a task (t_cancel_task), with its open subtasks, and so does the other open work that came
+    from a wake (space_wake_below_sql), whose requester reads it, because the hub would never start it. It needs no
+    machine: a session that still runs gets its stop with the tick (stop_finished_sessions). Each one is a transaction
+    of its own, so a task that cannot be canceled stops neither the others nor the start; it stays open whole, with the
+    work under it, space_wake_held keeps them from their machines, their sessions get their stop here
+    (space_wakes_stop), and the next start tries again. Then the rows of page_wake_runs, where the later release left
+    that table (space_wake_runs_cancel). Returns the ids of the tasks that it canceled by themselves."""
+    if not CANCEL_SPACE_WAKES_ON_BOOT:
+        return []
+    if not space_wakes_any():           # asked once: a hub with none reads no session and no task for them
+        space_wake_runs_cancel()
+        return []
+    try:
+        space_wake_sessions_end()
+    except Exception:           # session_allowed refuses each of them too
+        print_fault()
+    ended, stuck, reason = [], {}, SPACE_WAKE_REASON
+    # the wakes first
+    for t in q(f"{space_wake_below_sql()} SELECT *, json_array({space_wake_links_sql('tasks')}) AS came_from FROM "
+               f"tasks WHERE id IN (SELECT id FROM below) AND {OPEN_TASK} ORDER BY task_kind IS NOT 'space_wake', id"):
+        if not stuck.keys().isdisjoint(json.loads(t["came_from"])):
+            stuck[t["id"]] = t
+            continue
+        try:
+            with transaction():
+                if not q1(f"SELECT 1 FROM tasks WHERE id=? AND {OPEN_TASK}", (t["id"],)):
+                    continue                # it ended with a task above it
+                stop_for_cancel(t)
+                q("UPDATE tasks SET state='canceled', outcome='canceled', what=?, delivered=?, waiting_on=NULL "
+                  "WHERE id=?", (f"Canceled: {reason}", now(), t["id"]))
+                unfile_notices(t["id"])
+                end_waits(t["id"])
+                emit(t["owner"], "say", f"[hub] {tref(t['id'])} was canceled: {reason} Stop working on it now.",
+                     task=t["id"])
+                if t["task_kind"] != SPACE_WAKE and t["requester"] in agents() and t["requester"] != t["owner"]:
+                    emit(t["requester"], "say", f"[hub] {tref(t['id'])}, which you gave {t['owner']}, was canceled: "
+                                                f"{reason}", task=t["id"], extra=QUIET_SAY)
+                cancel_subtasks(t["id"], reason)
+            ended.append(t["id"])
+        except Exception:
+            stuck[t["id"]] = t
+            print_fault()
+    space_wakes_stop(stuck.values())
+    space_wake_runs_cancel()
+    if ended:
+        log("hub", f"canceled at the start: {', '.join(tref(tid) for tid in ended)}, which came from the wakes of a "
+                   f"newer release")
+    return ended
+
+
+def space_wakes_stop(tasks):
+    """The stop of the session of each of `tasks`, open ones that space_wakes_cancel could not cancel: the tick gives it
+    to ended tasks alone (stop_finished_sessions), and until its window closes such a session has its machine and its
+    GitHub token."""
+    for t in tasks:
+        try:
+            emit(t["owner"], "stop", f"close the session of {tref(t['id'])}", task=t["id"],
+                 extra={"generation": kv_get("db_id"), "needs": t["needs"], "canceled": True,
+                        **({"browser_step": True} if browser_step(t["id"]) else {})})
+        except Exception:
+            print_fault()
+
+
+# The states of a run of a wake that is not over, one by one: a later release can add another one, whose meaning this
+# release does not know.
+SPACE_WAKE_RUNS_OPEN = "('queued','delivered')"
+
+
+def space_wake_runs_cancel():
+    """The later release's own record of each wake, page_wake_runs, where its table is in the records: an open run of a
+    wake that is canceled, and one that has no task yet, get that release's word for it, 'cancelled' (its CHECK writes
+    it with two l; the state of a task has one). The table is not this release's, so it gets no index and no other
+    change here; one that is missing, or that takes no such row, is no fault and stops nothing. The runs with no task
+    have a statement of their own: records without the column of the kind hold no wake, but they can hold such runs."""
+    ends = f"UPDATE page_wake_runs SET status='cancelled' WHERE status IN {SPACE_WAKE_RUNS_OPEN} AND "
+    try:
+        if not q1("SELECT 1 FROM sqlite_master WHERE type='table' AND name='page_wake_runs'"):
+            return
+        q(ends + "task IS NULL")
+        if space_wakes_any():
+            q(ends + "task IN (SELECT id FROM tasks WHERE task_kind IS NOT NULL AND task_kind='space_wake' AND "
+                     "state='canceled')")
+    except sqlite3.Error:
+        print_fault()
 
 
 def end_holds(task_id):
@@ -1698,19 +1913,22 @@ def answer_place_rows(qid, t0, refused=None):
     """Inside the caller's transaction: marked question Q-<qid> goes to the agent that holds it now (its requester):
     an answer task there, whose holder hears one typed line (a peer none), a hold while its runtime has no locked form
     ("held"), or, where it cannot hold one, up one level at once, and no_line at the manager. refused: a holder whose
-    helper refused its start, which cannot hold it whatever it reports. Returns "ok", "held" or "no_line"."""
+    helper refused its start, which cannot hold it whatever it reports. The question of a task that came from a wake of
+    a newer release (space_wake_held) waits too, with no task: an answer to it is work of that wake. Returns "ok",
+    "held" or "no_line"."""
     in_transaction("answer_place_rows")
     passed = []
     while True:
         qu = read_row("SELECT * FROM questions WHERE id=?", (qid,))
         t = read_row("SELECT * FROM tasks WHERE id=?", (qu["task"],))
         holder = qu["requester"]
-        state = answer_holder_state(holder) if holder and holder != refused else "cannot"
+        state = "held" if space_wake_held(t) else \
+            answer_holder_state(holder) if holder and holder != refused else "cannot"
         if state == "ok":
             answer_admit_rows(qu, t, t0, line=not answer_peer(qu))
             return "ok"
         if state == "held":
-            DB.execute("UPDATE questions SET answer_task=0 WHERE id=?", (qid,))
+            DB.execute("UPDATE questions SET answer_task=0 WHERE id=? AND answer_task IS NOT 0", (qid,))
             return "held"
         up = answer_next(holder, t) if holder else None
         if not up or up in passed or up == holder:
@@ -1966,13 +2184,14 @@ def answer_owes(card):
 def answer_again(t, why, t0):
     """The session of answer task row `t`'s attempt does not go on by itself (`why`, for the log), and no agent may act
     on it: one new attempt, counted as a lost session is (session_lost), then answer_lost. Nothing once another report
-    ended that attempt, while the owner holds the task, as their Resume goes on with it, or while its card is open and
-    the session owes no reply there (answer_owes). Returns what it did."""
+    ended that attempt, while the owner holds the task, as their Resume goes on with it, while its card is open and the
+    session owes no reply there (answer_owes), or for a wake of a newer release (space_wake_held). Returns what it
+    did."""
     with LOCK:
         seen, t = t["attempt"], q1("SELECT * FROM tasks WHERE id=?", (t["id"],))
         card = answer_card(answer_question_of(t["id"]))
         if t["attempt"] != seen or t["state"] in TERMINAL or active_hold(t["id"]) or \
-                (card is not None and not answer_owes(card)):
+                (card is not None and not answer_owes(card)) or space_wake_held(t):
             return "answer"
         if t["restarts"] + 1 >= LOST_IN_A_ROW:
             answer_lost(t, t0)

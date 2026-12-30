@@ -371,6 +371,7 @@ AGENT_COLUMNS = (
     ("pages", "keeper"),                    # artifacts stage 1: the agent that keeps an artifact
     ("page_shares", "agent"),               # artifacts stage 1: an agent granted read/write access to an artifact
     ("page_keeper_bytes", "agent"),         # artifacts stage 1: the bytes of the artifacts that the agent keeps
+    ("page_lanes", "writer_agent"),         # Spaces, slice 0: the one agent that writes a list of an artifact
     ("company_layout", "agent"),            # Living Company canvas: persisted (x, y) node coordinates
     ("repo_writers", "agent"),              # B-374: who ever held write or deploy on a repository, under the new name
     ("owner_knowledge_shares", "anchor"),   # Wave 2B: manager/lead anchor sharing an owner knowledge file to its subtree
@@ -502,8 +503,10 @@ def rename_rows(old, new, t0, key_moves=False):
         DB.execute("UPDATE agent_keys SET agent=? WHERE agent=?", (new, old))
     else:
         DB.execute("DELETE FROM agent_keys WHERE agent=?", (old,))
+    made = tables_made()            # a table that a refused step of the start did not make has no record of an agent
     for table, column in AGENT_COLUMNS:
-        DB.execute(f"UPDATE {table} SET {column}=? WHERE {column}=?", (new, old))
+        if table in made:
+            DB.execute(f"UPDATE {table} SET {column}=? WHERE {column}=?", (new, old))
     DB.execute("INSERT INTO kv(k,v) VALUES(?,'1') ON CONFLICT(k) DO UPDATE SET v=CAST(v+1 AS TEXT)", (AGENTS_RENAMED,))
     # A saved check names the agent that answers for its code (wakeups.code_grant), and a check from before plan P4
     # the agent that runs it. Under the old name, the hub paused every check of the agent as another agent's code.
@@ -1290,6 +1293,8 @@ AGENT_REMOVAL = {
     # artifacts stage 1 (H9): a deleted agent's artifacts move to the agent above it, else to the manager, else they
     # end under its spent name (pages_move_keeper), with their total of bytes; its share grants are deleted
     ("pages", "keeper"): "move", ("page_shares", "agent"): "delete", ("page_keeper_bytes", "agent"): "move",
+    # Spaces, slice 0: its lanes go, and each slot_id stays taken (page_lanes_drop, in remove_rows before the loop)
+    ("page_lanes", "writer_agent"): "delete",
     # Living Company canvas: remove persisted node coordinates when an agent is removed
     ("company_layout", "agent"): "delete",
     # Wave 2B: removing an anchor agent deletes its knowledge-inheritance share rows (never widening access)
@@ -1423,11 +1428,16 @@ def remove_rows(agent, t0, machine=None, above=None):
     # artifacts stage 1 (H9): the deleted agent's artifacts go to the agent above it, else to the manager, else they
     # end under its spent name (pages_move_keeper)
     pages_move_keeper(agent, above or (agents().get(agent) or {}).get("reports_to"), t0)
+    # Spaces, slice 0: its lanes on every artifact, with the tombstones of their slots, before the loop below
+    made = tables_made()            # as in rename_rows
+    if "page_lanes" in made:
+        page_lanes_drop("writer_agent=?", (agent,), t0)
     # and its backlog items the same way, never refused (spec A-204 4.3)
     backlog_move_keeper(agent, above or (agents().get(agent) or {}).get("reports_to"), t0)
     standing_left_rows(agent, t0)           # the team items of others that name it
     for table, column in REMOVED_OWN:
-        DB.execute(f"DELETE FROM {table} WHERE {column}=?", (agent,))
+        if table in made:
+            DB.execute(f"DELETE FROM {table} WHERE {column}=?", (agent,))
     readiness_history_agents(agent)         # G-19: its replaced readiness reads go with its reads (REMOVED_OWN)
     history_streams_back()
     keys = [prefix + agent for prefix in AGENT_KV]

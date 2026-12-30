@@ -3823,6 +3823,7 @@ def call_tool(agent, name, args, context=None):
                     text = fn(agent, args)
                 else:
                     tool_reads_ahead(name, args)        # its git reads, before LOCK
+                    page_blueprints_ahead(agent, args)      # and the signature of a locked artifact that it names
                     CALL.folder = grant_folder_ahead(args) if name == "grant_access" else None    # Google, before LOCK
                     CALL.mcp = manager_mcp_ahead(args) if name == "add_mcp_server" else None      # its server too
                     CALL.store = store_request_ahead(agent, args) if name == "request_secret" else None     # the door

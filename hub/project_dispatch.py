@@ -326,6 +326,9 @@ def project_redacted(route, a, follows):
         raise ToolError(f"{route['owner']} maintains {req['fault']} but may not take the original work "
                         f"({route['redacted']}): give a redacted diagnostic in diagnostic (what failed, where and "
                         f"when, with no customer data and not the original action); details stay with you.")
+    joined = project_job_origin(a)[1]
+    if space_wake_over((joined,)):      # asked before the job goes: task_job, which refuses it, does not see it then
+        raise ToolError(space_wake_refusal(joined))
     kept = dict({k: v for k, v in a.items() if k in PROJECT_FAULT_KEEPS}, done_when=req["done_when"])
     return dict(kept, title=f"Fix a fault in {req['fault']}"[:TITLE_CHARS],
                 follows=a.get("follows") if follows else None,

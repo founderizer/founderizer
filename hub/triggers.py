@@ -3911,7 +3911,7 @@ def reminder_sweep(t0):
         if r["goal"] and not q1("SELECT 1 FROM goals WHERE id=? AND state IN ('active','paused')", (r["goal"],)):
             q("UPDATE reminders SET done=1 WHERE id=?", (r["id"],))     # the goal closed; nothing to look at again
             continue
-        if t and (active_hold(t["id"]) or task_limit(t) or os_user_held(t["owner"])):
+        if t and (active_hold(t["id"]) or task_limit(t) or os_user_held(t["owner"]) or space_wake_held(t)):
             continue            # held work and work that a usage limit holds wait; the reminder waits with them
         note = (f"Reminder R-{r['id']}: {r['note']}"
                 + (f" -- carry on with {tref(t['id'])} now. First check what was already done (rule 9): never "
