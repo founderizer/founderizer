@@ -7,7 +7,8 @@ Setting up
   fleet.py connect <agent>     point this machine's CLI at the team tools
   fleet.py check <agent>       is this machine ready?
   fleet.py verify [--json] [--no-selftest]
-                               is this machine of the fleet healthy? (PRODUCT.md 4.1)
+                               is this machine of the fleet healthy? (PRODUCT.md 4.1) With --no-selftest it answers
+                               as for a release run: a cloud hub's shut door is then a warning, not a fault
 
 Running
   fleet.py run <agent>         the stand-in helper: one session per task, hub messages typed in,

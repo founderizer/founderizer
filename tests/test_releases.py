@@ -54,6 +54,7 @@ import hub
 import refusal_words
 import releases
 import teamspack
+import verify
 from test_ui_api import OwnerAPI
 from leftovers import ROOT
 
@@ -1388,6 +1389,59 @@ class Updates(Repositories):
                               {"check": "services", "state": "ok", "says": "all active", "fix": None}])
         answer = self.update(self.publish(self.code(2)), run=self.runner(verify=(1, waiting, "")))
         self.assertEqual(answer["state"], releases.DONE, answer["says"])
+
+    def cloud_hub_says(self, door, held, skip=verify.WITHOUT, **addresses):
+        """What `fleet.py verify --no-selftest --json` answers on a cloud hub about its network: `held` is the address
+        that the server has, `door` the state of the unit for the owner's devices, `addresses` what team.json says."""
+        settings = self.root / "hub.json"
+        settings.write_text(json.dumps({"v": 1, "cloud_mode": True, "hub_private_ip": "10.77.0.2",
+                                        "private_cidr": "10.77.0.0/24"}))
+        team = {"hub": {"machine": "hub", "port": 8765}, "agents": {},
+                "addresses": {"hub": "10.77.0.2", "owner": verify.CLOUD_OWNER} | addresses}
+
+        def run(argv, timeout=20):
+            if argv[:2] == ["systemctl", "is-active"]:
+                return (0 if door == "active" else 3), door + "\n", ""
+            return 0, f"3: enp7s0    inet {held}/32 scope global\n", ""
+        with patch.object(verify, "CHECKS", ("tailnet",)):
+            found = verify.checks(str(self.root), team, "http://10.77.0.2:8765", skip=skip, run=run, platform="linux",
+                                  home=str(self.root), me=("fleet", 1001), passwd=lambda user: None,
+                                  cloud_files=(str(settings),))
+        return (1 if verify.failed(found) else 0), json.dumps(found), ""
+
+    def test_a_cloud_hub_at_the_address_of_another_server_takes_no_release(self):
+        """Bug: team.json gives the hub another address, and this server's address to a server that nothing runs on. The
+        check then took the hub for that server, so the wrong address held no release, and with the door shut as well
+        the release was taken with a warning. (Hugo's case, 27 December 2026.)"""
+        for n, door in enumerate(("active", "failed"), 2):
+            with self.subTest(door=door):
+                elsewhere = self.update(self.publish(self.code(n)), run=self.runner(verify=self.cloud_hub_says(
+                    door, "10.77.0.2", hub="10.77.0.9", spare="10.77.0.2")))
+                self.assertEqual((elsewhere["state"], elsewhere["step"]), (releases.ROLLED_BACK, "verify"))
+                self.unchanged(elsewhere)
+
+    def test_a_cloud_hub_whose_door_is_shut_takes_the_release_that_can_open_it(self):
+        """Bug: a cloud hub's health check fails while the door for the owner's devices is not running, and it runs
+        before a release is taken. Root's maintenance takes the door's program from the release of the hub, and a cloud
+        hub has no SSH for a repair by hand. So a door that no start brings back stays shut for ever: the release with
+        the repair is refused because of the door. The same check still holds a release for a wrong address."""
+        said, released = self.cloud_hub_says, self.publish(self.code(2))
+        self.assertEqual([said(door, "10.77.0.2", skip=())[0] for door in ("active", "failed")], [0, 1])
+        for door in ("active", "failed"):               # a wrong address holds it, also when the door is shut as well
+            with self.subTest(door=door):
+                elsewhere = self.update(released, run=self.runner(verify=said(door, "10.77.0.9")))
+                self.assertEqual((elsewhere["state"], elsewhere["step"]), (releases.ROLLED_BACK, "verify"))
+                self.unchanged(elsewhere)
+        shut = self.runner(verify=said("failed", "10.77.0.2"))
+        taken = self.update(released, run=shut)
+        self.assertEqual(taken["state"], releases.DONE, taken["says"])
+        # The door is still shut after it. The hub stays at this release, and the next one is not held either.
+        runs = self.ref(hub.CONFIG_BRANCH)
+        again = self.update(released, run=shut)
+        self.assertEqual((again["state"], again["step"], self.ref(hub.CONFIG_BRANCH), self.ref("HEAD", self.kit)),
+                         (releases.KEPT, "already", runs, runs))
+        later = self.update(self.publish(self.code(3)), run=shut)
+        self.assertEqual(later["state"], releases.DONE, later["says"])
 
     def test_a_verify_that_answers_nothing_readable_leaves_the_fleet_where_it_was(self):
         answer = self.update(self.publish(self.code(2)), run=self.runner(verify=(0, "NOT READY", "")))

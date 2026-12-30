@@ -247,6 +247,7 @@ class Verify:
         self.kit, self.conf, self.hub = kit, team or {}, (hub or "").rstrip("/")
         self.run, self.fetch, self.which, self.usage, self.now = run, fetch, which, usage, now
         self.asking = None              # the id of the check being answered, for answer()
+        self.for_release = False        # a release run asks, before it takes a release: see all() and cloud_network()
         self.platform, self.ufw_conf, self.selftest_wait = platform, ufw_conf, selftest_wait
         self.passwd, self.linger_file = passwd, linger_file
         self.me, self.my_uid = me if me else _me()      # the user running this check, and its uid
@@ -260,6 +261,8 @@ class Verify:
         self.named = self.machine_of(self.agent)            # the machine team.json gives that agent
         self.machine = self.named or self.machine_here()    # which machine of team.json this is, or None
         self.is_hub = self.machine == self.hub_machine() if self.machine else self.hub_service_here()
+        if self.cloud and self.cloud["kind"] == "hub":
+            self.is_hub = True          # its own settings say so, whichever names team.json gives its address
         # A manager with no server yet names the hub's machine and runs nowhere (hub.unplaced): not an agent here.
         here = [(name, conf) for name, conf in sorted((self.conf.get("agents") or {}).items())
                 if self.machine and conf.get("machine") == self.machine and conf.get("placed") is not False]
@@ -467,9 +470,11 @@ class Verify:
 
     def cloud_network(self):
         """The `tailnet` check of a Founderizer Cloud server: this server holds the private address that its settings
-        name, team.json gives that address to this server, and the other end answers over the private network: on
-        the hub its gate for the owner's devices (port 443), on a worker the hub's own port at the hub's private
-        address."""
+        name, team.json gives that address to this server (on the hub: to the hub's own machine), and the other end
+        answers over the private network: on the hub its gate for the owner's devices (port 443), on a worker the hub's
+        own port at the hub's private address. A gate that does not run is a fault, but holds no release: root's
+        maintenance takes the gate's program from the hub's release, and a cloud hub has no SSH, so a release is the
+        way that its repair comes in."""
         _code, out, _err = self.run(["ip", "-4", "-o", "addr", "show"])
         held = re.findall(r"\binet\s+([0-9.]+)/", out or "")
         if self.address not in held:
@@ -482,9 +487,14 @@ class Verify:
         if not self.machine:
             return self.answer(FAIL, f"The hub has no server at {self.address}, this server's address.", ADDRESS_FIX)
         if self.cloud["kind"] == "hub":
+            want = self.addresses.get(self.hub_machine())
+            if want != self.address:        # team.json gives this address to another server: every call would fail
+                return self.answer(FAIL, f"This server is {self.address}, but the hub expects "
+                                         f"{want or 'another address'} and refuses its calls.", ADDRESS_FIX)
             _code, state, _err = self.run(["systemctl", "is-active", CLOUD_GATE])
             if (state or "").strip() != "active":
-                return self.answer(FAIL, "The hub's door for your devices is not running, so no device reaches it.",
+                return self.answer(WARN if self.for_release else FAIL,
+                                   "The hub's door for your devices is not running, so no device reaches it.",
                                    "Start it again on this server.", f"sudo systemctl restart {CLOUD_GATE}")
             return self.answer(OK, f"{self.address} is up on the private network, it is {self.machine}'s address, "
                                    f"and the door for your devices is open.")
@@ -1003,7 +1013,9 @@ class Verify:
 
     def all(self, skip=()):
         """The array of PRODUCT.md 4.1 for this machine, in the order of CHECKS and without what does not apply.
-        `skip` names checks that the caller has just made itself (WITHOUT), which are then absent too."""
+        `skip` names checks that the caller has just made itself (WITHOUT), which are then absent too. A release run
+        gives one, so it also says that the answer decides whether a release is taken (WITHOUT, its second meaning)."""
+        self.for_release = bool(skip)
         return [found for found in (self.one(name) for name in CHECKS if name not in skip) if found is not None]
 
 
@@ -1013,6 +1025,9 @@ class Verify:
 # (14 November 2026: "clicked on Update fleet, seems stuck, not a great ux"). **`fleet.py verify --no-selftest` stays**
 # (PRODUCT.md 4.1): every hub since then passes it to the fleet.py of the release it takes, and a release without it
 # would end every update at verify.
+# **It has a second meaning on a cloud hub:** the answer decides whether a release is taken, so a door for the owner's
+# devices that does not run is a warning and no fault, and the exit status is 0 (Verify.cloud_network). Whoever types
+# the option by hand there reads the same. Without it a shut door is a fault.
 WITHOUT = ("selftest",)
 
 
