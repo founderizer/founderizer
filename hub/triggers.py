@@ -3444,7 +3444,7 @@ def handled_notice(name, ids):
 # **Do not switch the manager's program while the hub is back on a release from before this one**: that hub does not
 # know the open reads, so it gives at most what its helper's lists name, and the rest waits until the hub is new again.
 READ_IDS = "read_ids"           # the helper reports the ids of the finished reads (lifecycle.FEATURES)
-READ_MOST = 200                 # messages in one read of such a helper's manager,
+READ_MOST = 200                 # messages in one read of such a helper's manager, an owner chat or a task session,
 READ_BYTES = 30000              # and bytes of its whole answer: Codex cuts the middle out of about 40,000
 
 

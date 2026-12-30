@@ -1817,7 +1817,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                              "alive_unknown" in query and r["kind"] == "say"):
                         if t["id"] not in untaken:
                             untaken[t["id"]] = line_untaken(t)
-                        if r["created"] <= untaken[t["id"]]:
+                        if told_from(r["created"], extra) <= untaken[t["id"]]:
                             continue    # its window took neither line of these: a new helper or the end of a release
                                         # run types them no third time (line_untaken). Only while its window stands,
                                         # or, for a message, while tmux did not say: a start whose window is gone comes,
@@ -2061,8 +2061,10 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                             # plan C6: the helper started this attempt once; only the hub starts it again
                             **({"started": True} if r["kind"] == "task" and r["helper_ack"] else {}),
                             # the proof of a chat message's delivery, its session's read: an owner's message comes
-                            # until its reply, and its helper counts only one that is not read (Helper.chat_proof)
-                            **({"read": r["read_at"] is not None} if r["kind"] == "chat" else {}),
+                            # until its reply, and its helper counts only one that is not read (Helper.chat_proof).
+                            # None: a read said that this one waits, and had no place for it (t_read_messages, `held`)
+                            **({"read": True if r["read_at"] is not None else None if
+                                "held" in event_extra(r) else False} if r["kind"] == "chat" else {}),
                             # AUTONOMY.md P2: a message filed under a conversation task signals that conversation,
                             # and one of an answer task that task's own window, also at the manager (B5's way up)
                             **({"window": windows[r["task"]]} if r["kind"] == "say" and r["task"] in windows else {})}

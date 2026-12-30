@@ -11447,6 +11447,9 @@ class Helper:
         self.ready_base = {}      # {window: that count at its start}: its first line waits for a new listing
         self.idle_at = {}         # {window: the last screen reading that agreed on its idle input line}
         self.wanted = {}          # {window: ids of this poll's events that want a signal} (handle_events)
+        self.chat_read = frozenset()    # the owner chat's messages of this poll that its session read (handle_events)
+        self.chat_told = {"wid": "", "ids": {}}     # {its message: the lines typed since all of them are read} (signal)
+        self.chat_behind = {}     # {its message with no place in a read: that read's time, when seen} (chat_unread)
         self.typed_at = {}        # {window: when its last signal was typed}, a model call of its session (restart_fresh)
         self.chat_wait = {}       # the count on the proof of the owner chat's oldest unread message (chat_proof)
         self.started_as = {}      # {window: the @fleet_attempt that this helper started it with} (window_attempt)
@@ -14616,6 +14619,15 @@ class Helper:
         earlier lines. A manager session that a message finds cold and long is not told
         at all: it starts again on a new conversation, and that one is told (restart_fresh).
 
+        **An owner chat's message waits for two things**, its read and its reply, and a read comes in pages
+        (hub.t_read_messages). So its line is taken when the session read one of the messages that it told, while
+        another is unread: the next line brings the next page. And the messages that it read and does not answer get
+        at most two lines once nothing is unread, whatever comes and goes beside them: each new message's reply took
+        the line, and the same old ones were then told again, for ever. When the session answers one that was told
+        as often as they were, it works on them, and they get their two lines again. A new window, a new helper and a
+        poll with no message of the chat begin the count again (chat_told). A hub from before the pages says of each
+        message whether it was read, so the same holds there.
+
         The memory of a line told twice is this process's own, and a new helper, or the end of a release run whose
         hold hid the window's messages, typed the same two lines again (20 November 2026). So the hub holds the
         messages of a task window that came up to its untaken report (hub.line_untaken), and a later one comes alone:
@@ -14631,13 +14643,20 @@ class Helper:
         wlock = getattr(self, "window_lock", None)
         with wlock if wlock is not None else contextlib.nullcontext():
             line = self.lines.get(window)
+            unread = ids - self.__dict__.get("chat_read", frozenset()) if window == "owner-chat" else ids
             if line and line["wid"] is None and line["ids"] is None:
                 line["wid"], line["ids"] = wid, ids     # the runner's own first line (Helper.start) told these messages
-        if line and (line["wid"] != wid or not line["ids"] <= ids):
+                line["unread"] = unread
+                self.chat_tell(window, wid, ids, unread)
+            spent = self.chat_spent(window, wid, ids, unread)
+        if line and (line["wid"] != wid or not line["ids"] <= ids or
+                     unread and not line.get("unread", frozenset()) <= unread):
             line = None             # a new window, or the session read what the line told: it took it
+        if spent and not line:
+            return                  # it read all of them, and it was told twice since that they wait for its replies
         if line and not self.idle_since(window, line["at"]):
             return                  # its last line is not taken yet, and the session has not been idle since
-        if line and line["retold"]:
+        if line and (line["retold"] or spent):
             if not line["reported"]:
                 # owner-contact plan B3: the manager's session starts fresh for it first, and the report says so; a
                 # session that moves now is not closed, and a later poll reports its line, unless it takes it first
@@ -14691,9 +14710,25 @@ class Helper:
             self.signalled[window] = now_m
             if got == "typed":
                 self.typed_at[window] = now_m
-                self.lines[window] = {"wid": wid, "ids": ids, "at": now_m, "retold": line is not None,
-                                      "reported": False, "text": text, "wall": wall}
+                self.lines[window] = {"wid": wid, "ids": ids, "unread": unread, "at": now_m,
+                                      "retold": line is not None, "reported": False, "text": text, "wall": wall}
+                self.chat_tell(window, wid, ids, unread)
         self.say(f"{window}: inbox signal {got}{' again' if line else ''}; only read_messages acknowledges delivery")
+
+    def chat_tell(self, window, wid, ids, unread):
+        """Under window_lock: a line for the messages `ids` went into the owner chat's window `wid`. It counts for them
+        when its session had read them all, so that it says only that they wait for its replies (signal)."""
+        if window == "owner-chat" and not unread:
+            told = self.__dict__.get("chat_told") or {}
+            before = told["ids"] if told.get("wid") == wid else {}
+            self.chat_told = {"wid": wid, "ids": {**before, **{i: before.get(i, 0) + 1 for i in ids}}}
+
+    def chat_spent(self, window, wid, ids, unread):
+        """Under window_lock: True when the owner chat's session in window `wid` read each message of `ids`, which wait
+        for its replies, and was told so twice (signal)."""
+        told = self.__dict__.get("chat_told") or {}
+        return bool(window == "owner-chat" and wid and told.get("wid") == wid and not unread and
+                    all(told["ids"].get(i, 0) >= 2 for i in ids))
 
     def fresh_untaken(self, target, ids):
         """Owner-contact plan B3 (6 November 2026): the manager's session left a line untaken that its helper told
@@ -14747,6 +14782,11 @@ class Helper:
         lists its tools ends the count while no message waits unread. A count with no message repairs only a chat
         window that runs: with none, keep_chat starts one, under its own guard.
 
+        **A read comes in pages** (hub.t_read_messages), and of a message that waits behind one the hub says neither
+        yes nor no: its session was told of it, and works on the page first. It counts as unread from the session's next
+        idle point on (chat_unread), so a long turn on one page is not closed for the messages behind it. A turn that
+        hangs after such a read counts when the next message comes, as one that hangs after it read everything.
+
         The count is the polls at which the oldest unread chat message is still unread. It asks for no cause and
         reads no screen, so a turn that runs counts too: an owner chat answers or opens a task, and a turn that
         outlasts the count while a message waits unread is a tool that hangs or a screen that shows a turn for ever.
@@ -14777,7 +14817,7 @@ class Helper:
         not act on is not given again (the hub tells an agent that waits for an answer, and a task's result stays in
         its task), as when a session ends in a turn for any other reason. The count is this helper's memory: a new
         helper starts it again, and types the line again."""
-        unread = sorted(ev["id"] for ev in events if ev.get("kind") == "chat" and ev.get("read") is False)
+        unread = self.chat_unread(events)
         first = unread[0] if unread else None
         if first is None and not self.chat_blind(chat):
             self.chat_wait = {}
@@ -14840,6 +14880,24 @@ class Helper:
                   "a new conversation with the hub's recap"))
         wait["stage"], wait["polls"] = wait["stage"] + 1, 0
 
+    def chat_unread(self, events):
+        """The ids of the poll's chat messages that count as unread, in their order (chat_proof): each that no read of
+        the session reached ("read" is false), and each that waits behind a page (null; the time of that read is its
+        `held`) once the session was idle after it."""
+        held, unread = {}, []
+        for ev in events:
+            if ev.get("kind") != "chat":
+                continue
+            if ev.get("read") is False:
+                unread.append(ev["id"])
+            elif "read" in ev and ev["read"] is None:
+                at, seen = (ev.get("extra") or {}).get("held"), self.__dict__.get("chat_behind", {}).get(ev["id"])
+                held[ev["id"]] = seen if seen and seen[0] == at else (at, time.monotonic())
+                if self.idle_since("owner-chat", held[ev["id"]][1]):
+                    unread.append(ev["id"])
+        self.chat_behind = held
+        return sorted(unread)
+
     def chat_blind(self, chat):
         """True when the poll says that this agent's owner chat should run now and that its newest session has not
         listed its tools (keep_chat: `warm` and `ready`), for an agent with a key, whose chat starts with a session
@@ -14865,6 +14923,13 @@ class Helper:
         with lock if lock is not None else contextlib.nullcontext():
             self.start_waits = {i: w for i, w in self.start_waits.items() if i in pending or i in inflight}
         self.wanted = {}
+        chat = {ev["id"]: ev.get("read") for ev in events if ev.get("kind") == "chat"}
+        self.chat_read = frozenset(i for i, read in chat.items() if read is True)
+        with lock if lock is not None else contextlib.nullcontext():
+            # an answer to a message of the owner chat begins the count of each other told no more often (signal)
+            told = self.__dict__.get("chat_told") or {"wid": "", "ids": {}}
+            gone = max((n for i, n in told["ids"].items() if i not in chat), default=0)
+            self.chat_told = dict(told, ids={i: n for i, n in told["ids"].items() if i in chat and n > gone})
         # the newest pending message of each conversation window: its start guard counts starts for it
         self.newest = {}
         for ev in events:

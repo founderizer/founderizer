@@ -658,20 +658,22 @@ def chat_late(name, t0):
     clock and from its own records, with no word of the helper's: on 13 November 2026 an owner's message stood under
     "Thinking" for seven minutes while its helper, which polled all the time, wrote "inbox signal gone" 190 times
     to its own log. The message is late CHAT_LATE seconds after it came with no read, and CHAT_LATE seconds after
-    its read with no reply; never while a usage limit holds the agent, when the apps say "Usage limit", and never
-    counted from before the last one ended. A reply is a report of the agent that names the message, which is what
-    the helper's poll gives the message for (Handler.events) and what read_messages gives it again for: a report
-    with no such name at or after it does not end the wait here, as it ends the apps' own line (chat_waits_since),
-    so a chat that said a first word and then opened no task is late too. A message whose press of Stop is over is
-    never late (owner feature chat_stop, STOP_OVER): nothing waits for its reply. While the interrupt waits, or after
-    one that did not take, the turn can hang, and the message can be late as any other."""
-    e = q1(f"SELECT e.id, e.read_at, u.created, u.request_id, {STOP_OVER} AS over FROM ui_requests u "
+    its read with no reply (a read that had no place for it counts as when it came, told_from); never while a usage
+    limit holds the agent, when the apps say "Usage limit", and never counted from before the last one ended. A reply
+    is a report of the agent that names the message, which is what the helper's poll gives the message for
+    (Handler.events) and what read_messages gives it again for: a report with no such name at or after it does not
+    end the wait here, as it ends the apps' own line (chat_waits_since), so a chat that said a first word and then
+    opened no task is late too. A message whose press of Stop is over is never late (owner feature chat_stop,
+    STOP_OVER): nothing waits for its reply. While the interrupt waits, or after one that did not take, the turn can
+    hang, and the message can be late as any other."""
+    e = q1(f"SELECT e.id, e.read_at, e.extra, u.created, u.request_id, {STOP_OVER} AS over FROM ui_requests u "
            "JOIN events e ON e.id=u.event_id WHERE u.recipient=? AND u.kind='message' AND e.kind='chat' "
            "ORDER BY u.created DESC, u.rowid DESC LIMIT 1", (name,))
     if not e or e["over"] or active_limit(name) or \
             q1("SELECT 1 FROM owner_reports WHERE agent=? AND in_reply_to=? LIMIT 1", (name, e["request_id"])):
         return None
-    return e["id"] if t0 - max(e["read_at"] or e["created"], limit_ended(name)) >= CHAT_LATE else None
+    waits = e["read_at"] or told_from(e["created"], event_extra(e))
+    return e["id"] if t0 - max(waits, limit_ended(name)) >= CHAT_LATE else None
 
 
 def chat_late_sweep(t0):
@@ -940,6 +942,14 @@ TURN_ACK = ("[hub] Your turn ended with {task} open. The hub counts {command} as
 SHELL_TITLES = ("Bash", "Monitor")      # a Claude background command or monitor; an async subagent is the other kind
 
 
+def told_from(created, extra):
+    """From when an unread message, its event's `created` and `extra`, waits for a line of its session's helper: from
+    when it came, or from the last read that had no place for it (t_read_messages, `held`). That read is newer than a
+    helper's report that the session took no line, so the message wakes the session again."""
+    held = extra.get("held")
+    return max(created, held) if isinstance(held, (int, float)) else created
+
+
 def unread_for(t, but=None):
     """True when a message for the task's session waits that its helper will type: not a quiet one, and not one
     whose line the helper reported as not taken (plan C5) since it came. but: an event that does not count, the hub's
@@ -949,8 +959,8 @@ def unread_for(t, but=None):
     liveness (takeover_unheard)."""
     rows = q("SELECT id, created, extra FROM events WHERE agent=? AND task=? AND kind IN ('say','task') AND "
              "read_at IS NULL", (t["owner"], t["id"]))
-    loud = [r["created"] for r in rows if not json.loads(r["extra"] or "{}").get("quiet") and r["id"] != but and
-            not takeover_failed(t["owner"], r["extra"])]
+    loud = [told_from(r["created"], event_extra(r)) for r in rows
+            if not event_extra(r).get("quiet") and r["id"] != but and not takeover_failed(t["owner"], r["extra"])]
     untaken = float(kv_get(f"untaken:{t['owner']}:{tref(t['id'])}") or 0)
     return bool(loud) and max(loud) > untaken
 
@@ -958,13 +968,13 @@ def unread_for(t, but=None):
 def line_untaken(t):
     """The time of its helper's report that the window of task row `t` took neither of the two lines of its messages
     (Handler.helper_dialog, kind "untaken"), once its current attempt ran a turn; else 0. The poll answer holds that
-    window's messages that came up to then (Handler.events): the helper's memory that it typed them twice is its own,
-    so a new helper, or the end of a release run whose hold hid them, typed the same two lines again, two model turns
-    of a session that took none (the review of 20 November 2026: a session that never got its tools, told, was typed
-    into at each release). A message that comes later goes out alone, so the helper that reported, whose line still
-    holds the older ones, types a line for it (fleet.Helper.signal), and its session reads them all. A session that ran
-    no turn yet gets its lines again from a new helper, as before: its first line can have met an input box that was
-    not up. Reads only."""
+    window's messages that wait since then or longer (Handler.events, told_from): the helper's memory that it typed
+    them twice is its own, so a new helper, or the end of a release run whose hold hid them, typed the same two lines
+    again, two model turns of a session that took none (the review of 20 November 2026: a session that never got its
+    tools, told, was typed into at each release). A message that comes later goes out alone, so the helper that
+    reported, whose line still holds the older ones, types a line for it (fleet.Helper.signal), and its session reads
+    them all. A session that ran no turn yet gets its lines again from a new helper, as before: its first line can
+    have met an input box that was not up. Reads only."""
     mark = float(kv_get(f"untaken:{t['owner']}:{tref(t['id'])}") or 0)
     return mark if mark and (turn_state(t["id"], t["attempt"]) or {}).get("turns") else 0
 

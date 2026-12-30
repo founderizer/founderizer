@@ -661,7 +661,7 @@ def standing_news_row(t, item, news, said, t0, can_wait):
     words, extra = said(news), {"standing": item}
     if can_wait:
         words, extra = f"{words} (Written {goal_time(t0)}.)", {**extra, "news": news}
-        # with this message too; 400: its own lines in the answer of a read, as t_read_messages counts for unread_tail
+        # with this message too; 400: its own lines in the answer of a read (READ_BYTES)
         if DB.execute(
                 "SELECT COALESCE(SUM(LENGTH(CAST(text AS BLOB)) + 400), 0) n FROM events WHERE agent=? AND task=? AND "
                 "kind='say' AND read_at IS NULL", (t["owner"], t["id"])).fetchone()["n"] + \

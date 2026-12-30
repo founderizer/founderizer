@@ -1517,7 +1517,7 @@ HISTORY_SHOWN = 15              # records in one answer of search_history
 HISTORY_READ = 40               # records of one ref in one answer of read_history
 HISTORY_TEXT = 20000            # characters of one record's words that the index takes
 HISTORY_RUN = 2000              # and how far past them the run of characters that the cut falls in is kept whole
-HISTORY_FULL = 8000             # characters of one record that read_history gives
+HISTORY_FULL = 8000             # characters of one record that read_history gives in one part
 HISTORY_SNIPPET = 200           # characters of the line that a search shows of each record
 HISTORY_PHRASES = 12            # words or "phrases" of one search
 HISTORY_CHUNK = 400             # rows of one stream that one indexing step reads
@@ -3249,9 +3249,49 @@ def history_not_yours(ref, behind):
                                     "again in a few minutes." if behind else ""))
 
 
+HISTORY_NOW = ("… The history kept the first {:,} characters of this record as they were then. What comes after them is "
+               "what the record says now.")
+HISTORY_LOST = ("… This is all that the history kept of this record: its first {:,} characters. What came after them, if "
+                "anything, is missing here.")
+
+
+def history_whole(r):
+    """(the words of a record that history_records gave, all of them; how many of its first characters are the kept
+    ones, where that must be said, or None). Its row keeps the first HISTORY_TEXT characters, or fewer when a long run
+    of characters stands at that cut (history_masked), so the words are read from the record itself while its start
+    says the same. An event of a moment stays as it happened (history_heal) while its record can say something else by
+    now: what goes on past the row is then the record's words of now (HISTORY_NOW), and when its start says something
+    else, or nothing can read it, the row's words are all that there is (HISTORY_LOST). A row that was cut is long, or
+    empty, or ends in white space (the long run came next), or holds a mask, which can stand for a longer word. A
+    record with no row (TR, CR) comes straight from its source. Masked before they are cut into parts (read_history),
+    so no part ends inside a login."""
+    if "src" not in r:
+        return mask_secrets(r["text"]), None
+    s, own = HISTORY_BY_NAME.get(r["src"]), None
+    if s and r["src_id"] is not None:
+        row = read_row(f"{s.select} WHERE {s.key}=?", (r["src_id"],))
+        try:
+            own = next((rec["text"] for rec in (s.build(row) if row else []) if rec["agent"] == r["agent"] and
+                        history_masked(rec["text"]) == r["text"]), None)
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+            pass                                # a damaged record, as in history_heal
+    kept, text = r["text"], mask_secrets(own)
+    if own is not None and text.startswith(kept):       # not when the mask took all of it (mask_secrets)
+        return text, len(kept) if s.at and len(text) > len(kept) else None
+    kept = mask_secrets(kept)
+    cut = len(kept) > HISTORY_TEXT - HISTORY_RUN or not kept or kept[-1].isspace() or MASK in kept
+    return kept, len(kept) if cut else None
+
+
 def t_read_history(agent, a):
-    """read_history: one record of the agent's own history in full, or every record of one task or question."""
+    """read_history: one record of the agent's own history in full, or every record of one task or question. A record
+    of more than HISTORY_FULL characters comes in parts, each of which names the next; a later part gives only the
+    records that have it."""
     ref = history_ref(a.get("ref"))
+    part = str(a.get("part") or 1)
+    if not re.fullmatch("[1-9][0-9]{0,5}", part):
+        raise ToolError("part is a number from 1, as the part before it named it.")
+    part = int(part)
     behind = not history_catch_up(HISTORY_SEARCH_STEP)
     apart = history_reader(agent)
     recs = history_session_records(agent, ref, newest=True)
@@ -3261,17 +3301,30 @@ def t_read_history(agent, a):
                 f"those. The task's result and its notes are in your history: search_history finds them.")
     if not recs:
         return history_not_yours(ref, behind)
-    names = {}
+    names, words = {}, [history_whole(r) for r in recs]
     out = [f"{ref}: {len(recs)} record{'s' if len(recs) != 1 else ''} of yours, the oldest first. Times are in "
            f"{goal_settings()[2].key}." if len(recs) > 1 else f"{ref}, in your history:"]
-    for r in recs:
+    if part > 1:
+        most = max(-(-len(text) // HISTORY_FULL) for text, _ in words)
+        if part > most:
+            return (f"{ref} has no part {part}" + (f": it has {most} parts." if most > 1 else ": it comes whole.") +
+                    "".join(f"\n{HISTORY_LOST.format(kept)}" for text, kept in words if kept == len(text)))
+        out = [f"{ref}, part {part}" + (", of each of its records that has one:" if len(recs) > 1 else ":")]
+    for r, (text, kept) in zip(recs, words):
+        parts = max(1, -(-len(text) // HISTORY_FULL))
+        if part > parts:
+            continue
         party = history_party(r["person"], names)
-        text = mask_secrets(r["text"])
         out.append(f"— {r['kind'].replace('_', ' ')} · {history_time(r['at'])}" + (f" · with {party}" if party else "")
                    + (f" · {tref(r['task'])}" if r["task"] and ref != tref(r["task"]) else ""))
-        out.append(text if len(text) <= HISTORY_FULL else text[:HISTORY_FULL] + f" … (cut at {HISTORY_FULL} "
-                                                                                  f"characters)")
-        left = r.get("left_out")    # the records between the first and the newest (history_records' newest)
+        out.append(text[(part - 1) * HISTORY_FULL:part * HISTORY_FULL] +
+                   (f" … (part {part} of {parts}; read_history with part={part + 1} goes on)" if part < parts else ""))
+        if kept is not None and kept < min(part * HISTORY_FULL, len(text)):
+            out.append(HISTORY_NOW.format(kept))
+        elif kept == len(text) and part == parts:
+            out.append(HISTORY_LOST.format(kept))
+        # the records between the first and the newest (history_records' newest)
+        left = r.get("left_out") if part == 1 else None
         if left:
             out.append(f"… {left} more record{'s' if left != 1 else ''} here, left out: search_history "
                        + (f'task="{ref}" ' if ref.startswith("T-") else "") + "finds them; narrow it with from, to "

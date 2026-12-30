@@ -1733,7 +1733,8 @@ def message_unheard(t, t0, waits=None):
     if not mark or t0 - max(mark, (up["created"] if up else 0) or 0) < DEAF_FOR:
         return False
     newest = message_waits(t, t0) if message_waits(t, t0, waits) else None
-    return newest is not None and q1("SELECT created FROM events WHERE id=?", (newest,))["created"] <= mark
+    e = q1("SELECT created, extra FROM events WHERE id=?", (newest,)) if newest is not None else None
+    return e is not None and told_from(e["created"], event_extra(e)) <= mark
 
 
 # Plan C6: losses decided by facts. A helper that names START_ONCE acks a task event when it has started its window,

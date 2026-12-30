@@ -3856,17 +3856,26 @@ def page_find(agent, ref, rule, own_only=False):
     return row
 
 
-def page_record_chat_read(agent, rows, read_at):
+def page_record_chat_read(agent, rows, read_at, more=False):
     """H8: record the newest owner-chat read's rows and hands (replaced at each read; written only while pages_open()).
-    Inside the read's own transaction (t_read_messages), with the marks of its messages as read: kv_set_rows."""
-    items = []
+    Inside the read's own transaction (t_read_messages), with the marks of its messages as read: kv_set_rows. more: an
+    unread message had no place in this read. The next read of the same session goes on with it, so its record keeps
+    this one's rows of another hand: page_free_words says no as after one read of all of them."""
+    items, cred = [], (CALL.credential or "")[:PACKS_MARK]
     for r in rows:
         u = read_row(f"SELECT u.kind, u.hand, u.connection, {NOT_STOPPED} AS open FROM ui_requests u WHERE u.event_id=?",
                      (r["id"],))
         items.append({"id": r["id"], "ui": bool(u), "kind": u["kind"] if u else None,
                       "hand": u["hand"] if u else None, "connection": u["connection"] if u else None,
                       "open": bool(u["open"]) if u else False})
-    rec = {"at": read_at, "cred": (CALL.credential or "")[:PACKS_MARK], "rows": items}
+    try:
+        before = json.loads(kv_get(f"page_chat_read:{agent}") or "null")
+    except ValueError:
+        before = None                           # as in page_free_words
+    if isinstance(before, dict) and before.get("more") and before["cred"] == cred:
+        items += [r for r in before["rows"] if r["ui"] and r["id"] not in {i["id"] for i in items} and
+                  not (owner_force(r["hand"]) and r["connection"] is None)]
+    rec = {"at": read_at, "cred": cred, "rows": items, "more": more}
     kv_set_rows(f"page_chat_read:{agent}", json.dumps(rec, separators=(",", ":")))
 
 

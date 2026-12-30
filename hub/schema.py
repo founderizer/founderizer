@@ -1347,16 +1347,79 @@ def stand_in(text, first="  "):
     return first + "\n  ".join(text.splitlines())
 
 
-def read_shown(n, start, text, details):
+def read_shown(n, start, text, details, room=None, route=None):
     """(what a read gives of one message, hidden characters removed, tag characters among them, the failure's log line
-    or ""). start: the words in place of a start event's text. details: its Handoff line and audience, or None."""
+    or ""). start: the words in place of a start event's text. details: its Handoff line and audience, or None. room,
+    route: a message of more than `room` bytes comes shortened (read_cut), after its mask, so that no part of a login
+    is shown, and with both of its lines whole."""
     line, audience = details if details and not start else ("", "")
     removed, tags, failed = 0, 0, ""
     if not start:
         text, removed, tags, failed = hidden_counted(text, "read_messages")
-    return (f"Message M-{n}:\n" + (f"{mask_message(line)}\n" if line else "") +
-            stand_in(start or mask_message(text)) + (f"\nAudience: {audience}" if audience else ""),
-            removed, tags, failed)
+    head = f"Message M-{n}:\n" + (f"{mask_message(line)}\n" if line else "")
+    text, end = start or mask_message(text), f"\nAudience: {audience}" if audience else ""
+    lines = read_bytes(head + end)
+    words = read_cut(text, room - lines, route) if route and lines + read_bytes(stand_in(text)) > room else \
+        stand_in(text)
+    return head + words + end, removed, tags, failed
+
+
+def read_bytes(text):
+    return len(text.encode(errors="replace"))
+
+
+READ_END = 1000                 # characters of the end of a shortened message that a read gives at least
+READ_NAMED = 100                # old messages of an owner chat with no place in its read that the read names at most
+
+
+def read_cut(text, room, route):
+    """The masked words of a message that is longer than one read, in `room` bytes: its start and its end, and between
+    them, at the left edge, the hub's line that says how read_history goes on (read_route). The part that it names
+    begins before the cut and never after it. The end is long enough for what only the event says after the words: the
+    lines of its files, a skill or a correction."""
+    ref, lead, tail = route
+    end = text[-min(max(READ_END, tail + 200), room // 8, len(text) // 2):]
+
+    def cut(at):
+        part = max(0, at - lead - 200) // HISTORY_FULL + 1
+        return (f"{stand_in(text[:at])}\n[hub] This message is longer than one read, so {len(text) - len(end) - at:,} "
+                f'characters are left out here. read_history(ref="{ref}", part={part}) goes on from here, and each '
+                f"part names the next one. The end of the message:\n{stand_in(end)}")
+    low, high = 0, len(text) - len(end)
+    while low < high:
+        at = (low + high + 1) // 2
+        low, high = (at, high) if read_bytes(cut(at)) <= room else (low, at - 1)
+    return cut(low)
+
+
+def lists_history(agent):
+    """True when this session's list of tools has read_history."""
+    return "read_history" in {t["name"] for t in tools_for(agent, getattr(CALL, "context", None))}
+
+
+def read_route(agent, r):
+    """Under LOCK, how a session goes on with the words of event row `r` that one read has no place for: (the ref by
+    which read_history gives them whole, the characters of the event before those words at most, those after them), or
+    None when it cannot: the start of a task, a line of the hub's that no record holds, or a session with no
+    read_history or with no owner chat in its history (contact_session). Such a message comes whole and alone."""
+    if r["kind"] == "task" or not lists_history(agent):
+        return None
+    own, by_event = False, " FROM {} WHERE event_id=?"
+    if u := read_row("SELECT rowid AS n, kind, need_id, text" + by_event.format("ui_requests"), (r["id"],)):
+        own, ref, words = True, f"N-{u['need_id']}" if u["kind"] == "answer" else f"OM-{u['n']}", u["text"]
+    elif m := read_row("SELECT id, text" + by_event.format("agent_messages"), (r["id"],)):
+        ref, words = am_ref(m["id"]), m["text"]
+    elif s := read_row("SELECT task, text" + by_event.format("steers"), (r["id"],)):
+        own, ref, words = True, tref(s["task"]), s["text"]
+    elif placed := PLACED_LINE.match(r["text"]):
+        return placed[1], placed.end() + 1000, 0
+    else:
+        return None
+    if own and contact_session(agent):
+        return None
+    words = (words or "").strip()
+    at = r["text"].find(words) if words else -1
+    return (ref, at, len(r["text"]) - at - len(words)) if at >= 0 else (ref, 1000, 0)
 
 
 def read_order(rows):
@@ -1386,24 +1449,58 @@ def read_sizes(agent):
         rest = OWNER_CHAT_GUIDANCE + asks_block(agent) + people_elsewhere_text(agent)
     with logins_held(key):
         # its first lines and the line about hidden characters are under 400 bytes
-        rest, sizes = 400 + len(mask_message(rest).encode(errors="replace")), {}
-        size = rest
-        for r in rows:
-            shown = read_shown(r["id"], None, r["text"], handed.get(r["id"]))[0]
-            size += sizes.setdefault((r["id"], r["text"]),
-                                     len(shown.encode(errors="replace")) + len(f", M-{r['id']}") + 2)
-            if size > READ_BYTES:
-                break
-    return rest, sizes
+        rest = 400 + read_bytes(mask_message(rest))
+        return rest, shown_sizes(rows, handed, rest)
 
 
-def read_fits(rows, sizes):
-    """(the messages of this read, those that wait for the next one): at most READ_MOST in READ_BYTES of answer, and
-    always at least one."""
-    size, sizes = sizes
-    rows = read_order(rows)
+def shown_sizes(rows, handed, rest):
+    """{(id, text): the bytes that this message adds to a read} of the first ones of `rows`, until they and the `rest`
+    of the answer fill it: as the read shows them, after the masks, so never under LOCK. handed: message_handoffs."""
+    sizes, size = {}, rest
+    for r in rows:
+        size += sizes.setdefault((r["id"], r["text"]), len(f", M-{r['id']}") + 2 + read_bytes(
+            read_shown(r["id"], start_given(r), r["text"], handed.get(r["id"]))[0]))
+        if size > READ_BYTES:
+            break
+    return sizes
+
+
+def page_sizes(agent, rows_of, rest, more=0):
+    """shown_sizes for the next read of an owner chat or a task session, whose messages rows_of() gives under LOCK in
+    the order in which they fill it; before the read marks any, as read_sizes. {} when they fit whatever the masks do
+    (read_most), which most reads do: then nothing is masked twice. more: bytes that the answer can have beyond
+    `rest`, for that alone."""
+    with LOCK:
+        rows = rows_of()[:READ_MOST]
+        if rest + more + sum(read_most(r) for r in rows) <= READ_BYTES:
+            return {}
+        handed, key = message_handoffs(agent, rows), secret_key()
+    with logins_held(key):
+        return shown_sizes(rows, handed, rest)
+
+
+def read_most(r):
+    """The most bytes that this message adds to a read, whatever its masks do: a line end of one byte becomes three
+    (stand_in), and a login of LOGIN_LEAST characters the 26 of MASK. 650: its first line, its Handoff line and its
+    Audience line."""
+    return 650 + 4 * read_bytes(start_given(r) or r["text"])
+
+
+def start_given(r):
+    """The words in place of the text of a task's start event, or None. That event is the text that its session began
+    with, as its first prompt or its appended system prompt (fleet.session_command), so its first read gave the same
+    thousands of characters a second time. A Claude session that began with its stable text instead (opening "read",
+    plan P9.2) reads it here."""
+    return START_READ if r["kind"] == "task" and event_extra(r).get("opening") != "read" else None
+
+
+def read_fits(rows, sizes, rest):
+    """(the messages of this read, those that wait for the next one), of `rows` in the order in which they fill it: at
+    most READ_MOST in READ_BYTES of answer with its `rest`, and always at least one. A message that sizes does not
+    hold came after they were taken: it counts as read_most."""
+    size = rest
     for n, r in enumerate(rows):
-        size += sizes.get((r["id"], r["text"]), READ_BYTES)
+        size += sizes.get((r["id"], r["text"])) or read_most(r)
         if n and (n == READ_MOST or size > READ_BYTES):
             return rows[:n], rows[n:]
     return rows, []
@@ -1419,6 +1516,63 @@ def event_extra(r):
     return extra if isinstance(extra, dict) else {}
 
 
+def chat_rows(agent):
+    """Under LOCK, the messages of an owner chat's next read, in the order in which they fill it: the ones that it has
+    not read, and then the owner's that it read and did not answer, the oldest first, which come again until their
+    reply. So a new one never waits behind old ones, whatever they are."""
+    chat_fence(agent)
+    # (owner feature chat_stop: a message that the owner stopped comes no more, NOT_STOPPED)
+    rows = q("SELECT e.* FROM events e JOIN ui_requests u ON u.event_id=e.id "
+             "WHERE e.agent=? AND e.kind='chat' AND u.kind IS NOT 'answer' AND NOT EXISTS "
+             "(SELECT 1 FROM owner_reports r WHERE r.agent=? AND r.in_reply_to=u.request_id) AND "
+             f"{NOT_STOPPED} ORDER BY e.id", (agent, agent))
+    # chat apps round 2: an agent's message comes until it is read; it needs no reply. So does the owner's
+    # answer to a secret request of this chat (secret_requests): tell_owner cannot name it, so it never clears
+    rows += q("SELECT e.* FROM events e JOIN agent_messages m ON m.event_id=e.id WHERE e.agent=? "
+              "AND e.kind='chat' AND e.read_at IS NULL", (agent,)) + \
+        q("SELECT e.* FROM events e JOIN ui_requests u ON u.event_id=e.id WHERE e.agent=? "
+          "AND e.kind='chat' AND u.kind='answer' AND e.read_at IS NULL", (agent,))
+    # and so does the result of a task that this chat opened (chat_result), and the hub's line about a press of Stop
+    # (owner feature chat_stop, chat_stop_line), which wakes no session; chat_stops names that line too. A row that no
+    # record names tells nobody what it is, so its words come, once: unread for good, it made the helper replace the
+    # chat again and again
+    rows += q("SELECT * FROM events e WHERE agent=? AND kind='chat' AND read_at IS NULL AND (id IN "
+              "(SELECT line FROM chat_stops WHERE agent=?) OR CASE WHEN json_valid(extra) THEN "
+              "json_extract(extra, '$.task_result') IS NOT NULL OR json_extract(extra, '$.stop') IS "
+              "NOT NULL END OR NOT EXISTS (SELECT 1 FROM ui_requests WHERE event_id=e.id) "
+              "AND NOT EXISTS (SELECT 1 FROM agent_messages WHERE event_id=e.id))", (agent, agent))
+    return sorted(rows, key=lambda r: (r["read_at"] is not None, r["id"]))
+
+
+def task_rows(agent, a, beside=None):
+    """Under LOCK, the unread messages of a task session, in the order in which they fill its next read: the start of
+    its attempt, which its other messages are about, and then the oldest first. beside: t_read_messages's."""
+    tid = parse_task(a.get("task_id"))
+    t = fence(agent, tid)
+    rows = q("SELECT * FROM events WHERE agent=? AND task=? AND kind IN ('say','task') "
+             "AND read_at IS NULL ORDER BY id", (agent, tid))
+    rows = [r for r in rows if ((r["kind"] != "task" and not event_extra(r).get("steer")) or
+            event_extra(r).get("attempt", 1) == t["attempt"]) and not takeover_held(r) and
+            (beside is None or r["kind"] != "task")]
+    rows = standing_true_rows(agent, rows)          # none says that an item steers it, which does not now
+    return sorted(rows, key=lambda r: (r["kind"] != "task", r["id"]))
+
+
+def read_left(agent, left):
+    """Under LOCK, the last line of an owner chat's read: each message in `left`, which it read before, waits for its
+    reply and had no place in this read, with the request id that its reply names. "" for none."""
+    if not left:
+        return ""
+    ids = {u["event_id"]: f"OM-{u['n']} request_id={u['request_id']}" for u in read_rows(
+        f"SELECT rowid AS n, event_id, request_id FROM ui_requests WHERE event_id IN "
+        f"({','.join('?' * len(left[:READ_NAMED]))})", tuple(r["id"] for r in left[:READ_NAMED]))}
+    more = f", and {len(left) - READ_NAMED} more" if len(left) > READ_NAMED else ""
+    again = "read_history gives one again by its OM number, and " if lists_history(agent) else ""
+    return (f"\n\n[hub] {len(left)} more wait{'s' if len(left) == 1 else ''} for your reply since an earlier read and "
+            f"had no place in this one: {', '.join(ids[r['id']] for r in left if r['id'] in ids)}{more}. {again}"
+            f"tell_owner answers each by its request_id. They come here again once the ones above have your reply.")
+
+
 def t_read_messages(agent, a, beside=None):
     """The read is the receipt. A helper wake-up is never a receipt. Each message of a read, and the team directory
     that an owner chat's first read begins with, is masked on its own (mask_message), so a login that the mask cannot
@@ -1428,7 +1582,14 @@ def t_read_messages(agent, a, beside=None):
     masks use the logins that the hub reads in the section that marks the messages read (logins_held), so they take
     no lock. Each message loses its hidden characters before its mask (hidden_counted), and one line at the end says
     how many. beside: only unread_tail gives it, and no call of an agent can: the bytes of the tool's answer that a
-    task's messages join. The task's start stays unread then, and so do all of them when they do not fit beside it."""
+    task's messages join. The task's start stays unread then, and so do all of them when they do not fit beside it.
+
+    A read is at most READ_BYTES long: a longer one reaches no session whole (Codex cuts its middle out, Claude Code
+    puts it into a file, which an owner chat has no tool to open), and the hub had marked all of it read. So it gives
+    what fits, by the size of the finished words (page_sizes; the manager's, read_sizes) and with room for the hub's own
+    lines at their longest, so a read that would just have fitted can come as two. The rest stays unread, its first
+    lines count it, and its helper signals it. A message that is longer than a read by itself comes shortened,
+    and read_history gives all of it in parts (read_cut)."""
     with LOCK:
         window, period = conversation_context(agent), switch_period(agent)
     if window:                                  # a locked window with another person: its own messages only
@@ -1437,46 +1598,33 @@ def t_read_messages(agent, a, beside=None):
     # the fleet manager's standing session, and never an answer session of the manager (B5's way up), which reads its
     # own task's messages as a worker's session does
     standing = agents()[agent].get("role") == "manager" and context_task(getattr(CALL, "context", None)) is None
-    sizes = read_sizes(agent) if standing and period is not None and not chat_context(agent) else None
-    wait, read_id = [], None
+    chat = chat_context(agent)
+    paged = chat or not standing        # its own rows and pages, below; the standing session's are read_sizes'
+    sizes = read_sizes(agent) if not paged and period is not None else None
+    if paged:
+        def rows_of():
+            return chat_rows(agent) if chat else task_rows(agent, a, beside)
+        # its first lines, and the line about hidden characters; an owner chat's answer has more than its messages, as
+        # the team directory in its first one
+        rest = 400 + (beside or 0)
+        sizes = page_sizes(agent, rows_of, rest, READ_BYTES // 2 if chat else 0)
+    wait, left, read_id, team = [], [], None, ""
     with LOCK:
-        if chat_context(agent):
-            chat_fence(agent)
-            # (owner feature chat_stop: a message that the owner stopped comes no more, NOT_STOPPED)
-            rows = q("SELECT e.* FROM events e JOIN ui_requests u ON u.event_id=e.id "
-                     "WHERE e.agent=? AND e.kind='chat' AND u.kind IS NOT 'answer' AND NOT EXISTS "
-                     "(SELECT 1 FROM owner_reports r WHERE r.agent=? AND r.in_reply_to=u.request_id) AND "
-                     f"{NOT_STOPPED} ORDER BY e.id", (agent, agent))
-            # chat apps round 2: an agent's message comes until it is read; it needs no reply. So does the owner's
-            # answer to a secret request of this chat (secret_requests): tell_owner cannot name it, so it never clears
-            rows = sorted(rows + q("SELECT e.* FROM events e JOIN agent_messages m ON m.event_id=e.id WHERE e.agent=? "
-                                   "AND e.kind='chat' AND e.read_at IS NULL", (agent,))
-                          + q("SELECT e.* FROM events e JOIN ui_requests u ON u.event_id=e.id WHERE e.agent=? "
-                              "AND e.kind='chat' AND u.kind='answer' AND e.read_at IS NULL", (agent,))
-                          # and so does the result of a task that this chat opened (chat_result), and the hub's line
-                          # about a press of Stop (owner feature chat_stop, chat_stop_line), which wakes no session;
-                          # chat_stops names that line too. A row that no record names tells nobody what it is, so
-                          # its words come, once: unread for good, it made the helper replace the chat again and again
-                          + q("SELECT * FROM events e WHERE agent=? AND kind='chat' AND read_at IS NULL AND (id IN "
-                              "(SELECT line FROM chat_stops WHERE agent=?) OR CASE WHEN json_valid(extra) THEN "
-                              "json_extract(extra, '$.task_result') IS NOT NULL OR json_extract(extra, '$.stop') IS "
-                              "NOT NULL END OR NOT EXISTS (SELECT 1 FROM ui_requests WHERE event_id=e.id) "
-                              "AND NOT EXISTS (SELECT 1 FROM agent_messages WHERE event_id=e.id))", (agent, agent)),
-                          key=lambda r: r["id"])
-        elif not standing:
-            tid = parse_task(a.get("task_id"))
-            t = fence(agent, tid)
-            rows = q("SELECT * FROM events WHERE agent=? AND task=? AND kind IN ('say','task') "
-                     "AND read_at IS NULL ORDER BY id", (agent, tid))
-            rows = [r for r in rows if ((r["kind"] != "task" and not event_extra(r).get("steer")) or
-                    event_extra(r).get("attempt", 1) == t["attempt"]) and not takeover_held(r) and
-                    (beside is None or r["kind"] != "task")]
-            rows = standing_true_rows(agent, rows)          # none says that an item steers it, which does not now
-            # counted here, under the lock that marks them read, so none comes between; 400: a message's own first line
-            # and its Handoff line
-            if beside is not None and \
-                    beside + sum(len(r["text"].encode(errors="replace")) + 400 for r in rows) > READ_BYTES:
-                rows, wait = [], rows
+        if paged:
+            # chosen here, under the lock that marks them read, so none comes between
+            rows = rows_of()
+            if chat:
+                team = chat_team_once(agent)            # plan P9.1
+                old = sum(r["read_at"] is not None for r in rows)
+                # 1,000: what the masks can add to the directory
+                rest += (read_bytes(team) + 1000 if team else 0) + (62 * min(old, READ_NAMED) + 400 if old else 0) + \
+                    (read_bytes(asks_block(agent)) if any(r["text"].startswith("[owner") for r in rows) else 0)
+            rows, wait = read_fits(rows, sizes, rest)
+            if beside is not None and (wait or rows and rest + (sizes.get((rows[0]["id"], rows[0]["text"])) or
+                                                                read_most(rows[0])) > READ_BYTES):
+                rows, wait = [], rows + wait            # all of them or none
+            rows = sorted(rows, key=lambda r: r["id"])
+            left, wait = [r for r in wait if r["read_at"] is not None], [r for r in wait if r["read_at"] is None]
         else:
             # owner feature runtime_switch: only the new session reads them. The press and the end of a switch take LOCK
             # too, so none comes between this check and the marks
@@ -1485,12 +1633,12 @@ def t_read_messages(agent, a, beside=None):
             rows = q(f"SELECT * FROM events WHERE agent=? AND kind='say' AND read_at IS NULL AND {EVENTS_NOT_ANSWER} "
                      "ORDER BY id", (agent,))
             if sizes and rows:
-                rows, wait = read_fits(rows, sizes)
+                rows, wait = read_fits(read_order(rows), sizes[1], sizes[0])
             # Which runtime's standing session read each one (handover_ids). No read comes during a switch's hold, so
             # the agent's runtime is the reader's.
             reader = agents()[agent].get("runtime")
         first = [r["id"] for r in rows if r["read_at"] is None]
-        if chat_context(agent):             # a task result that this read gives waits for its message_owner
+        if chat:                            # a task result that this read gives waits for its message_owner
             result_reads(agent, [r for r in rows if r["read_at"] is None])
         read_at = now()         # one read is one moment: what a cut turn read is found by it (chat_stop_unread)
         # The artifacts' record of this read (H8) and the marks of its messages commit together. With no message, the
@@ -1504,7 +1652,9 @@ def t_read_messages(agent, a, beside=None):
                 if late and any(str(event_id) == late for event_id in first):
                     kv_set_rows(key, None)
                 if pages_open():
-                    page_record_chat_read(agent, rows, read_at)
+                    # and what it read before, waits for its reply and has no place in this read: its words are in the
+                    # session as well. What waits unread (wait) is not, and page_free_words looks for that itself
+                    page_record_chat_read(agent, rows + left, read_at, bool(wait))
                 else:       # C4: a read while artifacts are closed ends the record of the read before it, no clock
                     kv_set_rows(f"page_chat_read:{agent}", None)
             for r in rows:
@@ -1512,11 +1662,17 @@ def t_read_messages(agent, a, beside=None):
                 if reader:
                     q("UPDATE events SET extra=? WHERE id=?",
                       (json.dumps(dict(event_extra(r), read_by=reader)), r["id"]))
-            if sizes and rows:
+            if not paged and sizes and rows:
                 read_id = open_read_rows(agent, [r["id"] for r in rows], read_at)       # open until its turn ended
             for r in wait:      # a quiet message comes with the next read, and this one was it: now it wakes
-                if event_extra(r).get("quiet"):
+                extra = event_extra(r)
+                if extra.get("quiet"):
                     q("UPDATE events SET extra=json_remove(extra, '$.quiet') WHERE id=?", (r["id"],))
+                # and it waits from now on (told_from). Beside a tool's answer, where a session can come by at each of
+                # its calls, only the first of them says so. Data that is no JSON takes no mark and stays as it is
+                if paged and (beside is None or "held" not in extra):
+                    q("UPDATE events SET extra=json_set(COALESCE(NULLIF(extra,''),'{}'), '$.held', ?) WHERE id=? AND "
+                      "json_valid(COALESCE(NULLIF(extra,''),'{}'))", (read_at, r["id"]))
             if first:           # chat apps round 2: the read of an agent's message is its receipt
                 q(f"UPDATE agent_messages SET read_at=COALESCE(read_at,?) WHERE event_id IN "
                   f"({','.join('?' * len(first))})", (now(), *first))
@@ -1525,24 +1681,20 @@ def t_read_messages(agent, a, beside=None):
             kv_set("mgr_screen", None)
             kv_set("mgr_screen_shown", None)        # a session that reads has no question in front of it
             kv_set("mgr_screen_frozen", None)       # and is not frozen
-        team = chat_team_once(agent) if chat_context(agent) else ""      # plan P9.1
         # The fleet manager's standing session reads the people of the fleet's lists again when they changed,
         # after its messages: the first line of its answer names the messages for the helper (fleet.read_ids).
         people = people_once(agent, "", people_elsewhere_text(agent)) if standing else ""
         said, head, handed = None, "", message_handoffs(agent, rows)
         if not rows:
-            if chat_context(agent) or standing:
+            if chat or standing:
                 unanswered(agent, now())            # plan C8: a standing session's closing empty read ends its turn
             if standing:
                 chase = requester_chase(agent, now())   # plan C9: what it read and left open, once each
                 if chase:
                     chased(agent, chase[1], emit(agent, "say", chase[0]))
         else:
-            # A task's start event is the text that its session began with, as its first prompt or its appended
-            # system prompt (fleet.session_command), so its first read gave the same thousands of characters a second
-            # time. A Claude session that began with its stable text instead (opening "read", plan P9.2) reads it here.
-            said = [(r["id"], START_READ if r["kind"] == "task" and event_extra(r).get("opening") != "read" else None,
-                     r["text"]) for r in rows]
+            said = [(r["id"], start_given(r), r["text"]) for r in rows]
+            behind = f"{len(wait)} more wait for your next read_messages.\n" if wait else ""
             if standing:
                 # The first line names the messages: after a switch the helper finds them there in the previous
                 # session's conversation file (fleet.read_ids), where no message text can stand in for that line. The
@@ -1550,17 +1702,23 @@ def t_read_messages(agent, a, beside=None):
                 # The second line is the read's own id: the helper reports it once a turn that has it ended normally.
                 head = ("Unread messages: " + ", ".join(f"M-{r['id']}" for r in rows) + ".\n"
                         + (f"Read id: {read_id}.\n" if read_id else "")
-                        + (f"{len(wait)} more wait for your next read_messages.\n" if wait else "") + "\n"
+                        + behind + "\n"
                         + (OWNER_CHAT_GUIDANCE if any(r["text"].startswith("[owner") for r in rows) else ""))
-            elif chat_context(agent):
+            elif chat:
                 # owner feature chat_stop: an owner chat's answer names its messages in the same first line, so that
                 # its helper finds what a cut turn read in the chat's own conversation file (fleet.read_ids)
-                head = "Unread messages: " + ", ".join(f"M-{r['id']}" for r in rows) + ".\n\n"
+                head = "Unread messages: " + ", ".join(f"M-{r['id']}" for r in rows) + ".\n" + behind + "\n"
+            elif behind:
+                head = behind + "\n"
             # owner feature asks: what their message may go on with, in an owner chat's read and the manager's only (a
             # task session's steer or answer starts "[owner" too, and it has no tell_owner or start_task; the Needs-you
             # area's read, 25 November 2026)
-            if (chat_context(agent) or standing) and any(r["text"].startswith("[owner") for r in rows):
+            if (chat or standing) and any(r["text"].startswith("[owner") for r in rows):
                 head += asks_block(agent)
+        left = read_left(agent, left)
+        # one that can be longer than a read is alone in it (read_fits)
+        route = read_route(agent, rows[0]) if len(rows) == 1 and sizes is not None and beside is None and \
+            read_most(rows[0]) > READ_BYTES // 2 else None
         key = secret_key()
     with logins_held(key):
         team = mask_message(team)
@@ -1572,15 +1730,17 @@ def t_read_messages(agent, a, beside=None):
         # that answer's strip. The lines go to the hub's output: log() takes the lock, where TeamLock raises Left for
         # an agent that left after the messages were marked read.
         shown, removed, tags = [], 0, 0
+        # 200: the line about hidden characters. A directory that fills a read by itself leaves the message a part
+        room = max(READ_BYTES - 200 - read_bytes(head + team + people + left), READ_BYTES // 4) if route else None
         for n, start, text in said:
             if not start and conversation_event_head(text):
                 conversation_head(conversation_event_head(text))
-            words, gone, tag, failed = read_shown(n, start, text, handed.get(n))
+            words, gone, tag, failed = read_shown(n, start, text, handed.get(n), room, route)
             removed, tags = removed + gone, tags + tag
             if failed:
                 print(f"{agent}: {failed}", flush=True)
             shown.append(words)
-        out = head + team + "\n\n".join(shown) + people
+        out = head + team + "\n\n".join(shown) + people + left
         if removed:
             print(f"{agent}: read_messages: removed {removed} hidden characters (tag characters: {tags})", flush=True)
             out = out.rstrip("\n") + "\n\n" + hidden.count_line(removed, tags)

@@ -1572,9 +1572,9 @@ TOOLS = [
         "task_id": TASK_ID})),
     ("all", "read_history", t_read_history,
      "One record of your history in full, by the ref that search_history gave: CM-12, T-7, Q-3, AM-5, TR-120 and the "
-     "like. A task's ref gives every record of yours about it, oldest first: the task, its notes, its result and "
-     "its check; a question's gives the question and its answer.",
-     S({"ref": {"type": "string", "description": "The ref of a record, as search_history gave it"},
+     "like. A task's ref gives every record of yours about it, oldest first; a question's, also its answer.",
+     S({"ref": {"type": "string", "description": "The ref of a record"},
+        "part": {"type": "integer", "description": "The next part of a long record"},
         "task_id": TASK_ID}, ["ref"])),
     ("all", "read_output", t_read_output,
      "Read what a task sent to outputs/T-<id>/: with no path, the list of its files; with a path, that file, as "
