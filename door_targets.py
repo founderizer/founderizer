@@ -608,15 +608,35 @@ BACKUP_FORM = "backup-script-install"
 BACKUP_SOURCE = "scripts/backup/devops-backup.sh"
 BACKUP_PINS = "hosts/{host}/access-drift/trust-anchors.tsv"
 # The one branch of this form, by name: not what GitHub calls the repository's default branch now, which a person
-# with admin of the repository moves, and which the door keeps for an hour (GitHub.branch). The repository has no
-# name here: it is the one that the owner's access file gives the caller as its devops repository (decide_backup).
+# with admin of the repository moves, and which the door keeps for an hour (GitHub.branch).
 BACKUP_BRANCH = "main"
+# The one repository of this form, by the SHA-256 of its owner/repo in lower case, as WORKFLOW_FORM_REPOS names its
+# own. The Mac app writes each commit target of an agent as kind app, a devops one too (DoorAccess.operatorGitHub), so
+# the kind of an entry does not tell this repository from another one that the caller holds: this list does (B-668).
+BACKUP_REPOS = frozenset({"2c7a302c21dd3f92af5650a5dca05db885c9a5c19caf5cd22b5c2a03d69a146e"})
+BACKUP_KINDS = ("devops", "app")
 BACKUP_FOLDER = "hosts/{host}/"      # the host's folder: no file of it but BACKUP_PINS pins the script
+# {host} is the server's name in the door's file. One server's folder has a shorter name: the door's without its first
+# two parts (cloud-4gb-web-1: web-1). It is named here by the SHA-256 of the door's name for it, as BACKUP_REPOS.
+BACKUP_SHORT = frozenset({"d9ebe4df5c95f5a174964e0759caa3775a86736fc315aaab657f95ff0c629966"})
+# The two files of such a folder that must name the script and give it no bytes: what the backup takes, and the cron
+# job that runs it. One of them is a pin only when it holds a SHA-256 too (backup_named).
+BACKUP_WORK = re.compile(r"hosts/[^/]+/devops-backup/(?:paths|cron)")
 BACKUP_FOLDER_MOST = 200            # files of that folder that one call reads (backup_second_pin)
 BACKUP_PIN_FILE = re.compile(r"hosts/[^/]+/access-drift/trust-anchors\.tsv", re.I)
 BACKUP_NOTE = re.compile(r".*\.md", re.I | re.S)             # a Markdown file, which people read (backup_named)
 BACKUP_HEX = re.compile(rb"[0-9A-Fa-f]{64}")                # a SHA-256 as text, or the start of a longer digest
 BACKUP_ESCAPE = re.compile(rb"\\u00([2-7][0-9A-Fa-f])")      # JSON's \uXXXX of a printable ASCII character: no line end
+
+
+def backup_repo(repo):
+    "True for the one repository of the backup script (BACKUP_REPOS), in any case of its name."
+    return hashlib.sha256(repo.casefold().encode()).hexdigest() in BACKUP_REPOS
+
+
+def backup_host(host):
+    "The name of a server's folder in the repository of the backup script: the door's name for it (BACKUP_SHORT)."
+    return host.split("-", 2)[-1] if hashlib.sha256(host.encode()).hexdigest() in BACKUP_SHORT else host
 
 
 def backup_lines(data):
@@ -688,13 +708,16 @@ def backup_named(path, data, digest):
     file is read twice, as it stands and as JSON means it (each \\uXXXX of a printable ASCII character as that
     character, then each / after a backslash as /), and what either reading holds counts. The SHA-256 of the script
     (digest), in either case of its letters, anywhere in any file is a pin. The script's path is a pin in every file
-    but a Markdown file (*.md, in any case of its letters): there it is one only on a line that also holds 64
+    but these. In a Markdown file (*.md, in any case of its letters) it is one only on a line that also holds 64
     hexadecimal digits, a sentence or a table row that gives the script a SHA-256, and a line that only names the
-    path is a note for people, which no file alarm reads. A line ends at a line feed only, in both readings."""
+    path is a note for people, which no file alarm reads. In a file of BACKUP_WORK it is one when the file holds 64
+    hexadecimal digits anywhere. A line ends at a line feed only, in both readings."""
     script, plain = OPS_ROOT.BACKUP_SCRIPT.encode(), BACKUP_ESCAPE.sub(lambda m: bytes([int(m.group(1), 16)]), data)
     plain = plain.replace(b"\\/", b"/")
     if digest.encode() in data.lower() or digest.encode() in plain.lower():
         return True
+    if BACKUP_WORK.fullmatch(path):
+        return (script in data or script in plain) and bool(BACKUP_HEX.search(data) or BACKUP_HEX.search(plain))
     if not BACKUP_NOTE.fullmatch(path):
         return script in data or script in plain
     return any((script in raw or script in line) and (BACKUP_HEX.search(raw) or BACKUP_HEX.search(line))
@@ -709,12 +732,14 @@ def backup_second_pin(repo, host, digest, ats, lookups):
     but the list itself is read whole, and one that backup_named takes for a pin is a second pin, which the refusal
     names: the SHA-256 of the script anywhere, the script's path in a file that is no Markdown file, such as a unit,
     and the path with 64 hexadecimal digits on one line of a Markdown file. A Markdown file that only names the path
-    is none (T-14113: a host's README.md). What the door cannot read refuses too:
+    is none (T-14113: a host's README.md), and neither is the backup's own list of paths or its cron job with no
+    SHA-256 in it (BACKUP_WORK). What the door cannot read refuses too:
     no whole tree (door.GitHub.head_entries is Stop for a tree that GitHub cuts or does not give), a link, a file
     whose bytes GitHub does not give (over 1 MB), and a folder of more than BACKUP_FOLDER_MOST files, each of which
     is a call of the allowance that all of the owner's agents share. A file with the same blob at both is read once."""
     tree_at, file_at = lookups.get("tree_at"), lookups.get("file_at")
-    folder, pins, read = BACKUP_FOLDER.format(host=host).casefold(), BACKUP_PINS.format(host=host), {}
+    own, read = backup_host(host), {}
+    folder, pins = BACKUP_FOLDER.format(host=own).casefold(), BACKUP_PINS.format(host=own)
     for at in dict.fromkeys(ats):
         entries = tree_at(repo, at) if tree_at and file_at else None
         if not isinstance(entries, dict):
@@ -742,18 +767,43 @@ def backup_second_pin(repo, host, digest, ats, lookups):
     return None
 
 
+def backup_yes_path(path):
+    "Whether the door keeps the owner's yes to this file of a commit (door.Door.keep_backup_yes): the script or a list."
+    return path == BACKUP_SOURCE or BACKUP_PIN_FILE.fullmatch(path) is not None
+
+
+def backup_unsaid(repo, found, lookups):
+    """The first of these files that is not, byte for byte, what the owner said yes to in a commit that the door made,
+    in words, or None. found: (path, the commit that it was read at, its bytes) of the script and of the host's whole
+    list. The door's own note of its newest such commit of each file says it (door.Door.backup_yes), and nothing of
+    GitHub does: an agent that can push to the branch itself has a verified signature too. No note is no yes."""
+    noted = lookups.get("backup_yes") or (lambda repo, path: None)
+    for path, at, data in found:
+        said = noted(repo, path)
+        if not isinstance(said, str) or not isinstance(data, bytes) or hashlib.sha256(data).hexdigest() != said:
+            return f"{path} at {at[:12]}"
+    return None
+
+
 def decide_backup(access, agent, me, host, h, commit, content, lookups, common):
-    """One call of backup-script-install: ("bytes", the script) for the door to send, or the refusal. Only on a host
-    in fix mode of the caller's own business, where a `run` of the same bytes needs the owner's yes: this form asks for
-    none, and takes these checks for it, each read by the door from GitHub (door.GitHub.commit_facts, file_at_head).
-    The repository is the caller's one devops repository of the door's file, which only the owner writes; each agent
-    that holds Fix on the host has that one too, and no agent's entry lists it as another kind. The
+    """One call of backup-script-install: ("bytes", the script) for the door to send, the refusal, or the question to
+    the owner. Only on a host in fix mode of the caller's own business, where a `run` of the same bytes needs the
+    owner's yes. This form asks for none only when the door's own note says that the owner said yes to these bytes of
+    the script and of this host's whole list, in a commit that the door made, and both are the same at the branch's
+    head now (backup_unsaid). Every other call that passes the checks below is kind full: it runs once, with the
+    owner's signed yes to this commit, this SHA-256 and this host. The bytes are read once, at the commit that the
+    call names, and those are the bytes that go. Each check is read by the door from GitHub
+    (door.GitHub.commit_facts, file_at_head).
+    The repository is the one that the release names (BACKUP_REPOS), and the caller holds it in the door's file, which
+    only the owner writes, under one name and as a kind of BACKUP_KINDS. No agent's entry lists it as another kind, and
+    no agent that holds Fix on the host has another repository of kind devops. The
     branch is BACKUP_BRANCH, by name. The commit has a signature that GitHub verified, and is on that branch: GitHub serves
     a commit of any fork by its hash, so the hash alone says nothing. A commit of the door's own is verified too, so
     decide asks the owner for each one that changes the script or its pin (with_backup). The script's SHA-256 at that commit is this host's pin at that commit, and also this host's pin
     at the branch's head now, so no commit of before brings an older script back. A host with no list in the
     repository is no host of this form, and neither is one whose folder there pins the script in a second file, or
-    cannot be read, at the commit or at the head (backup_second_pin)."""
+    cannot be read, at the commit or at the head (backup_second_pin). Two servers of the door's file whose folder there
+    has one name get nothing, neither of them: one list cannot say what both hold (BACKUP_SHORT)."""
     if content:
         return refused(f"{BACKUP_FORM} takes no content: the door reads the script itself, at the commit", **common)
     if h.get("mode") != "fix":
@@ -762,29 +812,34 @@ def decide_backup(access, agent, me, host, h, commit, content, lookups, common):
     if me.get("business") != h.get("business"):
         return refused(f"{host} is a server of another business than {agent}'s: no backup script there", **common)
     repos = [name for name, entry in (me.get("repos") or {}).items()
-             if isinstance(entry, dict) and entry.get("kind") == "devops"]
+             if isinstance(entry, dict) and entry.get("kind") in BACKUP_KINDS and backup_repo(name)]
     never = {r.lower() for r in (access.get("never") or {}).get("repos") or []}
     if len(repos) != 1 or not REPO.fullmatch(repos[0]) or vendor(repos[0]) or repos[0].lower() in never:
-        return refused(f"{agent} has no one devops repository in the door's file, so the door reads no backup script "
-                       f"for it", **common)
+        return refused(f"{agent} does not hold the one repository of the backup script, under one name, in the door's "
+                       f"file, so the door reads no backup script for it", **common)
     repo = repos[0]
-    # One source for the host, under one kind (T-13943): GitHub reads a name in any case, and the access file's keys
-    # are exact text, so the same repository can stand in it twice.
+    # One source for the host (T-13943): GitHub reads a name in any case, and the access file's keys are exact text, so
+    # the same repository can stand in it twice.
     listed = [(name.casefold(), entry.get("kind"), (a.get("servers") or {}).get(host) == "fix")
               for a in (access.get("agents") or {}).values() if isinstance(a, dict)
               for name, entry in (a.get("repos") or {}).items() if isinstance(entry, dict)]
-    sources = sorted({name for name, kind, holds in listed if kind == "devops" and holds})
-    if sources != [repo.casefold()]:
+    sources = sorted({name for name, kind, holds in listed if kind == "devops" and holds} | {repo.casefold()})
+    if len(sources) > 1:
         return refused(f"the door's file gives the agents that hold Fix on {host} different devops repositories "
                        f"({', '.join(sources)}): the backup script of {host} has one source, so nothing is installed "
                        f"until the owner's file names one", **common)
-    if any(name == repo.casefold() and kind != "devops" for name, kind, _holds in listed):
-        return refused(f"the door's file lists {repo} as another kind than devops in an agent's entry, in whatever "
-                       f"case of its name: nothing is installed until the owner's file lists it as devops only",
-                       **common)
+    if any(name == repo.casefold() and kind not in BACKUP_KINDS for name, kind, _holds in listed):
+        return refused(f"the door's file lists {repo} as another kind than devops or app in an agent's entry, in "
+                       f"whatever case of its name: nothing is installed until the owner's file lists it as one of "
+                       f"these only", **common)
     facts, file_at = lookups.get("commit_facts"), lookups.get("file_at")
     if not facts or not file_at or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", host) or ".." in host:
         return refused(f"the door reads no backup script of {repo} for {host}", **common)
+    same = sorted(name for name in access.get("hosts") or {} if backup_host(name) == backup_host(host))
+    if len(same) > 1:           # one list cannot say what two servers hold (BACKUP_SHORT)
+        return refused(f"{' and '.join(same)} of the door's file have one folder in {repo}, "
+                       f"hosts/{backup_host(host)}/: its list pins the backup script of one server only, so nothing "
+                       f"is installed", **common)
     got = facts(repo, commit, BACKUP_BRANCH)
     if not isinstance(got, dict):
         return refused(f"{commit} is no commit of {repo}", **common)
@@ -794,23 +849,42 @@ def decide_backup(access, agent, me, host, h, commit, content, lookups, common):
     if got.get("on_main") is not True:
         return refused(f"{commit} is not on {BACKUP_BRANCH} of {repo}: the backup script comes only from there",
                        **common)
-    data, pins = file_at(repo, BACKUP_SOURCE, commit), BACKUP_PINS.format(host=host)
+    data, pins = file_at(repo, BACKUP_SOURCE, commit), BACKUP_PINS.format(host=backup_host(host))
     if not isinstance(data, bytes) or not data or len(data) > OPS_ROOT.FILE_MAX:
         return refused(f"{repo} has no file {BACKUP_SOURCE} at {commit} that the door can send", **common)
-    digest, pin = hashlib.sha256(data).hexdigest(), backup_pin(file_at(repo, pins, commit))
+    listed = file_at(repo, pins, commit)
+    digest, pin = hashlib.sha256(data).hexdigest(), backup_pin(listed)
     if pin is None:
         return refused(f"{repo} names no host {host} at {commit}: {pins} has no one line of "
                        f"{OPS_ROOT.BACKUP_SCRIPT} there", **common)
     if pin != digest:
         return refused(f"{BACKUP_SOURCE} at {commit} has the sha256 {digest}, and {host}'s pin there is {pin}: "
                        f"nothing is installed", **common)
-    if backup_pin(file_at(repo, pins, str(got.get("head")))) != digest:
+    head = str(got.get("head"))
+    now_listed = file_at(repo, pins, head)
+    if backup_pin(now_listed) != digest:
         return refused(f"the head of {BACKUP_BRANCH} of {repo} pins another {OPS_ROOT.BACKUP_SCRIPT} for {host} than "
                        f"{commit} does: never an older one", **common)
-    second = backup_second_pin(repo, host, digest, (commit, str(got.get("head"))), lookups)
+    second = backup_second_pin(repo, host, digest, (commit, head), lookups)
     if second:
         return refused(second, **common)
-    return ("bytes", data, repo, str(got.get("head")))      # the head that these checks read: door.py reads it again
+    value = ("bytes", data, repo, head)         # the head that these checks read: door.py reads it again
+    unsaid = backup_unsaid(repo, ((BACKUP_SOURCE, commit, data), (pins, commit, listed), (pins, head, now_listed),
+                                  (BACKUP_SOURCE, head, file_at(repo, BACKUP_SOURCE, head))), lookups)
+    if unsaid is None:
+        return value
+    return Decision("full", f"the door's own note does not show the owner's yes to {unsaid}: {BACKUP_FORM} of {commit} "
+                            f"on {host} needs the owner's yes",
+                    form=BACKUP_FORM, args=[commit], window=OPS_ROOT.FORMS[BACKUP_FORM]["window"],
+                    value=(*value, ((BACKUP_SOURCE, data), (pins, listed))),    # whose older yes this one ends (act)
+                    hash_content=f"\nsha256 {digest}\n".encode(),
+                    note=f" Say on the card, in plain words, that this installs the backup script of this commit on "
+                         f"{host} as root and writes its SHA-256 into the server's list, that it starts no backup now "
+                         f"and later backups run with it, what changed in {unsaid} since the owner's last yes to that "
+                         f"file, if there was one, and give the commit and the script's sha256, {digest}. For more "
+                         f"than one server, "
+                         f"send the script and their lists as one commit through the door instead: one yes to that "
+                         f"commit covers each of them.", **common)
 
 
 # ---------------------------------------------------------------- workflow files (new-projects plan N5)

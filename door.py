@@ -134,6 +134,7 @@ OFF_ON_FILE = STATE + "/off-on.json"        # the server of each project that a 
 APPROVALS_FILE = STATE + "/approvals.json"  # the owner's signed yeses for exact calls that are his, from the hub
 APPROVED_FILE = STATE + "/approved.json"    # the yeses that were used: each lets its one call through once
 APPROVAL_DAYS = 7                           # a signed yes older than this lets nothing through
+BACKUP_YES_FILE = STATE + "/backup-yes.json"  # the backup script and the lists that the owner said yes to, by SHA-256
 TASK = re.compile(r"T-[1-9][0-9]{0,17}")    # a task's code, as a caller names the task that it works in
 YES_READ_EVERY = 2                          # seconds between two reads of the hub's signed statements that a call
                                             # asks for (Door.yes_read): a caller that repeats a refused call asks the
@@ -688,6 +689,15 @@ def read_json(path, default):
             return json.load(f)
     except (OSError, ValueError):
         return default
+
+
+@contextlib.contextmanager
+def backup_note_first(kept):
+    "A change of the door's note of the owner's yes that comes before the act itself: with a full disk, no act at all."
+    try:
+        yield
+    except OSError as e:
+        raise Refused(f"the door could not write its note of the owner's yes ({e.strerror}), so {kept}") from None
 
 
 def write_json(path, data, mode=0o600, group=None, sync=False, named=False):
@@ -2229,7 +2239,8 @@ class Door:
             content = (content or b"") + d.hash_content
         sha = call_hash(target, op, recorded_args(target, op, args), content)
         hashed = d.kind in ("own", "full")      # a refusal of these two kinds is the owner's to lift: it gives the hash
-        full_host = d.host if d.kind == "full" else None
+        # Full access is the owner's word for root scripts: another form that asks stays a yes of its own (B-668)
+        full_host = d.host if d.kind == "full" and d.form == "run" else None
 
         def owners_word():
             """(Full access on the call's host, the owner's signed yes to this call, now used, and what of this call
@@ -2457,7 +2468,7 @@ class Door:
         """backup-script-install, right before its bytes go to the host: the branch still has the head that the
         decision read (door_targets.decide_backup). A call that waited for its host behind another one, while the
         branch took a newer script or pin, sends nothing: the caller's next call is decided on the new head."""
-        _kind, _data, repo, head = d.value
+        repo, head = d.value[2:4]
         branch = door_targets.BACKUP_BRANCH
         try:
             now_head = GitHub(self, access, repo).head(branch)
@@ -2489,6 +2500,9 @@ class Door:
                 stdin = self.runner_input(access, d.value) if d.value[0] == "runner" else self.setting(access, d.value)
             if d.value and d.value[0] == "bytes":       # under the host's lock, after the wait for it (run)
                 self.backup_head(access, d)
+                if d.kind == "approved":
+                    with backup_note_first("nothing was installed"):
+                        self.end_backup_yes(d.value[2], d.value[4])
             status, out = self.ssh(access["hosts"][d.host], req, stdin)
             if status == 3:             # ops-root refused it before it ran, and before a script armed the timer
                 said = out.strip().removeprefix("refused: ")
@@ -2527,7 +2541,13 @@ class Door:
         if "files" in plan:
             if plan.get("sources"):         # before the commit: a door that stops between them holds the key records
                 self.sources_due(plan["repo"], add=plan["sources"])
+            if d.kind == "approved":        # the owner's signed yes to this exact commit, and no other word (call)
+                with backup_note_first("nothing was committed"):
+                    self.keep_backup_yes(plan)
             out = hub.commit(plan)
+            if d.kind == "approved":
+                with contextlib.suppress(OSError):      # the commit is made: with no note, the form asks the owner
+                    self.keep_backup_yes(plan, hub.commit_sha)
             self.keep_objects(plan, out)
             if plan.get("checks"):          # a GitOps commit: the agent learns how its checks ended, at once
                 passed, words = hub.wait_checks(hub.commit_sha, hub.commit_branch)
@@ -2569,6 +2589,43 @@ class Door:
                 mine.pop(done, None)
                 write_json(SOURCES_FILE, held, sync=True)
             return sorted(mine)
+
+    def keep_backup_yes(self, plan, commit=None):
+        """The door's note of a commit that it made with the owner's signed yes (act): the SHA-256 of the backup
+        script and of each host's list in it, for the form that installs that script (door_targets.backup_unsaid).
+        One note for each file, of the newest such commit. With no commit the files of the plan lose theirs: act
+        calls that before the commit, so that a door that stops between the two asks the owner once more, and never
+        keeps an older yes. Only these files of the one repository are noted, and a deleted file has no note."""
+        files = [(path, data) for path, data, _mode in plan["files"] if door_targets.backup_yes_path(path)]
+        if not files or not door_targets.backup_repo(plan["repo"]):
+            return
+        with self.lock:
+            held = read_json(BACKUP_YES_FILE, {})
+            held = held if isinstance(held, dict) else {}
+            for path, data in files:
+                key = f"{plan['repo'].casefold()}:{path}"
+                held.pop(key, None)
+                if commit and data is not None:
+                    held[key] = {"sha256": hashlib.sha256(data).hexdigest(), "commit": commit, "at": round(now())}
+            write_json(BACKUP_YES_FILE, held, sync=True)
+
+    def end_backup_yes(self, repo, files):
+        """An install that the owner said yes to is about to run (act): that yes is newer than the notes, so the note of
+        the script and of that host's list ends where it is of other bytes. Without this, a push that brings the older
+        file back installs it with no question. No note comes from it: that yes is for one server, once."""
+        with self.lock:
+            held = read_json(BACKUP_YES_FILE, {})
+            ended = [key for path, data in files if (key := f"{repo.casefold()}:{path}") in held
+                     and self.backup_yes(repo, path) != hashlib.sha256(data).hexdigest()] \
+                if isinstance(held, dict) else []
+            if ended:
+                write_json(BACKUP_YES_FILE, {key: held[key] for key in held if key not in ended}, sync=True)
+
+    def backup_yes(self, repo, path):
+        "The SHA-256 of a file that the owner said yes to (keep_backup_yes), or None: no note, or one that is not read."
+        held = read_json(BACKUP_YES_FILE, {})
+        entry = held.get(f"{repo.casefold()}:{path}") if isinstance(held, dict) else None
+        return entry.get("sha256") if isinstance(entry, dict) else None
 
     def keep_objects(self, plan, out):
         """What a GitOps commit through the door removed and added (door_targets.commit_objects), once it is made. A
@@ -2660,6 +2717,7 @@ class Door:
                  "commit_facts": lambda name, sha, branch: GitHub(self, access, name).commit_facts(sha, branch),
                  "file_at": lambda name, path, at: GitHub(self, access, name).file_at_head(path, at, sure=True),
                  "tree_at": lambda name, at: GitHub(self, access, name).head_entries(at),    # the whole tree, or Stop
+                 "backup_yes": self.backup_yes,
                  "made_app": lambda app: [r for r in (read_json(REPOS_FILE, {}).get("made") or {}).values()
                                           if isinstance(r, dict) and r.get("app") == app]}
         if kind not in ("commit", "gitops", "deploy") or not door_targets.REPO.fullmatch(repo):

