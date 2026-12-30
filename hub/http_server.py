@@ -2181,7 +2181,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 with area("activity"):         # a usage reading comes every 30 s: the apps read it on their clock
                     q("INSERT INTO agent_usage(name,data) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET data=excluded.data",
                       (agent, json.dumps(data)))
-                limit_reading(agent, data.get("limits"), now())
+                limit_reading(agent, data.get("limits"), now(), old.get("limits"))
                 limit_account(agent, now())     # a reading that names another account ends this agent's hold
             # helper features session_kinds and session_models: this hub takes each session's four kinds, and its
             # tokens by model (usage.Collector.send)

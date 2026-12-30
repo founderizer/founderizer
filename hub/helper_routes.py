@@ -3102,9 +3102,11 @@ class HelperRoutes:
         if not self.allowed(agent):
             return
         f = self.form()
-        reset, runtime = f.get("resets_at"), f.get("runtime")
-        if reset is not None and (not isinstance(reset, (int, float)) or isinstance(reset, bool) or not math.isfinite(reset)):
-            return self.json(400, {"error": "resets_at must be a number or null"})
+        reset, runtime, at = f.get("resets_at"), f.get("runtime"), f.get("at")
+        for name, value in (("resets_at", reset), ("at", at)):
+            if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool)
+                                      or not math.isfinite(value)):
+                return self.json(400, {"error": f"{name} must be a number or null"})
         if runtime is not None and not isinstance(runtime, str):
             return self.json(400, {"error": "runtime must be a runtime name or null"})
         with LOCK:
@@ -3114,9 +3116,12 @@ class HelperRoutes:
             # the episode: its report starts nothing while its hold is open (start_limit), and the helper sends such a
             # record only while it is less than 900 seconds old (fleet.py, report_limit). So one case starts a second
             # hold of an hour: a usage reading ended the hold early, and the helper started again in that time. The
-            # next reading that shows the windows open ends that hold too (limit_reading).
+            # next reading that shows the windows open ends that hold too (limit_reading). And an episode can end before
+            # its reset (limit_reading, leave_limit): a turn refused after that end, by the time of its record (`at`;
+            # an earlier helper sends none), is a new limit with the same reset, and holds the agent again.
             seen = reset is not None and q1("SELECT 1 FROM agent_limits WHERE agent=? AND until=? AND reset_known=1 "
-                                            f"AND {LIMIT_ROUTE_SQL}='primary'", (agent, reset))     # its own route
+                                            f"AND {LIMIT_ROUTE_SQL}='primary' AND (ended IS NULL OR ? IS NULL OR "
+                                            "ended>=?)", (agent, reset, at, at))        # its own route
             if (runtime is None or runtime == agents()[agent].get("runtime")) and not seen:
                 start_limit(agent, reset)
             lim = active_limit(agent)
