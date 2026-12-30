@@ -6441,10 +6441,10 @@ class UserMemory(HostCase):
     def path(self, uid=1001):
         return f"/etc/systemd/system/user-{uid}.slice.d/50-fleet-user-memory.conf"
 
-    def text(self, high, top):
+    def text(self, top):
         return ("# Founderizer writes this file (ops-root user-memory): the most memory that this user's processes\n"
                 "# hold together, under the cap of all users together. To undo it: user-memory <user> off\n"
-                f"[Slice]\nMemoryHigh={high}M\nMemoryMax={top}M\nMemorySwapMax=512M\n")
+                f"[Slice]\nMemoryMax={top}M\nMemorySwapMax=512M\n")
 
     def test_it_is_a_rule_form_that_writes_and_the_door_lets_it_run_on_a_rule_only_machine_of_the_fleet(self):
         f = ROOT.FORMS["user-memory"]
@@ -6462,7 +6462,7 @@ class UserMemory(HostCase):
 
     def test_a_cap_in_range_writes_the_drop_in_root_s_0644_and_reloads_once(self):
         said = self.call("user-memory", "fleet-ada", "4096")
-        self.assertEqual(self.get(self.path()), self.text(3686, 4096))      # 90% of 4096 is 3686.4: down to 3686
+        self.assertEqual(self.get(self.path()), self.text(4096))
         self.assertEqual(stat.S_IMODE(os.stat(self.tmp + self.path()).st_mode), 0o644)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(self.tmp + self.path())).st_mode), 0o755)
         self.assertEqual(self.reloads, [("daemon-reload",)])
@@ -6470,14 +6470,20 @@ class UserMemory(HostCase):
         self.assertIn("4096 MiB", said)
         self.assertEqual([n for n in os.listdir(os.path.dirname(self.tmp + self.path()))], ["50-fleet-user-memory.conf"])
         self.call("user-memory", "fleet-ada", "1001")                       # a new value takes the old one's place
-        self.assertEqual(self.get(self.path()), self.text(900, 1001))       # 900.9: down to 900, never up
+        self.assertEqual(self.get(self.path()), self.text(1001))
 
-    def test_the_90_percent_rounds_down_for_each_value(self):
-        for mib in (256, 257, 1000, 1001, 1009, 1010, 7168):
+    def test_the_form_run_again_takes_the_limit_that_only_slows_out_of_a_file_from_before(self):
+        """Over MemoryHigh the kernel slows every process of the user, also the sessions that need no more memory. A
+        file without it changes nothing before a reload, also with the same cap as before."""
+        os.mkdir(os.path.dirname(self.tmp + self.path()))
+        for mib in (256, 1001, 7168):
             with self.subTest(mib=mib):
-                self.call("user-memory", "fleet-ada", str(mib))
-                self.assertEqual(self.get(self.path()), self.text(mib * 9 // 10, mib))
-                self.assertLessEqual(mib * 9 // 10, mib * 0.9)
+                self.put(self.path(), f"[Slice]\nMemoryHigh={mib * 9 // 10}M\nMemoryMax={mib}M\nMemorySwapMax=512M\n")
+                self.reloads.clear()
+                said = self.call("user-memory", "fleet-ada", str(mib))
+                self.assertEqual(self.get(self.path()), self.text(mib))
+                self.assertEqual(self.reloads, [("daemon-reload",)])
+                self.assertNotIn("slows", said)
 
     def test_the_lower_bound_is_256_mib(self):
         with self.assertRaisesRegex(ROOT.Refused, "256"):
@@ -6551,7 +6557,7 @@ class UserMemory(HostCase):
         said = self.call("user-memory", "fleet-ada", "off")
         self.assertIn("no memory cap of its own", said)
         self.assertFalse(os.path.lexists(self.tmp + self.path()))
-        self.assertEqual(self.get(self.path(1002)), self.text(921, 1024))   # another user's cap stays
+        self.assertEqual(self.get(self.path(1002)), self.text(1024))         # another user's cap stays
         self.assertEqual(self.reloads, [("daemon-reload",)])
         self.reloads.clear()
         self.assertIn("had no memory cap", self.call("user-memory", "fleet-ada", "off"))
@@ -6592,7 +6598,7 @@ class UserMemory(HostCase):
     def test_off_by_uid_takes_away_a_cap_whose_user_is_gone(self):
         folder = "/etc/systemd/system/user-1077.slice.d"
         os.makedirs(self.tmp + folder)
-        self.put(folder + "/50-fleet-user-memory.conf", self.text(460, 512))
+        self.put(folder + "/50-fleet-user-memory.conf", self.text(512))
         said = self.call("user-memory", "1077", "off")
         self.assertIn("uid 1077 has no memory cap of its own now", said)
         self.assertFalse(os.path.lexists(self.tmp + folder))
@@ -6928,10 +6934,10 @@ class UserMemoryHealth(Health):
     def test_a_cap_above_the_bound_of_now_is_marked(self):
         self.users(("fleet-ada", 1001, ("agents",)), ("fleet-otto", 1002, ("agents",)))
         self.cap(1001, "[Slice]\nMemoryHigh=2250M\nMemoryMax=2500M\n")
-        self.cap(1002, "[Slice]\nMemoryHigh=1843M\nMemoryMax=2048M\n")
+        self.cap(1002, "[Slice]\nMemoryMax=2048M\n")                # as the form writes it now
         part = self.part(self.call("health"))
         self.assertIn("  fleet-ada: 2500 MiB, slows at 2250 MiB, above the 2048 MiB that user-memory gives now\n"
-                      "  fleet-otto: 2048 MiB, slows at 1843 MiB\n", part)
+                      "  fleet-otto: 2048 MiB\n", part)
         os.remove(self.tmp + "/sys/fs/cgroup/user.slice/memory.max")     # no bound: nothing to be above
         self.assertNotIn("above", self.part(self.call("health")))
 

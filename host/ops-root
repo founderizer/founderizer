@@ -2258,7 +2258,7 @@ def do_inventory(req, data):
 # name (the kernel's 15 characters), the kernel's own lines of the journal, which only the kernel and root write, and
 # journald's and systemd-oomd's own lines, by the unit that journald itself names for them. Of two kinds of file alone,
 # which only root writes, it reads the content: user-memory's own drop-ins, of which it gives only the digits of their
-# two limits (health_user_caps), and the one line of the outgoing gate's step (health_gate). A name and a line are what
+# limits (health_user_caps), and the one line of the outgoing gate's step (health_gate). A name and a line are what
 # the host says: every control character in them is replaced, and each line is cut.
 HEALTH_LINES = 20           # the newest lines of each kind and boot that the answer gives
 HEALTH_LINE = 300           # characters of one line of the journal in the answer
@@ -2621,10 +2621,13 @@ def user_memory_bound():
 
 
 def user_memory_text(mib):
-    "The drop-in's bytes for a cap of `mib` MiB: it slows at 90% of it (rounded down), stops at it."
+    """The drop-in's bytes for a cap of `mib` MiB: when that and the swap are full, the kernel ends a process of this
+    user. With no MemoryHigh: over that limit the kernel slows every process of the user, so one command that stays
+    between it and the cap makes all sessions of the agent stand still until somebody ends it (26 December 2026: for
+    22 minutes)."""
     return ("# Founderizer writes this file (ops-root user-memory): the most memory that this user's processes\n"
             "# hold together, under the cap of all users together. To undo it: user-memory <user> off\n"
-            f"[Slice]\nMemoryHigh={mib * 9 // 10}M\nMemoryMax={mib}M\nMemorySwapMax={USER_MEMORY_SWAP}\n")
+            f"[Slice]\nMemoryMax={mib}M\nMemorySwapMax={USER_MEMORY_SWAP}\n")
 
 
 @form("user-memory", help="a memory cap of one agent's user: user-memory <fleet-user> <MiB>|off, from "
@@ -2676,8 +2679,8 @@ def do_user_memory(req, data):
         os.chmod(P(folder), 0o755)      # sudo's umask does not narrow it
     replace(path, user_memory_text(int(value)).encode(), 0o644)
     checked(systemctl("daemon-reload"), None)
-    return (f"{user} has a memory cap of {value} MiB: it slows at {int(value) * 9 // 10} MiB, and the kernel ends "
-            f"its largest process at the cap")
+    return (f"{user} has a memory cap of {value} MiB: when that and its swap ({USER_MEMORY_SWAP} at most) are "
+            f"full, the kernel ends a process of it")
 
 
 def user_cap_files():
@@ -2711,6 +2714,7 @@ def health_user_caps():
         # health_read: a byte that is no UTF-8, or a folder in the file's place, gives "?" and stops nothing
         text = health_read(caps[uid])
         top = re.search(r"(?m)^MemoryMax=([0-9]{1,8})M$", text)
+        # only a file from before has it: the form, run again with a cap that it takes now, takes it out
         high = re.search(r"(?m)^MemoryHigh=([0-9]{1,8})M$", text)
         if not top:
             return "?"
