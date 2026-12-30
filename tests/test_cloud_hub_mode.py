@@ -103,19 +103,55 @@ def owner_json(folder, cert, key, reclaimed=False, revoke_before=0, fleet=FLEET,
 
 
 class GateVersions(unittest.TestCase):
+    TBS, CN = ("X-Cloud-Device-TBS-SHA256", "a" * 64), ("X-Cloud-Device-CN", "owner-1")
+
+    @staticmethod
+    def parse(*lines):
+        """What the hub reads from a head of these lines, as its HTTP server gives them: a name can be there twice."""
+        head = http.client.HTTPMessage()
+        for name, value in lines:
+            head[name] = value
+        return cloud_hub.parse_cloud_headers(head)
+
     def test_the_hub_takes_the_gate_of_this_release_and_of_the_one_before_and_no_other(self):
         """C-M9: root moves the gate after the hub's checkout, so a hub that took its own version alone refused every
         owner request in between; a hub that takes any version takes a gate that it does not know."""
         self.assertIn(cloud_gate.VERSION, cloud_hub.GATE_VERSIONS)
         self.assertLessEqual(len(cloud_hub.GATE_VERSIONS), 2)
-        head = {"X-Cloud-Device-TBS-SHA256": "a" * 64, "X-Cloud-Device-CN": "owner-1"}
-        with patch.object(cloud_hub, "GATE_VERSIONS", frozenset({"1", "2"})):     # the release that moves to "2"
-            for version in ("1", "2"):
-                said = cloud_hub.parse_cloud_headers(dict(head, **{"X-Cloud-Gate-Version": version}))
-                self.assertEqual(said["version"], version)
-            for version in ("", "0", "3", "v1", "1.0"):
+        for version, more in (("1", ()), ("2", (("X-Cloud-CA", "owner"),))):
+            with self.subTest(version=version):
+                said = self.parse(("X-Cloud-Gate-Version", version), self.TBS, self.CN, *more)
+                self.assertEqual((said["version"], said["tbs_sha256"], said["cn"]), (version, "a" * 64, "owner-1"))
+                self.assertEqual(said["ca"], "owner")
+        for version in ("", "0", "3", "v1", "1.0"):
+            for more in ((), (("X-Cloud-CA", "owner"),)):
                 with self.assertRaises(ValueError, msg=version):
-                    cloud_hub.parse_cloud_headers(dict(head, **{"X-Cloud-Gate-Version": version}))
+                    self.parse(("X-Cloud-Gate-Version", version), self.TBS, self.CN, *more)
+
+    def test_a_certificate_whose_ca_is_not_the_owners_is_never_taken_as_the_owners(self):
+        """B-48, step 2b: a gate of version 2 knows two CAs and names the one that vouches for the certificate. Bug: a
+        head with no CA, an unknown one or a server's is read as an owner device's, as each head of version 1 is; or a
+        version 1 gate, which knows one CA, is believed when it names one."""
+        one, two = ("X-Cloud-Gate-Version", "1"), ("X-Cloud-Gate-Version", "2")
+        for name, head in (("no CA", (two,)),
+                           *((f"CA {ca!r}", (two, ("X-Cloud-CA", ca)))
+                             for ca in ("", "worker", "Owner", "hub", "owner,worker", "owner owner")),
+                           ("version 1 with the owner's CA", (one, ("X-Cloud-CA", "owner"))),
+                           ("version 1 with a server's CA", (one, ("X-Cloud-CA", "worker"))),
+                           ("version 1 with an empty CA", (one, ("X-Cloud-CA", "")))):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "X-Cloud-CA"):
+                self.parse(*head, self.TBS, self.CN)
+
+    def test_a_header_of_the_gate_that_is_there_twice_is_refused(self):
+        """Bug: a head with two values of one of the gate's headers is read by its first one alone, and two readers of
+        it can take two callers. The gate sends each header once."""
+        good = (("X-Cloud-Gate-Version", "2"), ("X-Cloud-CA", "owner"), self.TBS, self.CN,
+                ("X-Cloud-Source", "198.51.100.7"))
+        self.assertEqual(self.parse(*good)["source"], "198.51.100.7")
+        for again in (*good, ("X-Cloud-Gate-Version", "1"), ("X-Cloud-CA", "worker"),
+                      ("x-cloud-device-tbs-sha256", "b" * 64), ("X-Cloud-Device-CN", "owner-2")):
+            with self.subTest(again=again), self.assertRaisesRegex(ValueError, "(?i)" + again[0]):
+                self.parse(*good, again)
 
 
 class CloudHub(test_ui_api.OwnerAPI):
@@ -167,11 +203,15 @@ class CloudHub(test_ui_api.OwnerAPI):
     def csr(self):
         return test_cloud_hub._make_p256_csr(self.dir, uuid.uuid4().hex[:8])[1]
 
-    def cloud(self, method, path, cert, key=None, body=None, client="founderizer-swift/1/test", session=None):
+    def cloud(self, method, path, cert, key=None, body=None, client="founderizer-swift/1/test", session=None,
+              gate=(cloud_gate.VERSION, None)):
         """A request as the gate forwards it on the hub's socket, for the certificate `cert`, with the bearer `key`
-        (none: no Authorization at all), the label `client` and the X-Fleet-Session `session`."""
-        head = {"X-Cloud-Gate-Version": cloud_gate.VERSION, "X-Cloud-Device-TBS-SHA256": cert["tbs_sha256"],
+        (none: no Authorization at all), the label `client` and the X-Fleet-Session `session`. `gate`: its version,
+        and the CA that it names (None: none)."""
+        head = {"X-Cloud-Gate-Version": gate[0], "X-Cloud-Device-TBS-SHA256": cert["tbs_sha256"],
                 "X-Cloud-Device-CN": cert["cn"], "X-Cloud-Source": "198.51.100.7", "X-Fleet-Client": client}
+        if gate[1] is not None:
+            head["X-Cloud-CA"] = gate[1]
         if key:
             head["Authorization"] = "Bearer " + key
         if session:
@@ -903,6 +943,20 @@ class Renewal(CloudHub):
                                                 "auth": "cloud_cert_invalid"}))
         self.assertEqual(hub.q1("SELECT COUNT(*) n FROM cloud_device_certs")["n"], 1)
         self.assertFalse(hub.owner_devices())
+
+    def test_the_owner_comes_in_through_a_gate_of_either_version_and_a_servers_certificate_through_none(self):
+        """B-48, step 2b: the hub's half is live one release before the gate of version 2. Bug: the new gate's owner
+        is refused, or a certificate of the servers' CA reaches a route of the owner's, here with the best case for it:
+        the digest, the name and the key of the owner's own certificate."""
+        body = {"csr_pem": self.csr()}
+        for gate, good in ((("1", None), True), (("2", "owner"), True), (("2", "worker"), False), (("2", None), False),
+                           (("1", "worker"), False), (("3", "owner"), False)):
+            with self.subTest(gate=gate):
+                status, said = self.cloud("GET", "/ui/state", self.owner, OWNER_KEY, gate=gate)
+                self.assertEqual((status, said.get("auth")), (200, None) if good else (403, "cloud_cert_invalid"))
+                status, said = self.cloud("POST", "/ui/cloud/certs/renew", self.owner, OWNER_KEY, body, gate=gate)
+                self.assertEqual((status, said.get("auth")), (200, None) if good else (403, "cloud_cert_invalid"))
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM cloud_device_certs")["n"], 3, "a refused head renewed")
 
     def test_a_renewal_comes_through_the_gate_alone(self):
         """Off a cloud hub too: the route has no certificate to renew on the hub's port."""

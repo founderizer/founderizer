@@ -77,6 +77,43 @@ def text_of(pem):
     return ossl("x509", "-noout", "-text", data=pem.encode()).decode()
 
 
+# the two lines of OpenSSL's configuration that make a certificate a CA as each one of the fleet is
+CA_EXT = ("basicConstraints = critical,CA:TRUE,pathlen:0", "keyUsage = critical,keyCertSign,cRLSign")
+
+
+def ca_cert(key, *ext, cn=hubsetup.CLOUD_WORKER_CA_NAME):
+    """The PEM of a self-signed certificate of this key with this CN and these extension lines."""
+    conf = Path(key).with_suffix(".cnf")
+    conf.write_text("\n".join(("[req]", "prompt = no", "distinguished_name = dn", "x509_extensions = ext", "[dn]",
+                               f"CN = {cn}", "[ext]", *ext, "")))
+    return ossl("req", "-x509", "-new", "-key", key, "-sha256", "-days", "10", "-config", conf)
+
+
+def with_public_half_of(key, other):
+    """The PEM of a P-256 key's file whose private number is `other`'s and whose public half is `key`'s."""
+    # SEC1's fixed form of a P-256 key: 7 bytes, the 32 of the private number, then the curve and the public point
+    ours, theirs = (ossl("ec", "-in", one, "-outform", "DER") for one in (key, other))
+    assert ours[:7] == bytes.fromhex("30770201010420")
+    return (b"-----BEGIN EC PRIVATE KEY-----\n" + base64.encodebytes(theirs[:39] + ours[39:])
+            + b"-----END EC PRIVATE KEY-----\n")
+
+
+@contextlib.contextmanager
+def other_users():
+    """A system on which the steps can give a file to any user, as root can: each owner that fchown sets is kept by the
+    file's inode, and lstat says it. Gives that record, inode -> (uid, gid)."""
+    owners, lstat = {}, os.lstat
+
+    def fchown(fd, uid, gid):
+        owners[os.fstat(fd).st_ino] = (uid, gid)
+
+    def said(path, **more):
+        info = lstat(path, **more)
+        return os.stat_result((*info[:4], *owners.get(info.st_ino, info[4:6]), *info[6:10]))
+    with patch.object(hubsetup.os, "fchown", fchown), patch.object(hubsetup.os, "lstat", said):
+        yield owners
+
+
 def statement(csr_sha256, *, fleet=FLEET, at=None, **more):
     """The owner's create statement as the owner's app writes it: Python's sorted, compact JSON of its eight keys."""
     body = {"v": 1, "kind": "cloud-create", "fleet": fleet, "csr_sha256": csr_sha256, "owner_key_sha256": BEARER,
@@ -327,8 +364,7 @@ class Pair(CloudCase):
             shutil.copyfile(self.root + hubsetup.CLOUD_CA + "/hub-ca" + end, ca / ("worker-ca" + end))
         with self.assertRaisesRegex(hubsetup.Stop, "has the name 'founderizer-hub-ca'"):
             hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL)
-        ossl("req", "-x509", "-new", "-key", ca / "worker-ca.key", "-subj", f"/CN={hubsetup.CLOUD_WORKER_CA_NAME}",
-             "-days", "10", "-out", ca / "worker-ca.crt")
+        (ca / "worker-ca.crt").write_bytes(ca_cert(ca / "worker-ca.key", *CA_EXT))
         with self.assertRaisesRegex(hubsetup.Stop, "has the Hub CA's key"):
             hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL)
         self.assertFalse(self.path(hubsetup.CLOUD_GATE_WORKER_CA).exists())
@@ -345,15 +381,13 @@ class Pair(CloudCase):
         other = self.tmp / "other"
         hubsetup.cloud_ca(str(other), ME, OPENSSL, stem="worker-ca", cn="another-ca")
         another, _csr = make_csr(self.tmp, "another")
-        # SEC1's fixed form of a P-256 key: 7 bytes, the 32 of the private number, then the curve and the public point
-        ours, theirs = (ossl("ec", "-in", one, "-outform", "DER") for one in (key, another))
-        self.assertEqual(ours[:7], bytes.fromhex("30770201010420"))
-        forged = (b"-----BEGIN EC PRIVATE KEY-----\n" + base64.encodebytes(theirs[:39] + ours[39:])
-                  + b"-----END EC PRIVATE KEY-----\n")
+        p384 = self.tmp / "p384.key"
+        ossl("ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out", p384)
         for name, files in (("another CN", {key: (other / "worker-ca.key").read_bytes(),
                                             crt: (other / "worker-ca.crt").read_bytes()}),
                             ("another key", {key: another.read_bytes()}),
-                            ("only the public half", {key: forged}),
+                            ("only the public half", {key: with_public_half_of(key, another)}),
+                            ("a whole pair on another curve", {key: p384.read_bytes(), crt: ca_cert(p384, *CA_EXT)}),
                             ("no key", {key: b"no key\n"}),
                             ("no certificate", {crt: b"no certificate\n"}),
                             ("two certificates", {crt: good[crt] * 2})):
@@ -378,6 +412,119 @@ class Pair(CloudCase):
         shutil.copyfile(another, ca / "hub-ca.key")
         with self.assertRaisesRegex(hubsetup.Stop, r"hub-ca\.key"):
             hubsetup.cloud_ca(str(ca), ME, OPENSSL)
+
+    def test_a_matching_pair_that_is_no_ca_as_ours_is_never_used_or_given_to_the_gate(self):
+        """Bug (B-587): the key is the certificate's and the name is right, but the certificate is no CA, may sign
+        another CA, or may not sign certificates. Root says "there", and every reader refuses what the hub signs, or
+        takes a CA below ours."""
+        self.hub_with_server()
+        gates, limits, usage = self.path(hubsetup.CLOUD_GATE_WORKER_CA), *CA_EXT
+        self.assertEqual(hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL), "made")
+        gates.unlink()
+        for stem, folder, cn, again in (
+                ("hub-ca", hubsetup.CLOUD_CA, hubsetup.CLOUD_CA_NAME,
+                 lambda: hubsetup.cloud_ca(self.root + hubsetup.CLOUD_CA, ME, OPENSSL)),
+                ("worker-ca", hubsetup.CLOUD_WORKER_CA, hubsetup.CLOUD_WORKER_CA_NAME,
+                 lambda: hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL))):
+            key, crt = self.path(f"{folder}/{stem}.key"), self.path(f"{folder}/{stem}.crt")
+            made = crt.read_bytes()
+            for name, ext in (("no CA", ("basicConstraints = critical,CA:FALSE", usage)),
+                              ("no limits", (usage,)),
+                              ("no path length", ("basicConstraints = critical,CA:TRUE", usage)),
+                              ("a CA below it", ("basicConstraints = critical,CA:TRUE,pathlen:1", usage)),
+                              ("limits that a reader may pass over", ("basicConstraints = CA:TRUE,pathlen:0", usage)),
+                              ("no usage", (limits,)),
+                              ("no signing of certificates", (limits, "keyUsage = critical,cRLSign")),
+                              ("a device's usage", (limits, "keyUsage = critical,digitalSignature"))):
+                crt.write_bytes(ca_cert(key, *ext, cn=cn))
+                with self.subTest(stem=stem, name=name):
+                    with self.assertRaisesRegex(hubsetup.Stop, rf"{stem}\.crt"):
+                        again()
+                    self.assertFalse(gates.exists(), "the gate got a CA that was not checked")
+            crt.write_bytes(ca_cert(key, *CA_EXT, cn=cn))       # the same way with our own lines is a CA of ours
+            with self.subTest(stem=stem, name="as ours"):
+                self.assertIn(again(), ("there", "copied"))
+            crt.write_bytes(made)
+            gates.unlink(missing_ok=True)
+
+    def test_a_ca_out_of_its_time_is_never_used_or_given_to_the_gate(self):
+        """Bug (B-587): a CA whose time is over, or has not come by this server's clock, is "there", and every reader
+        refuses each certificate of it. Its first and its last second are inside its time (RFC 5280 4.1.2.5)."""
+        self.hub_with_server()
+        gates, crt = self.path(hubsetup.CLOUD_GATE_WORKER_CA), self.path(hubsetup.CLOUD_WORKER_CA + "/worker-ca.crt")
+        hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL)
+        first, last = hubsetup.cert_validity(hubsetup._pem(crt.read_text(), "CERTIFICATE"))
+        for name, at, good in (("before", first - 1, False), ("the first second", first, True),
+                               ("the last second", last, True), ("after", last + 1, False)):
+            gates.unlink(missing_ok=True)
+            with self.subTest(name=name), patch.object(hubsetup.time, "time", return_value=float(at)):
+                if good:
+                    self.assertEqual(hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL), "copied")
+                else:
+                    with self.assertRaisesRegex(hubsetup.Stop, r"worker-ca\.crt"):
+                        hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL)
+                self.assertEqual(gates.exists(), good)
+
+    def test_a_repair_signs_with_a_checked_p256_key_alone(self):
+        """Bug (B-587): a key alone in the CA's folder gets its certificate before anybody looked at the key, so root
+        signs with a key on another curve, or with one whose private number is not that of its public half."""
+        self.hub_with_server()
+        ca, gates = Path(self.root + hubsetup.CLOUD_WORKER_CA), self.path(hubsetup.CLOUD_GATE_WORKER_CA)
+        hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL)
+        key, crt = ca / "worker-ca.key", ca / "worker-ca.crt"
+        good, (another, _csr) = key.read_bytes(), make_csr(self.tmp, "another")
+        ran, ssl_of = [], hubsetup._ssl
+
+        def recorded(openssl, *args, **more):
+            ran.append(args[0])
+            return ssl_of(openssl, *args, **more)
+        for name, data in (("another curve", ossl("ecparam", "-name", "secp384r1", "-genkey", "-noout")),
+                           ("no curve", ossl("genrsa", "2048")),
+                           ("only the public half", with_public_half_of(key, another)),
+                           ("no key", b"no key\n"),
+                           ("our key", good)):
+            key.write_bytes(data)
+            crt.unlink(missing_ok=True)
+            gates.unlink(missing_ok=True)
+            ran.clear()
+            with self.subTest(name=name), patch.object(hubsetup, "_ssl", recorded):
+                if data == good:
+                    self.assertEqual(hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL), "repaired")
+                    self.assertIn("req", ran)
+                else:
+                    with self.assertRaisesRegex(hubsetup.Stop, r"worker-ca\.key"):
+                        hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL)
+                    self.assertNotIn("req", ran, "root signed with a key that nobody checked")
+                    self.assertEqual((crt.exists(), gates.exists(), key.read_bytes()), (False, False, data))
+
+    def test_a_key_that_others_can_read_is_closed_before_it_is_read(self):
+        """Bug (B-587): a restored key keeps its open mode until the whole pair was checked, and for good when the pair
+        is refused: 0600 is set on the open key before its first byte is read, also before a repair."""
+        self.hub_with_server()
+        ca, gates = Path(self.root + hubsetup.CLOUD_WORKER_CA), self.path(hubsetup.CLOUD_GATE_WORKER_CA)
+        hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL)
+        key, crt = ca / "worker-ca.key", ca / "worker-ca.crt"
+        pread, modes = os.pread, []
+
+        def read(fd, *args):
+            info = os.fstat(fd)
+            if info.st_ino == key.stat().st_ino:
+                modes.append(stat.S_IMODE(info.st_mode))
+            return pread(fd, *args)
+        for name, harm, said in (("there", lambda: None, "there"),
+                                 ("a repair", lambda: (crt.unlink(), gates.unlink()), "repaired"),
+                                 ("refused", lambda: crt.write_bytes(b"no certificate\n"), None)):
+            harm()
+            key.chmod(0o644)
+            modes.clear()
+            with self.subTest(name=name), patch.object(hubsetup.os, "pread", read):
+                if said:
+                    self.assertEqual(hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL), said)
+                else:
+                    with self.assertRaises(hubsetup.Stop):
+                        hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL)
+                self.assertEqual(set(modes), {0o600}, "the key was read while others could read it too")
+                self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
 
     def test_a_restored_key_gets_its_mode_back(self):
         """Bug (B-484): a restore leaves the CA's key readable by others, and the next pass keeps it so."""
@@ -408,18 +555,38 @@ class Pair(CloudCase):
                 self.assertEqual(gates.read_bytes(), known)
 
     def test_the_gates_copy_comes_back_when_the_ca_is_there(self):
-        """Bug: the gate's copy is lost or changed, and a pass that finds the CA leaves the gate without it."""
+        """Bug: the gate's copy is lost or closed to the gate, and a pass that finds the CA leaves the gate without
+        it."""
         self.hub_with_server()
         hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL)
         gates, crt = self.path(hubsetup.CLOUD_GATE_WORKER_CA), self.path(hubsetup.CLOUD_WORKER_CA + "/worker-ca.crt")
         kept = crt.read_bytes()
-        for name, harm in (("lost", gates.unlink), ("changed", lambda: gates.write_bytes(b"another\n")),
-                           ("mode", lambda: gates.chmod(0o600))):
+        for name, harm in (("lost", gates.unlink), ("mode", lambda: gates.chmod(0o600))):
             harm()
             with self.subTest(name=name):
                 hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL)
                 self.assertEqual((gates.read_bytes(), stat.S_IMODE(gates.stat().st_mode)), (kept, 0o644))
                 self.assertEqual(crt.read_bytes(), kept)
+
+    def test_a_gates_copy_that_is_another_one_stays_and_stops_the_step(self):
+        """Bug (B-587): a valid worker CA that is not the one of the gate's copy replaces that copy with no word, so the
+        gate would trust another CA at its next start and refuse every server that has a certificate already. What is
+        in the copy decides nothing: a person looks at each copy that is not this CA's certificate alone."""
+        self.hub_with_server()
+        hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL)
+        gates, ca = self.path(hubsetup.CLOUD_GATE_WORKER_CA), Path(self.root + hubsetup.CLOUD_WORKER_CA)
+        files = {path: path.read_bytes() for path in (ca / "worker-ca.key", ca / "worker-ca.crt")}
+        ours, (another, _csr) = files[ca / "worker-ca.crt"], make_csr(self.tmp, "another")
+        theirs = ca_cert(another, *CA_EXT)
+        for name, copy in (("another CA", theirs), ("this CA and another", ours + theirs), ("no certificate", b"x\n"),
+                           ("nothing", b"")):
+            gates.write_bytes(copy)
+            with self.subTest(name=name):
+                with self.assertRaises(hubsetup.Stop) as stopped:
+                    hubsetup.cloud_worker_ca(self.root, ME, ME, OPENSSL)
+                self.assertIn(f"remove {hubsetup.CLOUD_GATE_WORKER_CA}", str(stopped.exception))
+                self.assertEqual(gates.read_bytes(), copy)
+                self.assertEqual({path: path.read_bytes() for path in files}, files)
 
     def test_the_hubs_user_gets_the_ca_and_root_keeps_the_gates_copy(self):
         """Bug: the two owners are swapped or are one: the hub cannot sign with the key, or its user can change the CA
@@ -441,6 +608,23 @@ class Pair(CloudCase):
 class FirstBoot(FleetCase):
     """The two CAs of a new hub."""
 
+    def test_each_first_boot_gives_the_cas_to_the_hubs_user_and_the_gates_copies_to_root(self):
+        """Bug (B-587): the first boot swaps the two owners, or leaves a CA that is there with the owner that a restore
+        gave it, so the hub cannot sign or its user can change what the gate trusts."""
+        hubs, gate, roots = (4001, 4002), (4003, 4004), (5001, 5002)
+        users = {hubsetup.CLOUD_GATE_USER: gate, "root": roots}
+        want = {hubsetup.CLOUD_GATE_CA: roots, hubsetup.CLOUD_GATE_WORKER_CA: roots}
+        for folder, stem in ((hubsetup.CLOUD_CA, "hub-ca"), (hubsetup.CLOUD_WORKER_CA, "worker-ca")):
+            want.update({path: hubs for path in (folder, f"{folder}/.ca-init.lock", f"{folder}/{stem}.key",
+                                                 f"{folder}/{stem}.crt")})
+        with other_users() as owners:
+            for states in (("made", "made"), ("there", "copied")):
+                done = self.first_boot(account=lambda name: users.get(name, hubs))
+                with self.subTest(states=states):
+                    self.assertEqual((done["ca"], done["worker_ca"]), states)
+                    self.assertEqual({path: owners.get(self.path(path).stat().st_ino) for path in want}, want)
+                for path in want:       # a restore as another user, before the second run
+                    owners[self.path(path).stat().st_ino] = (6001, 6002)
 
     def test_the_first_boot_makes_the_worker_ca_once_and_no_route_uses_it_yet(self):
         """Bug (B-48, step 1): a new hub has no worker CA, a second run makes another one, or the CA is in use before
@@ -505,7 +689,7 @@ class Maintenance(CloudCase):
         self.ca = self.path(hubsetup.CLOUD_WORKER_CA)
         self.gates = self.path(hubsetup.CLOUD_GATE_WORKER_CA)
 
-    def maintain(self):
+    def maintain(self, root_ids=ME):
         """`cloud-gate-update` whole, as root's maintenance runs it, with this case's folder for `/`. Returns the lines
         it said; `at_gate` is what the gate's step found at the worker CA's copy, and `system` what it ran."""
         (self.kit / "cloud_gate.py").write_bytes(self.release)
@@ -517,7 +701,7 @@ class Maintenance(CloudCase):
             return gate(str(self.kit), run=self.system, root=self.root, owned=lambda kit: True, python=sys.executable,
                         sleep=lambda seconds: None)
         with patch.object(hubsetup, "as_root"), patch.object(hubsetup, "cloud_own_tree"), \
-                patch.object(hubsetup, "cloud_account", return_value=ME), \
+                patch.object(hubsetup, "cloud_account", return_value=root_ids), \
                 patch.object(hubsetup, "cloud_setup_lock", lambda *args, **more: contextlib.nullcontext()), \
                 patch.object(hubsetup, "KIT", hubsetup.ROOT_KIT), \
                 patch.object(hubsetup, "maintain_cloud_gate", gate_step), \
@@ -550,6 +734,51 @@ class Maintenance(CloudCase):
         self.gates.unlink()
         self.assertEqual(self.maintain(), ["the worker CA: copied"])
         self.assertEqual(self.gates.read_bytes(), made[str(self.gates)][0])
+
+    def test_each_pass_gives_the_ca_to_the_hubs_user_and_the_gates_copy_to_root(self):
+        """Bug (B-587): root's maintenance gives the worker CA to root, or the gate's copy to the hub's user, or leaves
+        a CA that is there with the owner that a restore gave it. The hub's user is the owner of the Hub CA's
+        folder."""
+        hubs, roots, ca = (4001, 4002), (5001, 5002), hubsetup.CLOUD_WORKER_CA
+        want = {**{path: hubs for path in (ca, ca + "/.ca-init.lock", ca + "/worker-ca.key", ca + "/worker-ca.crt")},
+                hubsetup.CLOUD_GATE_WORKER_CA: roots}
+        with other_users() as owners:
+            owners[self.path(hubsetup.CLOUD_CA).stat().st_ino] = hubs
+            for said in (["the worker CA: made"], ["the worker CA: copied"], []):
+                with self.subTest(said=said):
+                    self.assertEqual(self.maintain(root_ids=roots), said)
+                    self.assertEqual({path: owners.get(self.path(path).stat().st_ino) for path in want}, want)
+                for path in want if said != ["the worker CA: copied"] else ():      # a restore as another user
+                    owners[self.path(path).stat().st_ino] = (6001, 6002)
+
+    def test_another_worker_ca_leaves_the_gate_as_it_is_until_a_person_chose_one(self):
+        """Bug (B-587): a backup of another hub, or an old one, puts a whole and valid worker CA back, and root's next
+        pass gives it to the gate. The line names the two ways out, and each of them ends the stop."""
+        self.maintain()
+        mine = {path: path.read_bytes() for path in (self.ca / "worker-ca.key", self.ca / "worker-ca.crt")}
+        copy, before = self.gates.read_bytes(), (self.program.read_bytes(), self.unit.read_bytes())
+        other = self.tmp / "other"
+        hubsetup.cloud_ca(str(other), ME, OPENSSL, stem="worker-ca", cn=hubsetup.CLOUD_WORKER_CA_NAME)
+        theirs = {path: (other / path.name).read_bytes() for path in mine}
+
+        def put(files):
+            for path, data in files.items():
+                path.write_bytes(data)
+        put(theirs)
+        for _pass in range(2):
+            said = self.maintain()
+            self.assertEqual(len(said), 1, said)
+            for part in ("the worker CA is not ready", "back from a backup",
+                         f"remove {hubsetup.CLOUD_GATE_WORKER_CA}"):
+                self.assertIn(part, said[0])
+            self.assertEqual((self.gates.read_bytes(), self.at_gate, self.system.scripts), (copy, [copy], []))
+            self.assertEqual((self.program.read_bytes(), self.unit.read_bytes()), before)
+        put(mine)                                               # the first way: the gate's CA comes back
+        self.assertEqual(self.maintain(), [])
+        put(theirs)                                             # the second: the gate's copy goes
+        self.gates.unlink()
+        self.assertEqual(self.maintain(), ["the worker CA: copied"])
+        self.assertEqual(self.gates.read_bytes(), theirs[self.ca / "worker-ca.crt"])
 
     def test_a_worker_ca_that_cannot_be_made_leaves_the_gate_as_it_is_and_its_step_runs(self):
         """Bug (B-48): a fault of the worker CA, one that nobody thought of too, ends the step: the gate stops, changes,

@@ -5476,6 +5476,10 @@ CLOUD_SOCKET_MODE = 0o660           # the hub's socket: its user and the gate's 
 CLOUD_CA_NAME = "founderizer-hub-ca"    # cloud_hub.init_ca's CN and life
 CLOUD_CA_DAYS = 3650
 CLOUD_WORKER_CA_NAME = "founderizer-worker-ca"      # never the Hub CA's CN: OpenSSL finds an issuer by its name
+# The two extensions that make a certificate one of the fleet's CAs, whole and in DER, critical both: it is a CA whose
+# certificates sign no further one (CA:TRUE, pathlen:0), and its key signs certificates and lists of revoked ones alone.
+CLOUD_CA_LIMITS = {"basicConstraints": bytes.fromhex("30120603551d130101ff040830060101ff020100"),
+                   "keyUsage": bytes.fromhex("300e0603551d0f0101ff040403020106")}
 CLOUD_OWNER_CN = "owner-1"          # the first owner device's certificate
 CLOUD_OWNER_DAYS = 90               # cloud_hub.issue_device_cert's own default life
 CLOUD_SERVER_DAYS = 365
@@ -5684,6 +5688,28 @@ def cert_validity(cert_der):
     if pos != end:
         raise ValueError("more than two times in a certificate's validity")
     return not_before, not_after
+
+
+def _ca_limits(cert_der):
+    """ValueError unless a certificate is a CA as each one of the fleet is made (CLOUD_CA_LIMITS): its basicConstraints
+    and its keyUsage are ours to the byte, critical, and there once."""
+    _tag, outer, _end = _der(cert_der, 0, 0x30)
+    _tag, pos, tbs_end = _der(cert_der, outer, 0x30)
+    found = {name: [] for name in CLOUD_CA_LIMITS}
+    while pos < tbs_end:
+        tag, start, pos = _der(cert_der, pos)
+        if tag != 0xA3:                             # [3] extensions
+            continue
+        _tag, one, end = _der(cert_der, start, 0x30)
+        while one < end:
+            _tag, oid, one_end = _der(cert_der, one, 0x30)
+            for name, whole in CLOUD_CA_LIMITS.items():
+                if cert_der[oid:_der(cert_der, oid, 0x06)[2]] == whole[2:7]:
+                    found[name].append(cert_der[one:one_end])
+            one = one_end
+    for name, whole in CLOUD_CA_LIMITS.items():
+        if found[name] != [whole]:
+            raise ValueError(f"its {name} is not the one that a CA of this fleet has")
 
 
 def _pem(text, label, most=CLOUD_FILE_MOST):
@@ -6351,9 +6377,10 @@ def _cloud_there(name, folder):
     return True
 
 
-def _cloud_ca_file(name, folder):
+def _cloud_ca_file(name, folder, mode):
     """The open descriptor of one CA file in the folder of this descriptor, for the caller to close (N6): no link is
-    followed, and a file that is not plain or has a second name (a hard link to a file of root's) stops."""
+    followed, and a file that is not plain or has a second name (a hard link to a file of root's) stops. Its mode is
+    set here, before anybody reads it: a restore can leave the key open to others."""
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
     except OSError as e:
@@ -6362,28 +6389,44 @@ def _cloud_ca_file(name, folder):
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         os.close(fd)
         raise Stop(f"the CA's {name} is not a plain file of its own, so this CA is not used.")
+    os.fchmod(fd, mode)
     return fd
 
 
+def _cloud_ca_key(ca_dir, key, key_pem, openssl):
+    """The DER SubjectPublicKeyInfo of a CA's key, once it is a P-256 key that can sign. OpenSSL checks the private
+    number itself (`pkey -check`), because a key's file carries its public half beside it, which alone proves nothing.
+    Stop for any other key; it goes to OpenSSL on its standard input."""
+    try:
+        checked = _ssl(openssl, "pkey", "-check", "-noout", "-passin", "pass:", data=key_pem)
+        public = p256_spki(_ssl(openssl, "pkey", "-pubout", "-outform", "DER", "-passin", "pass:", data=key_pem))
+        if b"Key is valid" not in checked:
+            raise ValueError("OpenSSL does not call it valid")
+    except (Stop, ValueError) as e:
+        raise Stop(f"the CA's {key} in {ca_dir} is no P-256 key that can sign ({e}), so this CA is not "
+                   f"used.") from None
+    return public
+
+
 def _cloud_ca_pair(ca_dir, key, crt, key_pem, crt_pem, openssl, cn):
-    """The DER of a CA's certificate, once the pair is this CA: the certificate has the CN `cn` and a P-256 key, and
-    the key's file holds the private key of it. OpenSSL checks the private number itself (`pkey -check`), because a
-    key's file carries its public half beside it, which alone proves nothing. Stop for any other pair; the key goes to
-    OpenSSL on its standard input."""
+    """The DER of a CA's certificate, once the pair is this CA: the certificate has the CN `cn` and the limits of a CA
+    of the fleet (_ca_limits), this is its time by this server's clock, and the key's file holds its key, a P-256 key
+    that can sign (_cloud_ca_key). Stop for any other pair."""
     try:
         der = _pem(crt_pem.decode("ascii"), "CERTIFICATE")
-        name, public = _cert_cn(der), p256_spki(_tbs_parts(der)[1])
+        name, public, (first, last) = _cert_cn(der), _tbs_parts(der)[1], cert_validity(der)
+        _ca_limits(der)
     except (ValueError, UnicodeError) as e:
         raise Stop(f"the CA's {crt} in {ca_dir} is no certificate of a CA of this fleet ({e}), so it is not "
                    f"used.") from None
     if name != cn:
         raise Stop(f"the CA's {crt} in {ca_dir} has the name {name!r} and not {cn}, so it is not used.")
-    try:
-        checked = _ssl(openssl, "pkey", "-check", "-noout", "-passin", "pass:", data=key_pem)
-        ours = _ssl(openssl, "pkey", "-pubout", "-outform", "DER", "-passin", "pass:", data=key_pem)
-    except Stop as e:
-        raise Stop(f"the CA's {key} in {ca_dir} is no key that can sign ({e}), so this CA is not used.") from None
-    if b"Key is valid" not in checked or ours != public:
+    now = int(time.time())
+    if not first <= now <= last:
+        said = [time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(when)) for when in (first, last, now)]
+        raise Stop(f"the CA's {crt} in {ca_dir} is good from {said[0]} to {said[1]}, and this server's clock says "
+                   f"{said[2]}, so it is not used.")
+    if _cloud_ca_key(ca_dir, key, key_pem, openssl) != public:
         raise Stop(f"the CA's {key} in {ca_dir} is not the key of {crt}, so this CA is not used.")
     return der
 
@@ -6426,7 +6469,9 @@ def _cloud_ca_locked(ca_dir, folder, lock, key, crt, owner, openssl, cn, gate_co
             if state == "made":
                 _ssl(openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", new_key)
             else:
-                put_file(new_key, _cloud_ca_bytes(key, folder), 0o600)
+                there = _cloud_ca_bytes(key, folder, 0o600)
+                _cloud_ca_key(ca_dir, key, there, openssl)      # before root signs with it
+                put_file(new_key, there, 0o600)
             _ssl(openssl, "req", "-x509", "-new", "-key", new_key, "-passin", "pass:", "-sha256", "-days",
                  str(CLOUD_CA_DAYS), "-config", conf, "-out", new_crt)
             pair = [pathlib.Path(path).read_bytes() for path in (new_key, new_crt)]
@@ -6438,13 +6483,12 @@ def _cloud_ca_locked(ca_dir, folder, lock, key, crt, owner, openssl, cn, gate_co
             cloud_put(crt, pair[1], 0o644, owner, dir_fd=folder)
     files = []
     try:
-        for name in (key, crt):
-            files.append(_cloud_ca_file(name, folder))
+        for name, mode in ((key, 0o600), (crt, 0o644)):
+            files.append(_cloud_ca_file(name, folder, mode))
         der = _cloud_ca_pair(ca_dir, key, crt, *(os.pread(fd, CLOUD_FILE_MOST + 1, 0) for fd in files), openssl, cn)
-        for fd, mode in zip(files, (0o600, 0o644)):
-            if owner is not None:
+        if owner is not None:
+            for fd in files:
                 os.fchown(fd, owner[0], owner[1])
-            os.fchmod(fd, mode)
     finally:
         for fd in files:
             os.close(fd)
@@ -6455,9 +6499,9 @@ def _cloud_ca_locked(ca_dir, folder, lock, key, crt, owner, openssl, cn, gate_co
     return state, der
 
 
-def _cloud_ca_bytes(name, folder):
+def _cloud_ca_bytes(name, folder, mode):
     """The bytes of one CA file (_cloud_ca_file)."""
-    fd = _cloud_ca_file(name, folder)
+    fd = _cloud_ca_file(name, folder, mode)
     try:
         return os.pread(fd, CLOUD_FILE_MOST + 1, 0)
     finally:
@@ -6468,8 +6512,10 @@ def cloud_worker_ca(root, owner=None, root_owner=None, openssl=None):
     """The fleet's worker CA (CLOUD_WORKER_CA), made once by cloud_ca's own steps, and its public certificate for the
     gate (CLOUD_GATE_WORKER_CA). Root alone makes it: the hub signs with it and never makes one
     (cloud_hub.issue_worker_cert). Stop, with nothing given to the gate, when the pair is not this CA (_cloud_ca_pair)
-    or has the Hub CA's key: each of the two CAs would then vouch for the other's certificates. Returns "made",
-    "repaired", "copied" (the CA was there, and the gate's copy was not, or was another) or "there"."""
+    or has the Hub CA's key: each of the two CAs would then vouch for the other's certificates. A copy of the gate's
+    that is there and is not this certificate stays, and stops too: the servers may have certificates of the CA that
+    the gate knows, so a person chooses between the two. Returns "made", "repaired", "copied" (the CA was there, and
+    the gate's copy was not, or had another owner or mode) or "there"."""
     state, ours = _cloud_ca(root + CLOUD_WORKER_CA, owner, openssl, "worker-ca", CLOUD_WORKER_CA_NAME,
                             root + CLOUD_GATE_WORKER_CA)
     try:
@@ -6480,7 +6526,14 @@ def cloud_worker_ca(root, owner=None, root_owner=None, openssl=None):
     if same:
         raise Stop(f"the worker CA in {CLOUD_WORKER_CA} has the Hub CA's key, so a server's certificate would be an "
                    f"owner device's too: the gate does not get it.")
-    wrote = _put_if_other(root + CLOUD_GATE_WORKER_CA, _pem_text(ours, "CERTIFICATE"), 0o644, root_owner)
+    gates, pem = root + CLOUD_GATE_WORKER_CA, _pem_text(ours, "CERTIFICATE")
+    if os.path.lexists(gates) and _cloud_bytes(gates) != pem.encode("ascii"):
+        raise Stop(f"the gate's copy {CLOUD_GATE_WORKER_CA} is not the certificate of the worker CA in "
+                   f"{CLOUD_WORKER_CA}, so the copy stays as it is. When the gate's copy is the right one, put its "
+                   f"worker-ca.key and worker-ca.crt back from a backup of this hub. When the CA in the folder is the "
+                   f"right one, remove {CLOUD_GATE_WORKER_CA}: a server's certificate of the other CA is refused from "
+                   f"then on. Then run this again.")
+    wrote = _put_if_other(gates, pem, 0o644, root_owner)
     return "copied" if wrote and state == "there" else state
 
 

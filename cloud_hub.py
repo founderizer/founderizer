@@ -49,8 +49,12 @@ import time
 # version of this release and the version of the release before it. A release moves the hub's checkout first and the
 # root-owned gate later (hubsetup.maintain_cloud_gate, root's maintenance), so a hub that took only its own version
 # refused every owner request in between. A release that changes cloud_gate.VERSION adds the new version here and keeps
-# the one before for one more release (test_cloud_hub_mode.GateVersions holds both).
-GATE_VERSIONS = frozenset({"1"})
+# the one before for one more release (test_cloud_hub_mode.GateVersions holds both). Version 2 is here one release
+# before a gate sends it: that gate names the CA of each certificate (X-Cloud-CA). A gate of version 1 knows the
+# owner's CA alone and names none.
+GATE_VERSIONS = frozenset({"1", "2"})
+GATE_HEADERS = ("X-Cloud-Gate-Version", "X-Cloud-CA", "X-Cloud-Device-TBS-SHA256", "X-Cloud-Device-CN",
+                "X-Cloud-Source")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 DEVICE_CN = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 WORKER_ID = re.compile(r"[a-z][a-z0-9-]{1,30}")     # a server's name on the hub (hub/servers.py SERVER_NAME)
@@ -644,17 +648,25 @@ def sanitize_source_ip(raw_src):
 
 
 def parse_cloud_headers(headers):
-    """Parse and strictly validate `X-Cloud-*` headers stamped by `cloud_gate.py` on the cloud Unix socket."""
+    """Parse and strictly validate `X-Cloud-*` headers stamped by `cloud_gate.py` on the cloud Unix socket. `ca` is
+    the CA that the gate checked the certificate against, and it is always `owner`: a certificate of the worker CA has
+    no route on this hub yet, so a request that names it is refused here, before anybody looks for its device."""
+    for name in GATE_HEADERS:
+        if len(headers.get_all(name) or ()) > 1:
+            raise ValueError(f"more than one {name}")
     version = (headers.get("X-Cloud-Gate-Version") or "").strip()
     if version not in GATE_VERSIONS:
         raise ValueError("unsupported or missing X-Cloud-Gate-Version")
+    if headers.get("X-Cloud-CA") != (None if version == "1" else "owner"):
+        raise ValueError(f"X-Cloud-CA does not name the owner's CA as gate version {version} does")
     digest = (headers.get("X-Cloud-Device-TBS-SHA256") or "").strip().lower()
     if not HEX64.fullmatch(digest):
         raise ValueError("missing or malformed X-Cloud-Device-TBS-SHA256")
     cn = (headers.get("X-Cloud-Device-CN") or "").strip()
     if not DEVICE_CN.fullmatch(cn):
         raise ValueError("missing or malformed X-Cloud-Device-CN")
-    return {"version": version, "tbs_sha256": digest, "cn": cn, "source": sanitize_source_ip(headers.get("X-Cloud-Source"))}
+    return {"version": version, "ca": "owner", "tbs_sha256": digest, "cn": cn,
+            "source": sanitize_source_ip(headers.get("X-Cloud-Source"))}
 
 
 def peer_uid(conn):
