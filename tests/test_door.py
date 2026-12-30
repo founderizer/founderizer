@@ -16831,6 +16831,93 @@ def releases(**changed):
     return lambda full, tag: known.get((full, tag))
 
 
+# The files that the form takes beside workflow files, each as the default branch of the tests has it
+SCRIPT_PATH = ".github/scripts/hetzner/check-workflow-authorized-actors.rb"
+TERRAFORM_PATH = "infra/hetzner/main.tf"
+DAEMONSET_PATH = "hetzner-platform/kured-browser/daemonset.yaml"
+ISSUER_PATH = "_config/hetzner/cert-manager-argocd.yaml"
+LIFECYCLE_PATH = ".github/config/version-lifecycle.json"
+FORM_BASE = {
+    SCRIPT_PATH: """# frozen_string_literal: true
+require "yaml"
+
+DOOR_WORKFLOWS = %w[
+  door-restart-one
+  door-uncordon-node
+].freeze
+abort("not one of them") unless DOOR_WORKFLOWS.include?(ARGV.fetch(0))
+""",
+    TERRAFORM_PATH: """terraform {
+  required_providers {
+    hcloud = { source = "hetznercloud/hcloud", version = "1.60.1" }
+  }
+}
+
+locals {
+  # the days and hours of a restart
+  kured_reboot_options = {
+    "reboot-days" = "mo,tu,we,th"
+    # one node at a time
+    period        = "5m"
+  }
+  labels = { "team" = "platform" }
+}
+""",
+    DAEMONSET_PATH: """apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kured-browser
+spec:
+  template:
+    spec:
+      containers:
+        - name: kured
+          command:
+            - /usr/bin/kured
+            - --period=5m
+""",
+    LIFECYCLE_PATH: '{"kubernetes": {"version": "1.34", "ends": "2027-10-27"}}\n'}
+ISSUER = """apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: cert-manager
+  namespace: argocd
+spec:
+  sourceRepos:
+    - https://charts.example/jetstack
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cert-manager
+  namespace: argocd
+spec:
+  project: cert-manager
+  source:
+    repoURL: https://charts.example/jetstack
+    chart: cert-manager
+    targetRevision: v1.20.0
+  destination:
+    namespace: cert-manager
+"""
+
+
+def with_names(more):
+    "The script of the default branch with these lines at the end of its list."
+    return restart_with("  door-uncordon-node\n", "  door-uncordon-node\n" + more, FORM_BASE[SCRIPT_PATH])
+
+
+FORM_CHANGES = {
+    SCRIPT_PATH: with_names("  door-restore-drill\n"),
+    TERRAFORM_PATH: restart_with('    period        = "5m"\n', """    period        = "5m"
+    "prometheus-url"      = "http://prometheus.monitoring.svc:9090"
+    "alert-filter-regexp" = "^(NodeNotReady|RestartHold)$"
+""", FORM_BASE[TERRAFORM_PATH]),
+    DAEMONSET_PATH: FORM_BASE[DAEMONSET_PATH] + "            - --lock-release-delay=30m\n",
+    ISSUER_PATH: ISSUER,
+    LIFECYCLE_PATH: FORM_BASE[LIFECYCLE_PATH].replace("1.34", "1.35")}
+
+
 def form_content(*files, message="Add the door's restart workflow"):
     """A commit's content: (path, text) or (path, text, {more of its entry}) for each file."""
     entries = []
@@ -16852,6 +16939,7 @@ class WorkflowForm(unittest.TestCase):
                op="workflow-pr", access=FORM_ACCESS):
         facts = {"default_head": lambda: HEAD_SHA, "default_tree": lambda: head_of(None, tree),
                  "head_sha": lambda: HEAD_SHA, "head_tree": lambda: head_of(None, tree),
+                 "default_file": lambda path: FORM_BASE[path].encode() if path in FORM_BASE else None,
                  "action_release": releases()}
         facts.update(lookups or {})
         return door_targets.decide(access, agent, target, op, list(args),
@@ -17153,6 +17241,133 @@ class WorkflowForm(unittest.TestCase):
                 self.assertEqual(d.kind, "refused", d)
                 self.assertIn("under the commit rules", d.why)
 
+    def test_five_named_files_pass_beside_workflow_files_and_no_path_near_them(self):
+        """B-1349: the form takes five more files of its one repository, each by its exact path. A pattern, a folder
+        or another case would open other files too, such as the repository's CODEOWNERS."""
+        tree = tuple(FORM_BASE)
+        for path, text in FORM_CHANGES.items():
+            with self.subTest(path=path):
+                d = self.passes(text, path=path, tree=tree)
+                self.assertEqual(d.plan["files"], [(path, text.encode(), "100644")])
+                self.assertTrue(d.plan["workflow_form"])
+                self.refuses(text, "of the owner's one GitOps repository", path=path, tree=tree,
+                             target="gitops:one-org/cluster")
+                self.assertEqual(self.decide((path, text, {"mode": "100755"}), tree=tree).kind, "refused")
+                self.assertEqual(self.decide(content=form_content((path, "", {"delete": True})), tree=(path,)).kind,
+                                 "refused")
+        # the restore drill needs its workflow file and its name in the script's list in one pull request
+        both = self.decide((FORM_PATH, RESTART_WORKFLOW), (SCRIPT_PATH, FORM_CHANGES[SCRIPT_PATH]), tree=tree)
+        self.assertEqual((both.kind, len(both.plan["files"])), ("own", 2), both)
+        near = "By its exact path it also takes " + SCRIPT_PATH
+        for path in (".github/scripts/hetzner/check-workflow-authorized-actors.sh", ".github/scripts/hetzner/other.rb",
+                     ".github/scripts/check-workflow-authorized-actors.rb", ".github/scripts/hetzner",
+                     ".github/Scripts/hetzner/check-workflow-authorized-actors.rb", "infra/hetzner/variables.tf",
+                     "infra/hetzner/Main.tf", "infra/hetzner/main.tf.json", "infra/hetzner/main.tf/x", "infra/main.tf",
+                     "hetzner-platform/kured-browser/kustomization.yaml", "hetzner-platform/kured/daemonset.yaml",
+                     "_config/hetzner/other.yaml", "_config/hetzner/cert-manager-argocd.yml",
+                     "_config/cert-manager-argocd.yaml", ".github/config/other.json", ".github/CODEOWNERS"):
+            with self.subTest(path=path):
+                self.refuses(FORM_CHANGES[LIFECYCLE_PATH], near, path=path, tree=tree)
+        for path in ("infra/hetzner/../hetzner/main.tf", "./infra/hetzner/main.tf", "infra//hetzner/main.tf",
+                     "infra/hetzner/main.tf ", "infra/hetzner/main.tf\n"):
+            with self.subTest(path=path):
+                self.refuses(FORM_CHANGES[TERRAFORM_PATH], path=path, tree=tree)
+
+    def test_of_the_script_only_the_names_in_its_list_change(self):
+        """The script is code: the form changes the names in its list, and a person makes every other change of it."""
+        base, plain = FORM_BASE[SCRIPT_PATH], "every other byte stays as on the default branch"
+        kw = {"path": SCRIPT_PATH, "tree": tuple(FORM_BASE)}
+        self.passes(base, **kw)
+        self.passes(base.replace("  door-uncordon-node\n", ""), **kw)
+        for more in ("  #{`id`}\n", "  a].each { |x| system(x) }; %w[\n", "  two names\n", "  -rf\n", "\tname\n", "\n",
+                     "].freeze\nsystem('id')\nX = %w[\n", "].freeze\nsystem('id')\nDOOR_WORKFLOWS = %w[\n"):
+            with self.subTest(line=more):
+                self.refuses(with_names(more), plain, **kw)
+        good = FORM_CHANGES[SCRIPT_PATH]
+        for changed in (good + "system('id')\n", "system('id')\n" + good, base + base, base.rstrip("\n"), "x\n",
+                        base.replace("\n", " \n", 1), base.replace("DOOR_WORKFLOWS =", "OTHER ="),
+                        base.replace("ARGV.fetch(0)", "ARGV.fetch(1)")):
+            with self.subTest(changed=changed):
+                self.refuses(changed, plain, **kw)
+        # no file on the default branch, one without the list or the list's end, and a door that cannot read it
+        for there in (None, b"", b"x = 1\n", base.replace("].freeze", "].sort").encode()):
+            with self.subTest(there=there):
+                self.refuses(good, plain, lookups={"default_file": lambda path: there}, **kw)
+        self.refuses(good, plain, lookups={"default_file": None}, **kw)
+
+    def test_the_certificate_file_is_only_added(self):
+        """_config/ holds the repository's Applications and stays closed to a push. The form adds this one file there,
+        and once the default branch has it, in any form, a person changes it."""
+        self.passes(ISSUER, path=ISSUER_PATH, tree=("_config/hetzner/other.yaml",))
+        self.refuses(ISSUER, "on the default branch already", path=ISSUER_PATH, tree=(ISSUER_PATH,))
+        # its project may name the kinds that the chart makes, a Secret too; an object of that kind is refused
+        names = "  namespaceResourceWhitelist:\n    - group: ''\n      kind: Secret\n"
+        self.passes(ISSUER.replace("---\n", names + "---\n"), path=ISSUER_PATH)
+        secret = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: account-key\nstringData:\n  key: a\n"
+        for path in (ISSUER_PATH, DAEMONSET_PATH):
+            with self.subTest(secret=path):
+                self.refuses(FORM_CHANGES[path] + "---\n" + secret, "holds a Secret, which", path=path)
+        for kind in ("folder", "link"):
+            with self.subTest(kind=kind):
+                self.refuses(ISSUER, path=ISSUER_PATH, lookups={"default_tree": lambda: {ISSUER_PATH: kind}})
+        for path in (ISSUER_PATH, "_config/hetzner/other.yaml"):
+            with self.subTest(push=path):
+                self.assertEqual(self.decide((path, ISSUER), op="push").kind, "refused")
+
+    def test_a_named_file_holds_no_secret_in_any_style(self):
+        """The pull request shows its files before anyone merges it, so the form takes no named file that the filter of
+        a read keeps back: a Secret with a quoted key, a tag or in flow style, which the block patterns do not read,
+        and a private key in any of the files."""
+        for path in (ISSUER_PATH, DAEMONSET_PATH):
+            for name, more in (("quoted key", '---\n"kind": Secret\napiVersion: v1\n'),
+                               ("flow", '---\n{"apiVersion": "v1", "kind": "Secret", "data": {"k": "eA=="}}\n'),
+                               ("tag", "---\napiVersion: v1\nkind: !!str Secret\n"),
+                               ("on the document's line", "--- {apiVersion: v1, kind: Secret}\n"),
+                               ("alias", "---\nx: &k Secret\nkind: *k\n"),
+                               ("explicit key", "---\n? kind\n: Secret\n")):
+                with self.subTest(path=path, name=name):
+                    self.refuses(FORM_CHANGES[path] + more, "a Secret, which", path=path)
+        for path in (TERRAFORM_PATH, DAEMONSET_PATH, ISSUER_PATH):
+            with self.subTest(path=path, name="private key"):
+                self.refuses(FORM_CHANGES[path] + "# -----BEGIN PRIVATE KEY-----\n", "a Secret, which", path=path)
+        self.refuses('{"key": "-----BEGIN PRIVATE KEY-----"}\n', "a Secret, which", path=LIFECYCLE_PATH)
+
+    def test_a_named_file_is_plain_text_outside_the_exposure_register_and_a_push_of_it_stays_refused(self):
+        """The person who merges reads the file on GitHub, which shows no control or direction character, a letter
+        that shows nothing as a space, and a letter of another alphabet as the one it looks like. The owner's
+        register of open services holds in the form too. A push writes to the default branch with no merge: this
+        change opens none for the files that it refuses (a .tf file's push is decided as before, by its rule)."""
+        for path in (SCRIPT_PATH, TERRAFORM_PATH, DAEMONSET_PATH, ISSUER_PATH, LIFECYCLE_PATH):
+            text = FORM_CHANGES[path].encode()
+            for name, data, why in (("direction", text + "# \u202e\n".encode(), " has a character"),
+                                    ("zero width", text + "# \u200b\n".encode(), " has a character"),
+                                    ("return", text.replace(b"\n", b"\r\n"), " has a character"),
+                                    ("escape", text + b"# \x1b[2K\n", " has a character"),
+                                    ("null", text + b"\0", " has a character"),
+                                    ("a letter that shows nothing", text + "# \u3164\n".encode(), " has a character"),
+                                    ("a letter that looks like another", text + "# \u0430\n".encode(),
+                                     " has a character"),
+                                    ("not UTF-8", text + b"# \xff\n", " has a character")):
+                with self.subTest(path=path, name=name):
+                    self.refuses(data, path + why, path=path)
+            with self.subTest(path=path, name="register"):
+                self.refuses(FORM_CHANGES[path], "exposure register", path=path,
+                             access=dict(FORM_ACCESS, exposure=[path]))
+            if path != TERRAFORM_PATH:
+                with self.subTest(path=path, name="push"):
+                    self.assertEqual(self.decide((path, FORM_CHANGES[path]), op="push", tree=tuple(FORM_BASE), lookups={
+                        "base_file": lambda p: FORM_BASE.get(p, "").encode() or None}).kind, "refused")
+
+    def test_the_help_names_the_five_files_to_the_holder_of_that_repository_alone(self):
+        d = self.decide(target=FORM_TARGET, op="help", content=b"")
+        self.assertEqual(d.kind, "refused")
+        self.assertTrue(d.why.startswith(door_targets.GITOPS_FORMS), d.why)
+        for path in FORM_CHANGES:
+            self.assertIn(path, d.why)
+        self.assertIn(ISSUER_PATH + " (only as a new file)", d.why)
+        self.assertEqual(self.decide(target="gitops:one-org/cluster", op="help", content=b"").why,
+                         door_targets.GITOPS_FORMS)
+
 
 class WorkflowFormRun(DoorCase):
     """The form as the door runs it (door.GitHub.workflow_pull_request): a new branch of the door's own at the head
@@ -17291,6 +17506,79 @@ class WorkflowFormRun(DoorCase):
                 self.assertIn("https://github.com/organizations/Shop-Org/settings/installations/21", got["why"])
                 self.assertEqual(self.writes(), [])
                 self.assertEqual(self.made, [])
+
+    def test_a_named_file_goes_to_the_new_branch_and_the_pull_request_says_what_the_door_did_not_check(self):
+        """Through the door: the script is compared with the default branch's file at the head that the decision read,
+        the certificate file with the tree of that head, and each goes to the door's branch alone. A GitHub that does
+        not answer is a refusal and no missing file."""
+        script = f"{self.REPO}/contents/{SCRIPT_PATH}?ref={HEAD_SHA}"
+        self.answers.update({
+            ("GET", f"{self.REPO}/git/trees/{HEAD_SHA}?recursive=1"): (200, git_tree(list(FORM_BASE))),
+            ("GET", script): (200, {"type": "file", "path": SCRIPT_PATH, "encoding": "base64",
+                                    "content": base64.b64encode(FORM_BASE[SCRIPT_PATH].encode()).decode()})})
+        files = [(FORM_PATH, RESTART_WORKFLOW), (SCRIPT_PATH, FORM_CHANGES[SCRIPT_PATH]), (ISSUER_PATH, ISSUER)]
+        got = self.call(ONE, FORM_TARGET, "workflow-pr", content=form_content(*files))
+        self.assertEqual((got["ok"], got["kind"]), (True, "own"), got)
+        [tree] = [d for m, u, d in self.calls if (m, u) == ("POST", f"{self.REPO}/git/trees")]
+        self.assertEqual([entry["path"] for entry in tree["tree"]], [path for path, _text in files])
+        for m, u in self.writes():
+            self.assertNotIn("/heads/main", u)
+        [pull] = [d for m, u, d in self.calls if (m, u) == ("POST", f"{self.REPO}/pulls")]
+        self.assertEqual(pull["base"], "main")
+        [others] = [line for line in pull["body"].split("\n") if line.startswith("Not a workflow file: ")]
+        self.assertIn(SCRIPT_PATH, others)
+        self.assertIn(ISSUER_PATH, others)
+        self.assertNotIn(FORM_PATH, others)
+        self.assertNotIn(TERRAFORM_PATH, others)
+        for name, words, change in (
+                ("the script has other code there", "every other byte stays", {("GET", script): (200, {
+                    "type": "file", "path": SCRIPT_PATH, "encoding": "base64",
+                    "content": base64.b64encode(b"x = 1\n").decode()})}),
+                ("GitHub does not answer", "GitHub answered 502", {("GET", script): (502, {})}),
+                ("the certificate file is there", "on the default branch already", {
+                    ("GET", f"{self.REPO}/git/trees/{HEAD_SHA}?recursive=1"): (
+                        200, git_tree([*FORM_BASE, ISSUER_PATH]))})):
+            with self.subTest(name), patch.dict(self.answers, change):
+                self.calls.clear()
+                self.made.clear()
+                got = self.call(ONE, FORM_TARGET, "workflow-pr", content=form_content(*files))
+                self.assertEqual(got["ok"], False, got)
+                self.assertIn(words, got["why"])
+                self.assertEqual((self.writes(), self.made), ([], []))
+
+    def test_a_named_file_is_compared_with_the_default_branch_and_not_with_the_branch_of_the_entry(self):
+        """An agent's entry can send its commits to another branch. The form's branch begins at the default branch's
+        head, so the script and the certificate file are compared with that head, whatever the entry's branch has."""
+        access, other = copy.deepcopy(FORM_ACCESS), "d4" * 20
+        access["agents"]["ops-one"]["repos"][FORM_REPO]["branch"] = "release"
+        self.write_access(access)
+        there = {HEAD_SHA: (FORM_BASE[SCRIPT_PATH], list(FORM_BASE)), other: ("x = 1\n", [*FORM_BASE, ISSUER_PATH])}
+
+        def at(sha, script, files):
+            return {("GET", f"{self.REPO}/git/trees/{sha}?recursive=1"): (200, git_tree(files)),
+                    ("GET", f"{self.REPO}/contents/{SCRIPT_PATH}?ref={sha}"): (200, {
+                        "type": "file", "path": SCRIPT_PATH, "encoding": "base64",
+                        "content": base64.b64encode(script.encode()).decode()})}
+        self.answers[("GET", f"{self.REPO}/git/ref/heads/release")] = (200, {"object": {"sha": other}})
+        content = form_content((SCRIPT_PATH, FORM_CHANGES[SCRIPT_PATH]), (ISSUER_PATH, ISSUER))
+        for sha, (script, files) in there.items():
+            self.answers.update(at(sha, script, files))
+        got = self.call(ONE, FORM_TARGET, "workflow-pr", content=content)
+        self.assertEqual((got["ok"], got["kind"]), (True, "own"), got)
+        [commit] = [d for m, u, d in self.calls if (m, u) == ("POST", f"{self.REPO}/git/commits")]
+        self.assertEqual(commit["parents"], [HEAD_SHA])
+        # the two heads the other way round: what the entry's branch has makes neither file pass
+        for sha, (script, files) in zip(there, reversed(list(there.values()))):
+            self.answers.update(at(sha, script, files))
+        for path, text, words in ((SCRIPT_PATH, FORM_CHANGES[SCRIPT_PATH], "every other byte stays"),
+                                  (ISSUER_PATH, ISSUER, "on the default branch already")):
+            with self.subTest(path=path):
+                self.calls.clear()
+                self.made.clear()
+                got = self.call(ONE, FORM_TARGET, "workflow-pr", content=form_content((path, text)))
+                self.assertEqual(got["ok"], False, got)
+                self.assertIn(words, got["why"])
+                self.assertEqual((self.writes(), self.made), ([], []))
 
     def test_a_branch_that_github_has_already_is_no_commit(self):
         self.made_answer = (422, {"message": "Reference already exists"})

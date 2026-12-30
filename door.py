@@ -2701,7 +2701,8 @@ class Door:
                 if "default_tree" not in once:
                     once["default_tree"] = hub.head_tree(default_head())
                 return once["default_tree"]
-            facts.update(default_head=default_head, default_tree=default_tree, action_release=hub.action_release)
+            facts.update(default_head=default_head, default_tree=default_tree, action_release=hub.action_release,
+                         default_file=lambda path: hub.file_at_head(path, default_head(), sure=True))
             # the owner's key records of this agent for this repository, each checked (store_keys)
             facts.update(store_keys=lambda: store_keys(access, agent, repo), sources_due=lambda: self.sources_due(repo))
             facts.update(prune_listing=listing, removed_object=lambda key: self.removed_object(repo, key),
@@ -4064,7 +4065,7 @@ class GitHub:
             self.commit(dict(plan, branch=name))
             title = plan["message"].split("\n", 1)[0][:200]
             # the commit of the files that the door checked: a later push to the branch shows as another head
-            body = (door_targets.WORKFLOW_FORM_BODY + "\n\n" +
+            body = (door_targets.workflow_form_body(plan["files"]) + "\n\n" +
                     door_targets.WORKFLOW_FORM_CHECKED.format(sha=self.commit_sha))
             status, pull = self.call("POST", f"/repos/{self.repo}/pulls", {
                 "title": title, "head": name, "base": default, "body": body})

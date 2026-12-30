@@ -2613,11 +2613,29 @@ def gitattributes_refused(files):
 #      tag's move that cannot be forged;
 #   4. the door's token for the form asks for WORKFLOW_FORM_PERMISSIONS and fails, naming Workflows (write) and the
 #      App's page, when the installation does not hold each of them (door.GitHub.workflow_pull_request).
+# Beside workflow files the form takes the few files of WORKFLOW_FORM_PATHS, each by its one exact path, no pattern and
+# no folder: files of that repository that a person must merge. The door reads nothing of what they do, and the pull
+# request's body says so. Each is plain ASCII text (FORM_TEXT), so that the person reads on GitHub what the file
+# holds. Of the script the form takes only other names in its one list (NAMES_ONLY), and every other byte stays as on
+# the default branch. A file that the filter of a read keeps back (kept_back: a Secret in any style, a private key) is
+# refused, because the pull request itself would show it; a person's merge decides the other forms of
+# MANIFEST_REFUSED, which a push refuses. _config/ stays closed to every read and push (gitops_path_refused): the form
+# alone takes the one file below it here, an Application with its project, and only as a new file (NEW_ONLY).
 # The one repository of the form, by the SHA-256 of its owner/repo in lower case: its name is the owner's business,
 # which no published byte holds (publish.NEVER), and a digest keeps the form to that repository and names it nowhere.
 WORKFLOW_FORM_REPOS = frozenset({"48479bb9e49516f760d0de2a660c277a154cb5ec21ecc5b365b77d21ea391e4a"})
 WORKFLOW_FORM_OP = "workflow-pr"
 WORKFLOW_FORM_FILES = 10
+NEW_ONLY, NAMES_ONLY = "only as a new file", "only other names in its list DOOR_WORKFLOWS"
+WORKFLOW_FORM_PATHS = {
+    ".github/scripts/hetzner/check-workflow-authorized-actors.rb": NAMES_ONLY,
+    "infra/hetzner/main.tf": None,
+    "hetzner-platform/kured-browser/daemonset.yaml": None,
+    "_config/hetzner/cert-manager-argocd.yaml": NEW_ONLY,
+    ".github/config/version-lifecycle.json": None}
+FORM_TEXT = re.compile(rb"[\t\n -~]*")
+# The script of NAMES_ONLY: all before the names of its list, the names, each on its own line, and all after them
+FORM_NAMES = re.compile(r"(?ms)(.*?^DOOR_WORKFLOWS = %w\[\n)(?:  [A-Za-z0-9][A-Za-z0-9._-]{0,99}\n)*(\]\.freeze\n.*)")
 WORKFLOW_FORM_BRANCH = "door/workflow-form-"     # each branch of the form: this, a UTC time and 8 random hex digits
 WORKFLOW_FORM_PERMISSIONS = {"metadata": "read", "contents": "write", "pull_requests": "write", "workflows": "write"}
 # GitHub's names of those permissions, as its App settings page shows them
@@ -2626,9 +2644,12 @@ PERMISSION_NAMES = {"metadata": "Metadata (read)", "contents": "Contents (write)
 WORKFLOW_FORM_BODY = (
     "Opened by the Founderizer door's workflow-file form, for the agent that holds this repository's GitOps target. "
     "The door made this branch for this pull request alone, and it never merges, approves or dispatches it: a "
-    "person's merge is the yes. The door checked each file: workflow_dispatch is its only trigger, its YAML reads one "
-    "way only, each action is pinned to the full commit of a release at least 7 days old, no job calls a reusable "
-    "workflow, and no job runs a container: or services: image.")
+    "person's merge is the yes. The door checked each workflow file: workflow_dispatch is its only trigger, its YAML "
+    "reads one way only, each action is pinned to the full commit of a release at least 7 days old, no job calls a "
+    "reusable workflow, and no job runs a container: or services: image.")
+# The body's words for the files of WORKFLOW_FORM_PATHS in the pull request, when it has any
+WORKFLOW_FORM_OTHERS = ("Not a workflow file: {paths}. The door takes such a file by its exact path alone and did not "
+                        "check what it does: read its whole change before you merge.")
 # The last line of the body: the commit of the files that the door checked. A push after it shows as another head.
 WORKFLOW_FORM_CHECKED = ("The door checked the files at commit {sha}. A commit after it on this branch was not checked "
                          "by the door: merge only while the head of this pull request is {sha}.")
@@ -2948,16 +2969,64 @@ def workflow_file_refused(path, data, lookups):
     return None
 
 
-def decide_workflow_form(repo, target, args, content, lookups):
-    """workflow-pr: whole workflow files of the form's one repository, for a pull request from a new branch of the door's
-    (door.GitHub.workflow_pull_request). The agent's own call: the merge of a person on GitHub is the yes."""
+def form_repo(repo):
+    "True for the one repository of the workflow-file form (WORKFLOW_FORM_REPOS)."
+    return hashlib.sha256(repo.casefold().encode()).hexdigest() in WORKFLOW_FORM_REPOS
+
+
+def form_paths(paths=WORKFLOW_FORM_PATHS):
+    "The files of WORKFLOW_FORM_PATHS among these paths, in words: each path, and what the form takes of it."
+    return ", ".join(path + (f" ({WORKFLOW_FORM_PATHS[path]})" if WORKFLOW_FORM_PATHS[path] else "")
+                     for path in paths if path in WORKFLOW_FORM_PATHS)
+
+
+def gitops_forms(repo):
+    "GITOPS_FORMS, and for the form's one repository the files that its workflow-pr takes beside workflow files."
+    return GITOPS_FORMS + (f". This is that repository, and its {WORKFLOW_FORM_OP} also takes these files, each by its "
+                           f"exact path: {form_paths()}" if form_repo(repo) else "")
+
+
+def workflow_form_body(files):
+    "The body of the form's pull request for these files, but for its last line (WORKFLOW_FORM_CHECKED)."
+    others = form_paths([path for path, _data, _mode in files])
+    return WORKFLOW_FORM_BODY + ("\n\n" + WORKFLOW_FORM_OTHERS.format(paths=others) if others else "")
+
+
+def form_path_refused(path, data, access, lookups):
+    "Why the form refuses one file of WORKFLOW_FORM_PATHS, or None."
+    why = source_path_refused(path, access)
+    if why:
+        return why
+    if not FORM_TEXT.fullmatch(data):
+        return f"{path} has a character other than plain ASCII, a tab and a line break: a page may not show it"
+    text = data.decode("ascii")
+    kept = kept_back(path, data)
+    if kept:
+        return f"{path} {kept}: the pull request would show it before anyone merges it"
+    rule = WORKFLOW_FORM_PATHS[path]
+    if rule == NEW_ONLY and path in lookups["default_tree"]():
+        return (f"{path} is on the default branch already: {WORKFLOW_FORM_OP} only adds this file, and a person "
+                f"changes it, outside the door")
+    if rule == NAMES_ONLY:
+        base = (lookups.get("default_file") or (lambda path: None))(path) or b""
+        old, new = FORM_NAMES.fullmatch(base.decode("utf-8", "surrogateescape")), FORM_NAMES.fullmatch(text)
+        if not old or not new or old.groups() != new.groups():
+            return (f"{path}: {WORKFLOW_FORM_OP} takes {rule}, and every other byte stays as on the default branch: a "
+                    f"check of the pull request runs this file before the merge")
+    return None
+
+
+def decide_workflow_form(access, repo, target, args, content, lookups):
+    """workflow-pr: whole workflow files of the form's one repository, and the files of WORKFLOW_FORM_PATHS, for a pull
+    request from a new branch of the door's (door.GitHub.workflow_pull_request). The agent's own call: the merge of a
+    person on GitHub is the yes."""
     # repo is the key of the GitOps target that the access file holds for this agent (decide_gitops matched it
     # exactly), never words of the caller's beyond that: a transfer or a rename is another name and another digest.
-    if hashlib.sha256(repo.casefold().encode()).hexdigest() not in WORKFLOW_FORM_REPOS:
+    if not form_repo(repo):
         return refused(f"{WORKFLOW_FORM_OP} is a form of the owner's one GitOps repository of Argo CD only, which "
                        f"{repo} is not", target=target)
     if args:
-        return refused(f"{WORKFLOW_FORM_OP} takes no argument: only the workflow files, as a commit's content",
+        return refused(f"{WORKFLOW_FORM_OP} takes no argument: only the files, as a commit's content",
                        target=target)
     files, message = commit_files(content)
     if files is None:
@@ -2965,21 +3034,23 @@ def decide_workflow_form(repo, target, args, content, lookups):
     if len(files) > WORKFLOW_FORM_FILES:
         return refused(f"{WORKFLOW_FORM_OP} takes {WORKFLOW_FORM_FILES} files at most", target=target)
     for path, data, mode in files:
-        if data is None or not WORKFLOW.fullmatch(path) or mode != "100644":
+        if data is None or not (WORKFLOW.fullmatch(path) or path in WORKFLOW_FORM_PATHS) or mode != "100644":
             return refused(f"{WORKFLOW_FORM_OP} takes only whole files .github/workflows/<name>.yml (or .yaml) of "
-                           f"mode 100644, and no delete: {path} is not one", target=target)
+                           f"mode 100644, and no delete: {path} is not one. By its exact path it also takes "
+                           f"{form_paths()}", target=target)
     head, tree = lookups.get("default_head"), lookups.get("default_tree")
     if not head or not tree:
         return refused("the door cannot read the head of the default branch, so it opens no pull request",
                        target=target)
     why = paths_clash(files) or head_refused(files, {"head_tree": tree})
     for path, data, _mode in files:
-        why = why or workflow_file_refused(path, data, lookups)
+        why = why or (form_path_refused(path, data, access, lookups) if path in WORKFLOW_FORM_PATHS else
+                      workflow_file_refused(path, data, lookups))
     if why:
         return refused(why, target=target)
     paths = ", ".join(path for path, _data, _mode in files)
-    return Decision("own", f"workflow files of {repo} ({paths}) on a new branch of the door, with a pull request to "
-                           f"the default branch that a person merges", target=target,
+    return Decision("own", f"files of {repo} ({paths}) on a new branch of the door, with a pull request to the default "
+                           f"branch that a person merges", target=target,
                     plan={"repo": repo, "files": files, "message": message, "parent": head(), "workflow_form": True})
 
 
@@ -2994,7 +3065,7 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
         return refused(f"the door gives this agent nothing on {repo}", route="holder")
     target = f"gitops:{repo}"
     if op == WORKFLOW_FORM_OP:
-        return decide_workflow_form(repo, target, args, content, lookups)
+        return decide_workflow_form(access, repo, target, args, content, lookups)
     if op == "read":
         why = read_path_refused(args[0], access) if len(args) == 1 else "read takes one path of the repository"
         if why:
@@ -3060,7 +3131,7 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
     if op == "sources":
         return decide_sources(access, entry, repo, target, args, content, lookups)
     if op not in ("push", "rollback"):
-        return refused(GITOPS_FORMS, target=target)
+        return refused(gitops_forms(repo), target=target)
     files, message = commit_files(content)
     if files is None:
         return refused(message, target=target)
