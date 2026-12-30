@@ -2123,15 +2123,23 @@ def history_masked(text):
     return mask_secrets(text[:end])
 
 
-def history_insert(src, src_id, recs, keys, keep=False):
+def history_shortened(text):
+    """The words of a row as a start of the hub leaves them (history_recut), or would leave the first HISTORY_TEXT
+    characters of a longer row, which is what an older release kept of the record: exactly so many characters that end
+    in a run of characters lose that run, and the white space before it. Shorter words stay as they are."""
+    kept = text[:HISTORY_TEXT]
+    return text if len(kept) < HISTORY_TEXT or kept[-1].isspace() else without_last_run(kept)
+
+
+def history_insert(src, src_id, recs, keys, keep=False, whole=False):
     """Inside the caller's transaction: the records of one source row into history and its index. The words are
     masked on the way in and kept in the row, except a tool record's on a machine with the index: those are read
-    back from their session record. `keys` caches the agents' index keys and the rows' labels (history_label) for the
-    caller's step. Each row takes an id that no row had before (unused_id), so the index holds no other record's words
-    at it."""
+    back from their session record. whole: the caller masked them, and the row keeps all of them (history_check_keep).
+    `keys` caches the agents' index keys and the rows' labels (history_label) for the caller's step. Each row takes an
+    id that no row had before (unused_id), so the index holds no other record's words at it."""
     in_transaction("history_insert")
     for r in recs:
-        text = history_masked(r["text"])
+        text = r["text"] if whole else history_masked(r["text"])
         hid = DB.execute("INSERT INTO history(id,agent,kind,ref,person,task,at,owner_chat,src,src_id,text,label,"
                          "closed) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                          (unused_id("history"), r["agent"], r["kind"], r["ref"], r["person"], r["task"], r["at"],
@@ -2354,6 +2362,38 @@ def history_note(agent, kind, ref, text, at=None, task=None, person=None, owner_
                                               whose="owner" if owner_chat else ("task", task))], {}, keep=True)
 
 
+HISTORY_EARLIER = "earlier_check"       # history.src of a check that another one replaced: its row has all of its words
+
+
+def history_check_words(t):
+    """(the moment of the check that task row `t` holds, all of its words with every registered login masked), or None
+    when it holds none. For history_check_keep, outside the hub's lock: a note can be long to mask."""
+    recs = history_check(t) if t["checked_at"] is not None else []
+    return (t["checked_at"], mask_secrets(recs[0]["text"])) if recs else None
+
+
+def history_check_keep(tid, words):
+    """Inside the caller's transaction, before it writes another check over the one that task `tid` holds: that one
+    stays in the history as it was, with all of its words. The task was the only place that held what comes after the
+    first HISTORY_TEXT characters of them, and the only one at all while the stream had not taken them in. The rows are
+    of no stream (HISTORY_EARLIER), so nothing holds them against the task's newest check or shortens them, and they
+    leave the history with the task's other records (history_forget_person). words: history_check_words of the row that
+    the caller read before its transaction; a check that came since is masked here. A mask that takes all of the words
+    (mask_secrets) leaves the row as the stream makes it, with its first words."""
+    in_transaction("history_check_keep")
+    t = DB.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+    if not words or words[0] != t["checked_at"]:
+        words = history_check_words(t)
+    if not words:
+        return
+    for h in DB.execute("SELECT id, agent, text FROM history WHERE ref=? AND kind<>'tool' AND src='check' AND src_id=? "
+                        "AND at=?", (tref(tid), tid, t["checked_at"])).fetchall():
+        history_drop_row(h)
+    recs, whole = history_check(t), words[1] != MASK
+    history_insert(HISTORY_EARLIER if whole else "check", tid, [dict(r, text=words[1]) for r in recs] if whole else recs,
+                   {}, whole=whole)
+
+
 # ids in one statement: under the 999 values of an old SQLite, also where a statement names each one twice
 ID_LIST = 400
 
@@ -2524,10 +2564,10 @@ def history_recut():
             for h in DB.execute(f"SELECT id, agent, text FROM history WHERE id>? AND id<=? AND src IN "
                                 f"({','.join('?' * len(kept_as_said))}) AND length(CAST(text AS BLOB))>=?",
                                 (last, upper, *kept_as_said, HISTORY_TEXT)).fetchall():
-                run = SECRET_RUN.match(h["text"][::-1]) if len(h["text"]) == HISTORY_TEXT else None
-                if not run:                                             # the run it ends in, read backwards
+                kept = history_shortened(h["text"]) if len(h["text"]) == HISTORY_TEXT else h["text"]
+                if kept == h["text"]:
                     continue
-                kept, key = h["text"][:len(h["text"]) - run.end()].rstrip(), history_key(h["agent"])
+                key = history_key(h["agent"])
                 if HISTORY_FTS[0] and key:
                     DB.execute("INSERT INTO history_fts(history_fts,rowid,text,agent) VALUES('delete',?,?,?)",
                                (h["id"], h["text"], key))
@@ -3258,26 +3298,37 @@ HISTORY_LOST = ("… This is all that the history kept of this record: its first
 def history_whole(r):
     """(the words of a record that history_records gave, all of them; how many of its first characters are the kept
     ones, where that must be said, or None). Its row keeps the first HISTORY_TEXT characters, or fewer when a long run
-    of characters stands at that cut (history_masked), so the words are read from the record itself while its start
-    says the same. An event of a moment stays as it happened (history_heal) while its record can say something else by
-    now: what goes on past the row is then the record's words of now (HISTORY_NOW), and when its start says something
-    else, or nothing can read it, the row's words are all that there is (HISTORY_LOST). A row that was cut is long, or
-    empty, or ends in white space (the long run came next), or holds a mask, which can stand for a longer word. A
-    record with no row (TR, CR) comes straight from its source. Masked before they are cut into parts (read_history),
-    so no part ends inside a login."""
+    of characters stands at that cut (history_masked) or a start of the hub took the last word off (history_shortened),
+    so the words are read from the record itself while its start says the same. An event of a moment stays as it
+    happened (history_heal) while its record can say something else by now: what goes on past the row is then the
+    record's words of now (HISTORY_NOW), and when its start says something else, or nothing can read it, the row's
+    words are all that there is (HISTORY_LOST). They are also when the record is of another moment and says the row's
+    words and no more: a third check, whose note is what the row kept of the first one's. A row that was cut is long,
+    or empty, or ends in white space (the long run came next), or holds a mask, which can stand for a longer word. The
+    row of a whole record can look so too, and gets the line as well once its record says something else or is of
+    another moment. A record with no row (TR, CR) comes straight from its source, and the row of an earlier check has
+    all of its words (history_check_keep): its first ones come alone when the mask takes all of the text. Masked
+    before they are cut into parts (read_history), so no part ends inside a login."""
     if "src" not in r:
         return mask_secrets(r["text"]), None
-    s, own = HISTORY_BY_NAME.get(r["src"]), None
+    kept, s, own = r["text"], HISTORY_BY_NAME.get(r["src"]), None
+    if r["src"] == HISTORY_EARLIER:
+        text, kept = mask_secrets(kept), history_masked(kept)
+        if text != MASK:
+            return text, None
     if s and r["src_id"] is not None:
         row = read_row(f"{s.select} WHERE {s.key}=?", (r["src_id"],))
         try:
-            own = next((rec["text"] for rec in (s.build(row) if row else []) if rec["agent"] == r["agent"] and
-                        history_masked(rec["text"]) == r["text"]), None)
+            own = next((rec for rec in (s.build(row) if row else []) if rec["agent"] == r["agent"] and
+                        kept in (now_kept := history_masked(rec["text"]), history_shortened(now_kept))), None)
         except (ValueError, TypeError, KeyError, IndexError, AttributeError):
             pass                                # a damaged record, as in history_heal
-    kept, text = r["text"], mask_secrets(own)
-    if own is not None and text.startswith(kept):       # not when the mask took all of it (mask_secrets)
-        return text, len(kept) if s.at and len(text) > len(kept) else None
+    if own is not None:
+        text = mask_secrets(own["text"])
+        if text.startswith(kept) and len(text) > len(kept):     # not when the mask took all of it (mask_secrets)
+            return text, len(kept) if s.at else None
+        if text == kept and (not s.at or own["at"] == r["at"]):
+            return text, None
     kept = mask_secrets(kept)
     cut = len(kept) > HISTORY_TEXT - HISTORY_RUN or not kept or kept[-1].isspace() or MASK in kept
     return kept, len(kept) if cut else None
@@ -3624,6 +3675,7 @@ HISTORY_HEADS = {
     "task": re.compile(r"T-\d+ "),
     "result": re.compile(r"T-\d+ \S+: "),
     "check": re.compile(r"\S+ (?:accepted|did not accept) the result of T-\d+(?:: |\.)"),
+    HISTORY_EARLIER: re.compile(r"\S+ (?:accepted|did not accept) the result of T-\d+(?:: |\.)"),
     "progress": re.compile(r"T-\d+ progress: "),
     "question": re.compile(r"Q-\d+ on T-\d+, \S+ asked \S+: "),
     "answer": re.compile(r"Q-\d+ answered by \S+: "),

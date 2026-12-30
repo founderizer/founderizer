@@ -2620,7 +2620,9 @@ def t_check_result(agent, a):
                     + (open_items_line(agent, t) if accepted else f" {follow}"))
         replaced = f" It replaces the earlier check: {before}."
     first = bool(accepted) and first_result_due(agent, t)
+    earlier = history_check_words(t)
     with transaction():         # the acceptance and the first result's mark land together (P5 3.4)
+        history_check_keep(tid, earlier)        # the task holds one check: the history keeps the one before, whole
         DB.execute("UPDATE tasks SET accepted=?, check_note=?, checked_at=? WHERE id=?",
                    (1 if accepted else 0, note, now(), tid))
         if first:
