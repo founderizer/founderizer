@@ -394,7 +394,8 @@ def _app(provider):
     return APPS[provider]
 
 
-def _app_scopes(provider, renew):
+def app_scopes(provider, renew):
+    """The permissions that a sign-in to this app asks for: its own read scope, and a renewal only when `renew`."""
     if not isinstance(renew, bool):
         raise McpError("Choose whether the app can renew access.")
     _, scope = _app(provider)
@@ -410,7 +411,7 @@ def discover_app(provider, *, renew=False):
     """The endpoints and permissions for register() and consent_url(). Never copy every supported scope into a
     sign-in. Check the issuer before a second GET, and every endpoint before a registration, code or token can go.
     The ordinary discover() fallback to a challenge or to another site does not apply to a built-in app."""
-    scopes = _app_scopes(provider, renew)
+    scopes = app_scopes(provider, renew)
     resource = app_url(provider).split("?")[0]
     parts = urllib.parse.urlsplit(resource)
     doc, _ = _json("GET", "https://" + parts.netloc + "/.well-known/oauth-protected-resource" + parts.path)
@@ -456,10 +457,10 @@ def app_tokens(provider, got, *, renew=False):
     """Check exchange() and refresh() before storing a built-in app's credentials. An OAuth server can omit
     unchanged scopes. It may also issue a refresh token even when only authorization_code was requested (Holded).
     The proxy still has to enforce the tool and account grant on every call, including when scopes are omitted."""
-    expected = _app_scopes(provider, renew)
+    expected = app_scopes(provider, renew)
     scopes = got["scopes"]
     if scopes and (any(s not in expected for s in scopes) or _app(provider)[1] not in scopes):
-        raise McpError("The app returned different permissions. Connect the app again.")
+        raise McpError("The app returned different permissions. Connect the app again.", why="app_permissions")
     return dict(got, refresh_token=got["refresh_token"] if renew else None)
 
 

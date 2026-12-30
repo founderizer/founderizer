@@ -674,6 +674,7 @@ def rename_agent(agent, body):
                                                f"and duties stay with it, under {new}: use {new} from now on.", None)], t0)
             log_row("owner", f"renamed agent {agent} to {new} on server {server} in {commit[:12]}: job {job}")
     apply_team(renamed)
+    mcp_reader_renamed(agent, new)
     return {"agent": new, "was": agent, "server": server, "job": job, "revision": commit,
             "sha256": hashlib.sha256(data).hexdigest(), "spelling": spelling or None}
 

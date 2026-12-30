@@ -1297,6 +1297,7 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
             carried.add(server)
         else:
             mcp_package_soon(mcp_server(server, entry))     # ValueError with the reason; no as_of in the future
+            mcp_app_fits(server, entry)
         # the connected apps (the MCP address build spec, threat "An agent connects itself"): the hub's own public
         # MCP address is the owner's, so no agent session gets it as a server. Only that address: https, the hub's
         # full DNS name, no port or 443, any path. An owner's own MCP server on the hub machine (another port, the
@@ -1454,6 +1455,9 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
             raise ValueError(f"For agent {name}, choose different tools from the tool directory or the owner’s "
                              "connected tools. Available tools: "
                              f"{', '.join(list(catalog) + sorted(carried - set(catalog)))}.")
+        app = next((t for t in tools if (catalog.get(t) or {}).get("app")), None)
+        if app is not None:
+            raise ValueError(f"agent {name}: {app} is a connected app, which agents only read (tool_reads)")
         if a["role"] == "manager" and (repos or tools):
             raise ValueError("The manager can’t access GitHub projects or connected tools. These are available only to "
                              "agents working on tasks.")

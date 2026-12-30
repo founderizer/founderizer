@@ -1836,13 +1836,20 @@ MCP_PROGRAM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")    # a stdio server
 # its traffic goes (SETTING_REFUSED), a setting with a secret's name or a URL with a password is no plain setting
 # (secret_name, plain_value), and a program gets only its own settings and keys (mcp_start).
 MCP_FIELDS = {"title", "url", "command", "package", "args", "settings", "env", "auth", "key", "runtimes", "mint",
-              "mint_field", "by"}
+              "mint_field", "by", "app", "account", "renew"}
 # The mark of a server that the fleet manager saved (hub.t_add_mcp_server, the piece "the Manager saves an MCP server
 # with a pool key" of 29 November 2026): "by": "manager" in its team.json entry. Only that tool's hub route writes it,
 # and an owner's write of a server refuses it (mcp_server's `new`). A server with the mark is a url server with auth
 # "mint" at the exact site of its key, and each session's catalog checks that again (mcp_manager_refusal). A helper
 # of a release before this one reads the mark as an unknown field and leaves that one server out of its sessions.
 MCP_MARK = "manager"
+# The marks of a connected app, whose reads an agent gets through Founderizer and never with its access (grants of
+# tool:<name>:read, hub/team_changes.py). Only the hub writes them, as `by`: app is a name of mcp.APPS; account the one
+# site or company of it that the owner chose; renew that the owner lets the hub renew the access. A helper of a release
+# before this one reads them as unknown fields, and leaves that one server out of its sessions.
+MCP_APP_MARKS = ("app", "account", "renew")
+MCP_ACCOUNT = re.compile(r"[!-~]{1,200}")
+MCP_APP_SAYS = "it is a connected app: agents read it through Founderizer, and no session gets its access"
 # The words of a token that a server of the fleet manager's does not get because it, or the saved item of its key, is
 # not at its key's site now: the hub's mint and its confirm (hub.helper_mint, hub.helper_vault) and the vault's
 # refusal (vault.MINT_SITE) hold them, and the helper then leaves only that server out of its session, with one line of
@@ -2065,6 +2072,8 @@ def mcp_left_out(tool, runtime=None, bearer=None):
     """Why no session of this runtime loads this server, in plain words and with no value in them, or None: a text of it
     (mcp_expanded), or its access token or key (bearer, the value that its header sends), may be replaced with a
     variable of the session. The helper asks it for each tool, and so does the hub for a helper that is older."""
+    if "app" in tool:
+        return MCP_APP_SAYS
     field = mcp_expanded(tool)
     if field:
         return MCP_EXPANDS_SAYS[field]
@@ -2154,6 +2163,25 @@ def mcp_package(name, package):
 MCP_PROGRAM_NAMES = {"opencode": "OpenCode"}
 
 
+def mcp_app_marks(name, entry, new=False):
+    """The mark of a connected app in one server of team.json "mcp" (MCP_APP_MARKS), as its catalog entry has it:
+    {"app": its name}, or {} for any other server. ValueError for marks that are not well formed, and for an owner's
+    write (`new`) that names one. The hub checks which app it is, and its one address (validate_team)."""
+    marks = [mark for mark in MCP_APP_MARKS if mark in entry]
+    if not marks:
+        return {}
+    if new:
+        raise ValueError(f"the MCP server {name}: {marks[0]} is Founderizer's own mark of a connected app, and a write "
+                         f"of the owner's names none")
+    app, account = entry.get("app"), entry.get("account", "")
+    if not (isinstance(app, str) and MCP_NAME.fullmatch(app)) or entry.get("auth") != "oauth" or "url" not in entry \
+            or not (isinstance(account, str) and (account == "" or MCP_ACCOUNT.fullmatch(account))) \
+            or not isinstance(entry.get("renew", False), bool):
+        raise ValueError(f"the MCP server {name}: a connected app has a url, auth \"oauth\", the name of its app, its "
+                         f"account as one text of at most 200 characters, and renew true or false")
+    return {"app": app}
+
+
 def mcp_server(name, entry, new=False):
     """One server of team.json "mcp" as a catalog entry (TOOL_CATALOG's shape, with custom and auth), or ValueError
     with the reason. new: the owner's write of this server (POST /ui/team/mcp, and the check of a server before its
@@ -2174,11 +2202,13 @@ def mcp_server(name, entry, new=False):
     if new and name in MCP_PROGRAM_NAMES:
         raise ValueError(f"the name {name} is the program {MCP_PROGRAM_NAMES[name]}'s own: choose another one")
     if not isinstance(entry, dict) or set(entry) - MCP_FIELDS:
-        raise ValueError(f"the MCP server {name} takes only {', '.join(sorted(MCP_FIELDS - {'by'}))}")
+        raise ValueError(f"the MCP server {name} takes only "
+                         f"{', '.join(sorted(MCP_FIELDS - {'by', *MCP_APP_MARKS}))}")
     if "by" in entry and (new or entry["by"] != MCP_MARK):
         # the mark is the hub's own: an owner's write that names it would let the manager remove an owner's server
         raise ValueError(f"the MCP server {name}: by is the hub's own mark of a server that the fleet manager saved, "
                          f"and a write of the owner's names none")
+    app = mcp_app_marks(name, entry, new)
     title = entry.get("title")
     if not (isinstance(title, str) and 1 <= len(title.strip()) <= 60 and "\n" not in title):
         raise ValueError(f"the MCP server {name} needs a title of one line and 1 to 60 characters")
@@ -2189,7 +2219,7 @@ def mcp_server(name, entry, new=False):
     if not isinstance(runtimes, list) or not runtimes or len(set(runtimes)) != len(runtimes) or \
             any(r not in MCP_RUNTIMES for r in runtimes):
         raise ValueError(f"the MCP server {name}: runtimes must be different names of {', '.join(MCP_RUNTIMES)}")
-    made = {"title": title.strip(), "runtimes": sorted(runtimes), "custom": True, "auth": auth}
+    made = {"title": title.strip(), "runtimes": sorted(runtimes), "custom": True, "auth": auth, **app}
     kinds = [kind for kind in ("url", "command", "package") if kind in entry]
     if len(kinds) != 1:
         raise ValueError(f"the MCP server {name} needs a url (a remote server), a command (a program on the "

@@ -655,7 +655,7 @@ class UiTeamRoutes:
             with MCP_LOCK:          # the newest Connect counts, also when an older one's server answers after it
                 MCP["turn"] = made["turn"] = MCP.get("turn", 0) + 1
             try:
-                found = mcp.discover(entry["url"], site=mcp_site())
+                found = mcp_discover(entry)
             except mcp.McpError as e:      # why no_oauth: the app saves such a found server with no sign-in
                 raise Refusal(502, code="mcp_no_endpoints", names={"server": name, "reason": mcp_why(e)},
                               extra={"why": [e.why]} if e.why else None) from None
@@ -671,10 +671,11 @@ class UiTeamRoutes:
                                           scopes=found["scopes"], grants=found.get("grants") or ())
                 except mcp.McpError as e:
                     raise Refusal(502, f"the MCP server {name} refused a new client: {mcp_why(e)}") from None
-            return entry["url"], found, client
+            return entry, found, client
 
         def act(body, answers):
-            name, (url, found, client) = body["name"], answers
+            name, (entry, found, client) = body["name"], answers
+            url = entry["url"]
             self.mcp_connects(name, url)        # as it is now: the owner can have changed it since
             verifier, challenge = mcp.pkce()
             state, ends = secrets.token_urlsafe(32), now() + MCP_PENDING
@@ -683,6 +684,7 @@ class UiTeamRoutes:
                     raise Refusal(409, code="connect_stale")
                 MCP["pending"] = {"name": name, "state": state, "verifier": verifier, "client": client,
                                   "redirect_uri": body["redirect_uri"], "found": found, "url": url,
+                                  "marks": {k: entry[k] for k in lifecycle.MCP_APP_MARKS if k in entry},
                                   "expires_at": ends}
             log("owner", f"started a Connect of the MCP server {name}")
             return {"name": name, "state": state, "expires_at": ends, "scopes": found["scopes"],
@@ -718,13 +720,18 @@ class UiTeamRoutes:
                     raise Refusal(409, code="connect_stale")
                 MCP["pending"] = None
                 MCP.setdefault("finishing", {})[p["name"]] = p["state"]     # until a newer one, or a Disconnect
-            name, found, client = p["name"], p["found"], p["client"]
+            name, found, client, marks = p["name"], p["found"], p["client"], p.get("marks") or {}
             self.mcp_connects(name, p["url"])
             try:
                 got = mcp.exchange(found["token_endpoint"], client["client_id"], client.get("client_secret"),
                                    made["code"], p["verifier"], p["redirect_uri"],
                                    resource=found["resource"] or p["url"])
+                if "app" in marks:      # before anything else uses it: what it gives back is all that the hub keeps
+                    got = mcp.app_tokens(marks["app"], got, renew=marks.get("renew") is True)
             except mcp.McpError as e:
+                if e.why == "app_permissions":
+                    log("owner", f"the MCP server {name} gave a Connect other permissions")
+                    raise Refusal(502, str(e)) from None
                 if e.why == "token_form":       # the hub refused what the server gave: a new Connect gets the same
                     log("owner", f"the MCP server {name} gave a Connect an access token of another form")
                     raise Refusal(502, code="mcp_token_refused", names={"server": name}) from None
@@ -743,8 +750,9 @@ class UiTeamRoutes:
             p, got, about = done
             name, found, client = p["name"], p["found"], p["client"]
             entry = self.mcp_connects(name, p["url"])       # as it is now: the owner can have changed it since
-            with MCP_LOCK:
-                if MCP["finishing"].get(name) != p["state"]:        # or disconnected it, or signed in again
+            marks = {k: entry[k] for k in lifecycle.MCP_APP_MARKS if k in entry}
+            with MCP_LOCK:              # or disconnected it, or signed in again, or it is another app or account now
+                if MCP["finishing"].get(name) != p["state"] or marks != (p.get("marks") or {}):
                     raise Refusal(409, code="connect_stale")
             saved, lost = self.mcp_writable()
             servers = {} if lost else dict(saved.get("servers") or {})
@@ -753,9 +761,12 @@ class UiTeamRoutes:
                              "refresh_token": got["refresh_token"], "token_endpoint": found["token_endpoint"],
                              "issuer": found["issuer"], "resource": found["resource"] or entry["url"],
                              "scopes": list(got["scopes"] or found["scopes"]), "connected_at": int(now()),
-                             "sign_in": secrets.token_hex(8),       # this Connect's own id (mcp_sign_in): no secret
+                             # this Connect's own id (mcp_sign_in), which every read grant is bound to: no secret
+                             "generation": secrets.token_hex(16),
                              "token_kind": token_kind(got["access_token"]),
                              "server": about.get("server"), "tools": list(about.get("tools") or [])}
+            if "app" in marks:              # the one site or company that the owner chose, and no reader yet
+                servers[name]["account"] = marks.get("account") or ""
             if not got["refresh_token"]:    # this server keeps no refresh token: its access token is the connection
                 servers[name].update(access_token=got["access_token"], access_expires_at=int(got["expires_at"]))
             if lost:
@@ -770,8 +781,8 @@ class UiTeamRoutes:
                 if got["refresh_token"]:
                     MCP["tokens"][name] = {"access_token": got["access_token"], "expires_at": got["expires_at"],
                                            "refresh_sha256": hashlib.sha256(got["refresh_token"].encode()).hexdigest()}
-                MCP.setdefault("ended", {}).pop(name, None)       # a new Connect or no server: no end
-                MCP.setdefault("kinds", {}).pop(name, None)       # and no token's kind of before (the Connect keeps its own)
+                for part in ("ended", "refused", "failed", "kinds"):    # nothing of the connection before says anything
+                    MCP.setdefault(part, {}).pop(name, None)            # of this one, which keeps its own token's kind
                 if MCP["problems"].pop(name, None) is not None:
                     changed()
             log("owner", f"connected the MCP server {name}" + (" again" if replaced else "") +
@@ -785,7 +796,8 @@ class UiTeamRoutes:
 
     def ui_mcp_disconnect(self):
         """POST /ui/mcp/disconnect: remove one server's saved connection. The server itself and the grants in team.json
-        stay, so no agent loads it until the owner connects it again."""
+        stay, so no agent loads it until the owner connects it again. The read grants of a connected app go with the
+        connection, which keeps them (read_grant): the next question of the proxy gets no."""
         def read(data):
             self.only(data, ("name",))
             name = data.get("name")

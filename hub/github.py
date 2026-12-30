@@ -1185,10 +1185,20 @@ MCP_PRIVATE_HOSTS = lifecycle.LOCAL_NAME_ENDINGS
 MCP_RENEW_SOON = 14 * 86400     # seconds before an access that cannot renew ends, when the manager is told
 MCP_RENEW_EVERY = 600           # seconds between two looks of mcp_renew_sweep
 MCP_DEFINITE_ENDS = ("invalid_grant", "invalid_client", "unauthorized_client")   # a refused refresh that is no outage
+MCP_REFUSED_MOST = 3            # new tokens of an app in a row that the app refuses, before its connection counts as ended
+MCP_RENEW_TRIES = 3             # renewals of an app in a row that fail, before the next one waits MCP_RENEW_PAUSE seconds
+MCP_RENEW_PAUSE = 60
+# What the manager reads of an access that ended for good (mcp_end), by why it did
+MCP_END_SAYS = {"refused": "ended: the server does not take the saved access any more",
+                "permissions": "ended: the app answered a renewal with other permissions than those that the owner "
+                               "allowed, and Founderizer does not use that answer"}
+# What a connection is of: a change of one of these in team.json ends it (save_mcp)
+MCP_BOUND = ("url", "auth", *lifecycle.MCP_APP_MARKS)
 # Only in the hub's memory: each server's access token (with the SHA-256 of the refresh token that it came from), the
 # problem of each server whose refresh the server refused, the pending Connect, the program checks of
-# POST /ui/mcp/check that wait for a machine's answer, and the renewals that run now (mcp_shared). A restart ends them
-# all.
+# POST /ui/mcp/check that wait for a machine's answer, the renewals that run now (mcp_shared), the connections that
+# ended (mcp_end), what an app refused in a row (mcp_access_refused, mcp_renewed) and the sessions of the proxy
+# (mcp_proxy_session). A restart ends them all.
 MCP = {"tokens": {}, "problems": {}, "pending": None, "probes": {}, "kinds": {}}
 MCP_OPENED = {"last": None}
 MCP_LOCK = threading.Lock()
@@ -1306,10 +1316,78 @@ def mcp_why(e):
 
 
 def mcp_sign_in(entry):
-    """Which sign-in a saved connection is: the id that its Connect gave it (ui_mcp_finish), and its time, which tells
-    apart those from before the id. A new refresh token keeps both. The time alone has whole seconds, and the owner can
-    sign in twice in one."""
-    return entry.get("sign_in"), entry.get("connected_at")
+    """Which sign-in a saved connection is: its generation, a text of chance that its Connect gave it (ui_mcp_finish;
+    before that name, sign_in), and its time, which tells apart those from before both. A new refresh token keeps all
+    of it. The time alone has whole seconds, and the owner can sign in twice in one."""
+    return entry.get("generation") or entry.get("sign_in"), entry.get("connected_at")
+
+
+def mcp_app(name):
+    """The connected app (a name of mcp.APPS) that this server of team.json is, or None for any other server."""
+    entry = (TEAM.get("mcp") or {}).get(name)
+    app = entry.get("app") if isinstance(entry, dict) else None
+    return app if isinstance(app, str) and app in mcp.APPS else None
+
+
+def mcp_app_fits(name, entry):
+    """ValueError unless a new or changed server of team.json that is a connected app (lifecycle.MCP_APP_MARKS) is one
+    that this hub serves, at the app's own address: its access never goes to another one."""
+    if "app" not in entry:
+        return
+    app = entry["app"]
+    if not tool_read_open() or app not in mcp.APPS or entry.get("url") != mcp.app_url(app):
+        raise ValueError(f"the MCP server {name} is no connected app that Founderizer gives to agents, at that app's "
+                         f"own address")
+
+
+def mcp_discover(entry):
+    """The endpoints and scopes of a Connect of this server of team.json. An app is asked for its own read permissions
+    only, at its one address (mcp.discover_app). validate_team takes an app at no other address, so the last way is only
+    for a server of a test: also there, what the server offers never widens what the sign-in asks for."""
+    app, renew = entry.get("app"), entry.get("renew") is True
+    if app is None:
+        return mcp.discover(entry["url"], site=mcp_site())
+    if entry["url"] == mcp.app_url(app):
+        return mcp.discover_app(app, renew=renew)
+    return dict(mcp.discover(entry["url"], site=mcp_site()), scopes=mcp.app_scopes(app, renew),
+                grants=["authorization_code"] + (["refresh_token"] if renew else []))
+
+
+def mcp_mark(name, kept):
+    """The mark that mcp_renew_sweep keeps of this saved connection ({"event": "ended" or "soon:<time>"}), or {}: one of
+    an earlier connection of the server is none of this one, also when both are of one second. A mark from before the
+    generation names the time alone. A read that commits nothing: grant_check reaches here (card_dead), and a
+    transaction() may hold it."""
+    row = read_row("SELECT v FROM kv WHERE k=?", (f"mcp_renew:{name}",))
+    try:
+        mark = json.loads((row["v"] if row else None) or "{}")
+    except ValueError:
+        mark = {}
+    if not kept or not isinstance(mark, dict) or mark.get("connected_at") != kept.get("connected_at") or \
+            mark.get("generation", kept.get("generation")) != kept.get("generation"):
+        return {}
+    return mark
+
+
+def mcp_end(name, sign_in, why="refused"):
+    """This sign-in ended for good (`why`, MCP_END_SAYS), which no outage is: mcp_renew_sweep tells the manager once,
+    and an app's connection gives no access any more (mcp_held). It is kept with its sign-in, so that it says nothing
+    of the next one."""
+    with MCP_LOCK:
+        MCP.setdefault("ended", {})[name] = (sign_in, why)
+        MCP["tokens"].pop(name, None)
+        if name not in MCP["problems"]:
+            MCP["problems"][name] = MCP_ENDED
+    changed()
+
+
+def mcp_ended(name, kept):
+    """Why this saved connection ended for good (mcp_end), or None. After a restart of the hub its mark says it."""
+    with MCP_LOCK:
+        end = (MCP.get("ended") or {}).get(name)
+    if end and end[0] == mcp_sign_in(kept):
+        return end[1]
+    return "refused" if mcp_mark(name, kept).get("event") == "ended" else None
 
 
 def mcp_access(name):
@@ -1389,29 +1467,37 @@ def mcp_renewal(renewals, key, running):
         running[0].set()
 
 
+def mcp_current(name, entry):
+    """The access of this saved connection that the hub holds, as (token, expires_at), or None. It asks no server."""
+    if not entry.get("refresh_token"):      # the access token is the whole connection
+        ends = entry.get("access_expires_at")
+        return (entry["access_token"], int(ends)) if isinstance(ends, (int, float)) else None
+    print_name = hashlib.sha256(entry["refresh_token"].encode()).hexdigest()
+    with MCP_LOCK:
+        held = MCP["tokens"].get(name)
+    return (held["access_token"], held["expires_at"]) if held and held["refresh_sha256"] == print_name else None
+
+
 def mcp_held(name):
     """What the hub holds of one server now: (its saved connection, its access as (token, expires_at), or None when a
-    renewal must come first). Refusal: there is no connection, or its access ended and nothing can renew it."""
+    renewal must come first). Refusal: there is no connection, or its access ended and nothing can renew it. An app
+    whose access ended for good is asked no more, until the owner signs in again."""
     saved, bad = mcp_saved()
     if bad:
         raise Refusal(409, bad)
     entry = mcp_connection(saved, name)
     if not entry:
         raise Refusal(409, MCP_UNCONNECTED)
-    if not entry.get("refresh_token"):      # the access token is the whole connection
-        ends = entry.get("access_expires_at")
-        if not isinstance(ends, (int, float)) or ends - now() <= MCP_REFRESH:
-            with MCP_LOCK:
+    access = mcp_current(name, entry)
+    fresh = access is not None and access[1] - now() > MCP_REFRESH
+    over = mcp_app(name) and mcp_ended(name, entry)
+    if over or not fresh and not entry.get("refresh_token"):
+        with MCP_LOCK:
+            if not (over and MCP["problems"].get(name)):        # what ended it says more
                 MCP["problems"][name] = MCP_ENDED
-            changed()
-            raise Refusal(409, MCP_ENDED)
-        return entry, (entry["access_token"], int(ends))
-    print_name = hashlib.sha256(entry["refresh_token"].encode()).hexdigest()
-    with MCP_LOCK:
-        held = MCP["tokens"].get(name)
-        if held and held["refresh_sha256"] == print_name and held["expires_at"] - now() > MCP_REFRESH:
-            return entry, (held["access_token"], held["expires_at"])
-    return entry, None
+        changed()
+        raise Refusal(409, MCP_ENDED)
+    return entry, access if fresh else None
 
 
 def mcp_renewed(name, sign_in):
@@ -1423,25 +1509,36 @@ def mcp_renewed(name, sign_in):
         return None
     if access:
         return access
+    app = mcp_app(name)
+    if app and mcp_paused(name, sign_in):
+        raise Refusal(502, f"the MCP server {name} gave no access now")
     print_name = hashlib.sha256(entry["refresh_token"].encode()).hexdigest()
     try:
         got = mcp.refresh(entry["token_endpoint"], entry["client_id"], entry.get("client_secret"),
                           entry["refresh_token"], resource=entry.get("resource"))
+        if app:         # what it gives back is all that the hub keeps and hands on
+            got = mcp.app_tokens(app, got, renew=True)
     except mcp.McpError as e:
-        saved, bad = mcp_saved()
-        if not bad and mcp_sign_in(mcp_connection(saved, name) or {}) != sign_in:
-            return None                 # the server refused a sign-in that the hub keeps no more
-        if e.why == "token_form":       # the hub refused what the server gave, and a new Connect gets the same
+        with LOCK:      # in one hold, as below: an answer about a sign-in of before never marks the new one
+            saved, bad = mcp_saved()
+            if not bad and mcp_sign_in(mcp_connection(saved, name) or {}) != sign_in:
+                return None             # the server refused a sign-in that the hub keeps no more
             with MCP_LOCK:
-                MCP["problems"][name] = mcp.TOKEN_FORM_SAYS
-            changed()
+                MCP["problems"][name] = str(e) if e.why in ("token_form", "app_permissions") else \
+                    f"{mcp_why(e)}. Connect this server again."
+                was = MCP.setdefault("failed", {}).get(name)
+                MCP["failed"][name] = (sign_in, was[1] + 1 if was and was[0] == sign_in else 1, now())
+            if e.why == "app_permissions":
+                mcp_end(name, sign_in, "permissions")
+            elif e.status in (400, 401, 403) and e.reason in MCP_DEFINITE_ENDS:     # not an outage: the access ended
+                mcp_end(name, sign_in)
+        changed()
+        if e.why == "token_form":       # the hub refused what the server gave, and a new Connect gets the same
             log("owner", f"the MCP server {name} renewed its access with a token of another form")
             raise Refusal(502, mcp.TOKEN_FORM_SAYS) from None
-        with MCP_LOCK:
-            MCP["problems"][name] = f"{mcp_why(e)}. Connect this server again."
-            if e.status in (400, 401) and e.reason in MCP_DEFINITE_ENDS:     # not an outage: the access ended
-                MCP.setdefault("ended", {})[name] = True
-        changed()
+        if e.why == "app_permissions":
+            log("owner", f"the MCP server {name} renewed its access with other permissions")
+            raise Refusal(502, str(e)) from None
         log("owner", f"the MCP server {name} refused the saved access: {mcp_why(e)}")
         raise Refusal(502, f"the MCP server {name} refused the saved access: {mcp_why(e)}") from None
     google_vault_ask()
@@ -1465,10 +1562,176 @@ def mcp_renewed(name, sign_in):
         with MCP_LOCK:
             MCP["tokens"][name] = {"access_token": got["access_token"], "expires_at": got["expires_at"],
                                    "refresh_sha256": print_name}
-            MCP.setdefault("ended", {}).pop(name, None)
+            for part in ("ended", "failed"):
+                MCP.setdefault(part, {}).pop(name, None)
             if MCP["problems"].pop(name, None) is not None:
                 changed()
     return got["access_token"], got["expires_at"]
+
+
+def mcp_paused(name, sign_in):
+    """True while the renewal of this sign-in waits: its last MCP_RENEW_TRIES failed, the newest one less than
+    MCP_RENEW_PAUSE seconds ago. Each read of an agent asks for the access, and an app that is away gets no loop."""
+    with MCP_LOCK:
+        was = (MCP.get("failed") or {}).get(name)
+    return bool(was) and was[0] == sign_in and was[1] >= MCP_RENEW_TRIES and now() - was[2] < MCP_RENEW_PAUSE
+
+
+def mcp_access_refused(name, token):
+    """The app refused this access token of its connection as a whole (the proxy's `connection_ended`: HTTP 401 or
+    403). Only the token that the hub gives now counts: what an app says of an older one says nothing of the new one.
+    That token goes, and one renewal follows at once, which is where an app says that the customer removed the
+    connection there. A connection that cannot renew has ended, and so has one whose app refuses MCP_REFUSED_MOST new
+    tokens with no good answer between them (mcp_access_worked)."""
+    if not mcp_app(name):
+        return
+    with LOCK:          # no Connect, Disconnect or renewal comes between the look and the end
+        try:
+            entry, access = mcp_held(name)
+        except Refusal:
+            return
+        if access is None or access[0] != token:
+            return
+        sign_in = mcp_sign_in(entry)
+        with MCP_LOCK:
+            MCP["tokens"].pop(name, None)
+            was = MCP.setdefault("refused", {}).get(name)
+            count = was[1] + 1 if was and was[0] == sign_in else 1
+            MCP["refused"][name] = (sign_in, count)
+        if not entry.get("refresh_token") or count >= MCP_REFUSED_MOST:
+            log("owner", f"the app of the MCP server {name} takes its access no more")
+            return mcp_end(name, sign_in)
+    with contextlib.suppress(Refusal):      # its reason stays on the server's row (mcp_renewed)
+        mcp_access(name)
+
+
+def mcp_access_worked(name, token):
+    """The app gave a good answer to this access token of its connection: its refusals of before count no more."""
+    with MCP_LOCK:
+        held = MCP["tokens"].get(name)
+        if held and held["access_token"] == token:
+            MCP.setdefault("refused", {}).pop(name, None)
+
+
+# Read-only grants of a connected app (tool:<name>:read, team_changes.TOOL_READ). An agent's hold is two things, and
+# both must stand at each read: its tool_reads of team.json, which is the owner's word, and its name in `readers` of
+# the saved connection, which binds that word to this one sign-in. So a Disconnect, a new sign-in, a new address and a
+# deleted server take every read grant away in the one write that takes the connection away, and nothing brings one
+# back. These two functions read and write only `account`, `generation` and `readers` of a connection: a reader of the
+# hub's own with no proxy between can keep the same three fields and use them.
+
+
+def read_grant(kept, agent):
+    """What `agent` may read through this saved connection: {agent, grant, account, generation}, or None. A reader
+    compares the generation before it asks the app and again before it gives the answer on."""
+    if not isinstance(kept, dict) or agent not in (kept.get("readers") or []) or not all(
+            isinstance(kept.get(k), str) and kept[k] for k in ("account", "generation")):
+        return None
+    return {"agent": agent, "grant": TOOL_READ_LEVEL, "account": kept["account"], "generation": kept["generation"]}
+
+
+def with_reader(kept, agent, known=()):
+    """This saved connection with `agent` among its readers; one that `known` (the agents of the team) has no more
+    goes."""
+    return dict(kept, readers=sorted({name for name in kept.get("readers") or [] if name in known} | {agent}))
+
+
+def mcp_reader(agent, name):
+    """The read grant of `agent` on the connected app `name`, as it is now: read_grant's fields with provider and
+    connection, or None. It asks no server, and it holds no token."""
+    held = agents().get(agent) or {}
+    app = mcp_app(name)
+    if not app or not tool_read_open() or held.get("role") not in ("worker", "lead") or not agent_active(agent) or \
+            name not in (held.get("tool_reads") or []):
+        return None
+    saved, bad = mcp_saved()
+    kept = None if bad else mcp_connection(saved, name)
+    grant = read_grant(kept, agent)
+    if not grant or mcp_ended(name, kept):
+        return None
+    return dict(grant, provider=app, connection=name)
+
+
+def mcp_grant_read(agent, name):
+    """The owner lets `agent` read this connected app: the agent's tool_reads of team.json says so already
+    (tool_read_refusal is its writer's check), and this binds it to the connection that is there now. A later sign-in
+    needs a new grant. Its answer is mcp_reader's."""
+    if not LOCK._is_owned():
+        google_vault_ask()
+    with LOCK:          # a Connect's finish, a Disconnect and a rotated token write this file too
+        if not tool_read_open() or name not in ((agents().get(agent) or {}).get("tool_reads") or []):
+            raise Refusal(409, f"{agent} does not hold {name} at read.")
+        saved, bad = mcp_saved()
+        if bad:
+            raise Refusal(409, bad)
+        kept = mcp_connection(saved, name)
+        if not kept or not mcp_app(name):
+            raise Refusal(409, MCP_UNCONNECTED)
+        made = with_reader(kept, agent, agents())
+        if mcp_ended(name, kept) or not read_grant(made, agent):    # or a connection from before it was an app
+            raise Refusal(409, MCP_ENDED)
+        if made != kept:
+            try:
+                mcp_store(dict(saved, servers=dict(saved["servers"], **{name: made})))
+            except GoogleKeyError:
+                raise google_file_refusal(refusal_words.words("google_file_key")) from None
+        grant = mcp_reader(agent, name)
+    if not grant:
+        raise Refusal(409, f"{agent} does not hold {name} at read.")
+    return grant
+
+
+def mcp_reader_renamed(old, new):
+    """The agent `old` is `new` now, and keeps its read grants under that name. A file that cannot be written keeps the
+    old name, which no agent has: the grant is then gone until the owner gives it again."""
+    with LOCK:
+        saved, bad = mcp_saved()
+        servers = dict(saved.get("servers") or {})
+        held = [name for name, kept in servers.items() if isinstance(kept, dict) and old in (kept.get("readers") or [])]
+        if bad or not held:
+            return
+        for name in held:
+            servers[name] = with_reader(servers[name], new, set(agents()) - {old})
+        try:
+            mcp_store(dict(saved, servers=servers))
+        except OSError:         # GoogleKeyError too
+            log("hub", f"the read grants of {new} on {', '.join(sorted(held))} stay with its name of before: give them "
+                       f"again")
+
+
+def mcp_proxy_session(agent):
+    """A new session of `agent` for the proxy: a credential of chance, of which the hub keeps the SHA-256 only. It holds
+    the read grants that the agent has now, each with its generation, so a connection of later is none of its own. Its
+    caller ends it (mcp_proxy_session_end)."""
+    credential = secrets.token_urlsafe(32)
+    grants = {name: mcp_reader(agent, name) for name in (agents().get(agent) or {}).get("tool_reads") or []}
+    with MCP_LOCK:
+        MCP.setdefault("sessions", {})[hashlib.sha256(credential.encode()).hexdigest()] = {
+            "agent": agent, "generations": {name: grant["generation"] for name, grant in grants.items() if grant}}
+    return credential
+
+
+def mcp_proxy_session_end(session):
+    with MCP_LOCK:
+        MCP.setdefault("sessions", {}).pop(hashlib.sha256(str(session).encode()).hexdigest(), None)
+
+
+def mcp_introspect(session, connection, tool=None):
+    """The hub's answer to the proxy, which asks before it sends a request to the app and again before it gives the
+    answer on (the agreement of hub and proxy, B-303): {"valid": true, agent, grant, provider, account, connection,
+    tool, generation, token_sha256}, or {"valid": false} for anything else. A Disconnect tells the proxy here: the
+    next question gets no. token_sha256 is of the access that the hub holds now, in lower-case hex, or null when it
+    holds none, and then no token passes the proxy. No server is asked and no token is in the answer."""
+    with MCP_LOCK:
+        held = (MCP.get("sessions") or {}).get(hashlib.sha256(str(session).encode()).hexdigest())
+    grant = mcp_reader(held["agent"], connection) if held and isinstance(connection, str) else None
+    kept = mcp_connection(mcp_saved()[0], connection) if grant else None
+    if not kept or not held["generations"].get(connection) == grant["generation"] == kept.get("generation"):
+        return {"valid": False}
+    access = mcp_current(connection, kept)
+    current = access[0] if access and access[1] > now() else None
+    return dict(grant, valid=True, tool=tool,
+                token_sha256=current and hashlib.sha256(current.encode()).hexdigest())
 
 
 def mcp_state(team):
@@ -1476,7 +1739,7 @@ def mcp_state(team):
     the tools of the last check and the problem of a refused refresh. No token and no secret."""
     saved, bad = mcp_saved()
     with MCP_LOCK:
-        problems, ended = dict(MCP["problems"]), dict(MCP.get("ended") or {})
+        problems = dict(MCP["problems"])
     state = {}
     for name, entry in ((team.get("mcp") or {})).items():
         if (entry or {}).get("auth") != "oauth":
@@ -1484,21 +1747,12 @@ def mcp_state(team):
         kept = mcp_connection(saved, name) or {}
         ends = kept.get("access_expires_at") if not kept.get("refresh_token") else None
         over = MCP_ENDED if isinstance(ends, (int, float)) and ends - now() <= MCP_REFRESH else None
-        # the renewal's mark keeps an end of this connection across a restart; a read that commits nothing, because
-        # grant_check reaches here (card_dead), and a transaction() may hold it
-        row = read_row("SELECT v FROM kv WHERE k=?", (f"mcp_renew:{name}",))
-        try:
-            mark = json.loads((row["v"] if row else None) or "{}")
-        except ValueError:
-            mark = {}
-        kept_end = isinstance(mark, dict) and mark.get("event") == "ended" and kept and \
-            mark.get("connected_at") == kept.get("connected_at")
         state[name] = {"connected": bool(kept), "connected_at": kept.get("connected_at"),
                        "scopes": list(kept.get("scopes") or []), "server": kept.get("server"),
                        "tools": list(kept.get("tools") or []), "access_ends": ends,
                        "problem": problems.get(name) or bad or over,
                        # a definite end (mcp_renew_sweep's): Sign in again helps, which no outage needs
-                       "ended": bool(kept) and bool(ended.get(name) or over or kept_end)}
+                       "ended": bool(kept) and bool(over or mcp_ended(name, kept))}
     return state
 
 
@@ -1986,12 +2240,12 @@ def mcp_renew_sweep(t0):
     unauthorized_client, or an access token that cannot renew ran out), and once when such an access ends within
     MCP_RENEW_SOON, so that it asks the owner on Needs you to sign in again in Settings, Apps. An outage is no end.
     The message has fixed words and the server's title only: a server's own error text never reaches the manager.
-    Each mark keeps the connection it is about (connected_at), so the same end is told once also after a restart of
-    the hub, and a new Connect clears it; the mark of a server that is gone goes too. At most every MCP_RENEW_EVERY
-    seconds, and nothing at all in a fleet without a server with Connect."""
-    servers = {n: e for n, e in (TEAM.get("mcp") or {}).items() if isinstance(e, dict) and e.get("auth") == "oauth"}
+    Each mark keeps the connection it is about (connected_at and generation, mcp_mark), so the same end is told once
+    also after a restart of the hub, and a new Connect clears it; the mark of a server that is gone goes too. At most
+    every MCP_RENEW_EVERY seconds, and nothing at all in a fleet without a server with Connect."""
+    connects = {n: e for n, e in (TEAM.get("mcp") or {}).items() if isinstance(e, dict) and e.get("auth") == "oauth"}
     # a server that no session loads (lifecycle.mcp_expanded) asks for no sign-in
-    servers = {n: e for n, e in servers.items() if not lifecycle.mcp_expanded(e)}
+    servers = {n: e for n, e in connects.items() if not lifecycle.mcp_expanded(e)}
     marks = {r["k"][len("mcp_renew:"):]: r["k"] for r in q("SELECT k FROM kv WHERE k >= ? AND k < ?",
                                                            kv_range("mcp_renew:"))}
     if not servers and not marks:
@@ -2000,45 +2254,42 @@ def mcp_renew_sweep(t0):
         return
     with area("quiet"):
         kv_set("mcp_renew_at", t0)
-    state = mcp_state(TEAM) if servers else {}
-    with MCP_LOCK:
-        ended = dict(MCP.get("ended") or {})
-    for name in sorted(set(marks) - set(state)):
+    saved, bad = mcp_saved() if servers else ({}, None)
+    for name in sorted(set(marks) - set(connects)):
         with area("quiet"):
             kv_set(marks[name], None)
-    for name, entry in sorted((n, e) for n, e in state.items() if n in servers):
-        title = (servers.get(name) or {}).get("title") or name
-        ends, since = entry.get("access_ends"), entry.get("connected_at")
-        try:
-            mark = json.loads(kv_get(f"mcp_renew:{name}") or "{}")
-        except ValueError:
-            mark = {}
-        mark = mark if isinstance(mark, dict) else {}
-        if entry.get("connected") and (ended.get(name) or entry.get("problem") == MCP_ENDED):
-            event, words = "ended", "ended: the server does not take the saved access any more"
-        elif entry.get("connected") and isinstance(ends, (int, float)) and ends - t0 <= MCP_RENEW_SOON:
+    for name, server in () if bad else sorted(servers.items()):     # a file that is not readable now says no end
+        title = server.get("title") or name
+        kept = mcp_connection(saved, name) or {}        # one look: what is said is of the connection that the mark names
+        ends = kept.get("access_expires_at") if not kept.get("refresh_token") else None
+        ends = ends if isinstance(ends, (int, float)) else None
+        why, mark = kept and mcp_ended(name, kept), mcp_mark(name, kept)
+        if why or ends is not None and ends - t0 <= MCP_REFRESH:
+            event, words = "ended", MCP_END_SAYS[why or "refused"]
+        elif ends is not None and ends - t0 <= MCP_RENEW_SOON:
             event, words = f"soon:{int(ends)}", (f"ends on {time.strftime('%d %B %Y', time.gmtime(ends))}, and this "
-                                                 f"server gives no renewal")
+                                                 f"connection has no renewal")
         else:
-            if mark and mark.get("connected_at") != since:       # a new Connect: its next end is told again
+            if name in marks and not mark:      # a new Connect: its next end is told again
                 with area("quiet"):
-                    kv_set(f"mcp_renew:{name}", None)
+                    kv_set(marks[name], None)
             continue
-        if mark.get("connected_at") == since and mark.get("event") in (event, "ended"):
+        if mark.get("event") in (event, "ended"):
             continue                    # told already; an end is not told again as "soon" for the same connection
         text = (f"[hub] The access of the MCP server {title} ({name}) {words}. Ask the owner on Needs you to sign in "
                 f"again: Settings, Apps, MCP servers, Sign in again on its row. Agents get no token of it until then.")
         with transaction():             # the mark and the message together: a crash loses neither alone
             event_rows([(manager_name(), "say", None, text, None)], t0)
             DB.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                       (f"mcp_renew:{name}", json.dumps({"event": event, "connected_at": since}, sort_keys=True)))
+                       (f"mcp_renew:{name}", json.dumps({"event": event, "connected_at": kept.get("connected_at"),
+                                                         "generation": kept.get("generation")}, sort_keys=True)))
 
 
 def mcp_forget(name):
     """The owner ended this server's connection: what the hub holds of it in memory goes, and a sign-in that its server
     still answers writes nothing (ui_mcp_finish)."""
     with MCP_LOCK:
-        for part in ("tokens", "ended", "kinds", "finishing"):
+        for part in ("tokens", "ended", "kinds", "finishing", "refused", "failed"):
             MCP.setdefault(part, {}).pop(name, None)
         if MCP["problems"].pop(name, None) is not None:
             changed()
@@ -2046,7 +2297,8 @@ def mcp_forget(name):
 
 def save_mcp(body, _vault=None):
     """One owner change of team.json "mcp": a new server, a changed one, or a delete, which also takes the server from
-    every agent that had it. A delete, and a change of a server's url or auth, end the owner's connection of it."""
+    every agent that had it. A delete, and a change of what the server is (MCP_BOUND), end the owner's connection of it
+    and every read grant on it."""
     name, entry, deleting = body["name"], body.get("server"), body.get("delete") is True
     was = []            # the server's entry in team.json before this write, or None
 
@@ -2062,7 +2314,7 @@ def save_mcp(body, _vault=None):
         else:
             servers[name] = entry
         old = was[0] if isinstance(was[0], dict) else None
-        moved = not deleting and old is not None and any(old.get(k) != (entry or {}).get(k) for k in ("url", "auth"))
+        moved = not deleting and old is not None and any(old.get(k) != (entry or {}).get(k) for k in MCP_BOUND)
         if (deleting or moved) and (old or {}).get("auth") == "oauth":
             saved_before, bad_before = mcp_saved()
             if bad_before:
@@ -2071,15 +2323,13 @@ def save_mcp(body, _vault=None):
                 unready = google_key_ready()
                 if unready:
                     raise google_file_refusal(unready)
-        changed = False
-        for agent in team["agents"].values():           # a deleted server reaches no session any more
-            tools = [x for x in agent.get("tools") or [] if x != name or not deleting]
-            if tools != list(agent.get("tools") or []):
-                changed = True
-                if tools:
-                    agent["tools"] = tools
-                else:
-                    agent.pop("tools", None)
+        for agent in team["agents"].values() if deleting else ():       # it reaches no session any more
+            for held in ("tools", "tool_reads"):
+                kept = [x for x in agent.get(held) or [] if x != name]
+                if kept:
+                    agent[held] = kept
+                elif agent.get(held):
+                    del agent[held]
         if servers:
             team["mcp"] = dict(sorted(servers.items()))
         else:
@@ -2098,7 +2348,7 @@ def save_mcp(body, _vault=None):
         # or its sign-in changed: else the next check (check_mcp_server) and each task session (helper_mcp) would send
         # the saved token to the new address. A Connect at the new address is a new one (ui_mcp_finish refuses a
         # Connect whose address changed while it ran).
-        moved = not deleting and old is not None and any(old.get(k) != (entry or {}).get(k) for k in ("url", "auth"))
+        moved = not deleting and old is not None and any(old.get(k) != (entry or {}).get(k) for k in MCP_BOUND)
         if deleting or moved:
             with LOCK:          # a Connect's finish and a rotated token write this file too
                 saved, bad = mcp_saved()

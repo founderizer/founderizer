@@ -55,8 +55,11 @@ RESOURCE_HISTORY = 10               # grants of one resource that GET /ui/resour
 #                        hold of it is the agent's "tool_reads" of team.json, never its "tools", and it is given only
 #                        while tool_read_refusal says None: the hub's wall is open (TOOL_READ_SHIPPED, which the proxy's
 #                        piece opens), the agent's helper says TOOL_READ among its features, and the agent's session can
-#                        never get the tool's credential. An older hub refuses the field and the level, an older helper
-#                        never says the feature, so nothing of before turns a read into a use.
+#                        never get the tool's credential. The hold counts only with the connection that it was given on:
+#                        the hub keeps the agent's name with that sign-in (github.mcp_grant_read), so a Disconnect or a
+#                        new sign-in ends it, and mcp_reader is the one place that says who reads now. An older hub
+#                        refuses the field and the level, an older helper never says the feature, so nothing of before
+#                        turns a read into a use.
 #   microsoft:<account>  a Microsoft 365 account, read, write or send, as gmail:<account> (brief 1.4). Its <account> is
 #                        "<tid>.<oid>", the tenant and the object id of the account's ID token, two GUIDs in lower case:
 #                        never an email or a UPN, which change and can be reused. A personal account has the consumers
