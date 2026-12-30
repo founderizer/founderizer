@@ -3474,6 +3474,169 @@ class Look(HostCase):
         for seen in ("/opt/shop/readme", "/etc/app/plain", "/etc/systemd/system/long.service"):
             self.assertNotIn(seen, deny["paths"])
 
+    def units_named(self, text):
+        "What look_units finds in one unit file with this text, written byte by byte: (paths, own unit files)."
+        path = self.tmp + "/etc/systemd/system/shop.service"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(text.encode())
+        return ROOT.look_units()
+
+    def test_look_joins_the_lines_of_a_unit(self):
+        """A comment goes out before lines are joined, and a line goes on in the next one after an odd number of
+        backslashes (each case seen with systemd-analyze verify, systemd 255)."""
+        named = "EnvironmentFile=/etc/app/live\n"
+        for text in (f"# note \\\n{named}", f"; note \\\n{named}", f" \t# note \\\n{named}", f"#\\\n#\\\n{named}",
+                     "EnvironmentFile=\\\n# note\n/etc/app/live\n", "EnvironmentFile=\\\n; note \\\n  /etc/app/live\n",
+                     f"SyslogIdentifier=a\\\\\n{named}", f"SyslogIdentifier=a\\\\\\\\\n{named}"):
+            with self.subTest(text=text):
+                self.assertEqual(self.units_named("[Service]\n" + text), (["/etc/app/live"], []))
+        for text in ("; note \\\nEnvironment=KEY=1\n", "# note \\\nSetCredential=k:1\n"):
+            with self.subTest(text=text):
+                own = "/etc/systemd/system/shop.service"
+                self.assertEqual(self.units_named("[Service]\n" + text), ([own], [own]))
+
+    def test_look_ends_a_line_of_a_unit(self):
+        "CR and LF together, in either order, end one line, so a line that ends in a backslash goes on after them."
+        for end in ("\n", "\r\n", "\n\r", "\r", "\0", "\r\n\0"):
+            for text in ("[Service]|EnvironmentFile=/etc/app/live|", "[Service]|EnvironmentFile=\\|  /etc/app/live|",
+                         "[Service]|# note \\|EnvironmentFile=/etc/app/live", "[Service]|EnvironmentFile=/etc/app/live \\"):
+                with self.subTest(end=end, text=text):
+                    self.assertEqual(self.units_named(text.replace("|", end)), (["/etc/app/live"], []))
+
+    def test_a_line_of_a_unit_that_goes_on_still_names_its_file(self):
+        for text in ("EnvironmentFile=\\\n  /etc/app/live\n", "EnvironmentFile=\\\n\\\n/etc/app/live\n",
+                     "ExecStart=/bin/true \\\n  --flag\nEnvironmentFile=-/etc/app/live\n",
+                     "SyslogIdentifier=a\\\\\\\n  b\nEnvironmentFile=/etc/app/live\n"):
+            with self.subTest(text=text):
+                self.assertEqual(self.units_named("[Service]\n" + text), (["/etc/app/live"], []))
+        # a comment names no file, and a line that another one goes on in is no setting of its own
+        for text in ("# EnvironmentFile=/etc/app/old\n", "# note \\\n# EnvironmentFile=/etc/app/old\n",
+                     "SyslogIdentifier=a \\\nEnvironmentFile=/etc/app/old\n"):
+            with self.subTest(text=text):
+                self.assertEqual(self.units_named("[Service]\n" + text), ([], []))
+
+    def test_look_finds_the_files_of_a_wildcard(self):
+        "EnvironmentFile= takes a wildcard and reads each file that it matches; LoadCredential= takes none."
+        self.tree({f"/srv/a/{name}": "A" for name in ("1.conf", "2.conf", ".3.conf", "note")})
+        both = ["/srv/a/1.conf", "/srv/a/2.conf"]
+        for value, files in (("/srv/a/*.conf", both), ("-/srv/a/?.conf", both), ("/srv/a/[12].conf", both),
+                             ("/srv/a/[!2].conf", both[:1]), ("/srv/a/[^2].conf", both[:1]),
+                             ("/srv/*/1.conf", both[:1]), ("/srv/%i/*.conf", both), ("/srv/a/%i.conf", both)):
+            with self.subTest(value=value):
+                paths, own = self.units_named(f"[Service]\nEnvironmentFile={value}\n")
+                self.assertEqual(([p for p in paths if p != value.lstrip("-")], own), (files, []))
+        self.assertEqual(self.units_named("[Service]\nLoadCredential=key:/srv/a/*.conf\n"), (["/srv/a/*.conf"], []))
+        self.tree({f"/srv/b/{i}.conf": "A" for i in range(ROOT.LOOK_MATCHES + 10)})     # each, not the first ones
+        for value in ("/srv/b/*.conf", "/srv/b/%i.conf"):
+            paths, _own = self.units_named(f"[Service]\nEnvironmentFile={value}\n")
+            self.assertEqual(len([p for p in paths if p != value]), ROOT.LOOK_MATCHES + 10, value)
+
+    def test_a_name_that_goes_on_in_the_next_line_keeps_its_blanks(self):
+        "The backslash is one blank, and the blanks in front of the next line stay (systemd-analyze verify, 255)."
+        for text, name in (("my\\\nsettings", "my settings"), ("my\\\n  settings", "my   settings"),
+                           ("my \\\n\tsettings", "my  \tsettings"), ("my\\\n# note\n settings", "my  settings")):
+            with self.subTest(text=text):
+                self.assertEqual(self.units_named(f"[Service]\nEnvironmentFile=/etc/app/{text}\n"),
+                                 ([f"/etc/app/{name}"], []))
+
+    def test_look_reads_a_unit_to_its_end(self):
+        for size in (256 * 1024, 5 * 1024 * 1024):
+            text = "[Service]\n" + "# a long comment\n" * (size // 17 + 1) + "EnvironmentFile=/etc/app/live\n"
+            with self.subTest(size=size):
+                self.assertGreater(len(text), size)
+                self.assertEqual(self.units_named(text), (["/etc/app/live"], []))
+
+    def test_the_first_byte_order_mark_of_a_unit_is_no_part_of_its_line(self):
+        "It goes from the first line that starts with one, after the look for comments (systemd-analyze verify, 255)."
+        mark, named, live = "\ufeff", "EnvironmentFile=/etc/app/live\n", ["/etc/app/live"]
+        for text, paths in ((f"{mark}[Service]\n{named}", live), (f"[Service]\n{mark}{named}", live),
+                            (f"[Service]\nEnvironmentFile=\\\n{mark}/etc/app/live\n", live),
+                            (f"[Service]\n{mark}# note\n{named}", live), (f"[Service]\n# {mark}\n{mark}{named}", live),
+                            (f"[Service]\n{mark}# note\\\n{named}", []),
+                            (f"{mark}[Service]\n{mark}{named}", []), (f"[Service]\n {mark}{named}", [])):
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(self.units_named(text), (paths, []))
+
+    def test_a_specifier_in_a_unit_is_read_from_left_to_right(self):
+        for value, path in (("/etc/app/100%%E", "/etc/app/100%E"), ("/etc/app/%%i", "/etc/app/%i"),
+                            ("%E/app/%%%%h", "/etc/app/%%h"), ("%S/app/%%E", "/var/lib/app/%E"),
+                            ("%T/app", "/tmp/app"), ("%V/app", "/var/tmp/app"),
+                            ("/etc/app/50%-a", "/etc/app/50%-a"), ("/etc/app/50%", "/etc/app/50%")):
+            for key, more in (("EnvironmentFile=", ""), ("LoadCredential=", "key:")):
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(self.units_named(f"[Service]\n{key}{more}{value}\n"), ([path], []))
+
+    def test_look_hides_the_folder_above_a_name_that_it_does_not_read(self):
+        """A specifier whose value can be a path (%I, %f), and what a wildcard says with a class or a backslash: the
+        folder above it is hidden, down to the part before the first one that is not a plain name."""
+        self.tree({f"/srv/a/{name}": "A" for name in ("1.conf", "b/2.conf")})
+        both, one = ("EnvironmentFile=", "LoadCredential=key:"), ("EnvironmentFile=",)
+        for value, folder, keys in (("/srv/a/%I.conf", "/srv/a", both), ("/srv/a/b/%I/x", "/srv/a/b", both),
+                                    ("/srv/a/%f", "/srv/a", both), ("/srv/a/%z.conf", "/srv/a", both),
+                                    ("/srv/a/%i/%I.conf", "/srv/a", both), ("/srv/a/%J/%i", "/srv/a", both),
+                                    ("/srv/a/[[:digit:]].conf", "/srv/a", one), ("/srv/a/[[.1.]].conf", "/srv/a", one),
+                                    ("/srv/a/[[=1=]].conf", "/srv/a", one), ("/srv/a/\\1.conf", "/srv/a", one),
+                                    ("/srv/a/*/[[:digit:]].conf", "/srv/a", one)):
+            for key in keys:
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(self.units_named(f"[Service]\n{key}{value}\n"), ([folder], []))
+        for value in ("/srv/a/[[:digit:]].conf", "/srv/a/\\1.conf"):          # plain names for a credential
+            with self.subTest(value=value):
+                self.assertEqual(self.units_named(f"[Service]\nLoadCredential=key:{value}\n"), ([value], []))
+
+    def test_look_hides_no_folder_that_a_look_needs_for_a_name_that_it_does_not_read(self):
+        "There the files that the name can mean are hidden, and none that the box of a look runs from."
+        self.tree({"/etc/shop.env": "A", "/etc/passwd": "", "/etc/shop.d/live": "A", "/etc/note": "x"})
+        for value, files in (("/etc/%I.env", {"/etc/shop.env"}), ("/etc/%I/live", {"/etc/shop.d/live"}),
+                             ("/etc/[[:alpha:]]hop.env", {"/etc/note", "/etc/shop.d", "/etc/shop.env"})):
+            with self.subTest(value=value):
+                paths, _own = self.units_named(f"[Service]\nEnvironmentFile={value}\n")
+                self.assertLessEqual(files, set(paths))
+                self.assertFalse({"/etc", "/etc/passwd", "/etc/systemd"} & set(paths))
+
+    def test_look_hides_each_store_of_credentials(self):
+        self.tree({"/proc/self/mounts": "/dev/sda1 / ext4 rw 0 0\n", "/etc/passwd": ""})
+        stores = {f"{top}/credstore" for top in ("/etc", "/run", "/usr/local/lib", "/usr/lib")}
+        self.assertLessEqual(stores, set(ROOT.look_deny()["paths"]))
+
+    def test_look_reads_a_folder_of_drop_ins_that_is_a_link(self):
+        self.tree({"/opt/shop/units.d/10-env.conf": "[Service]\nEnvironmentFile=/etc/app/live\nEnvironment=KEY=1\n",
+                   "/opt/shop/units.d/readme": "Environment=KEY=1\n"})
+        self.tree({}, links=[("/etc/systemd/system/shop.service.d", "../../../opt/shop/units.d"),
+                             ("/etc/systemd/system/gone.service.d", "nowhere")])
+        shown = "/opt/shop/units.d/10-env.conf"
+        self.assertEqual(ROOT.look_units(), (["/etc/app/live", shown], [shown]))
+
+    def test_look_reads_the_folders_of_the_system_s_units_and_four_of_a_user_s(self):
+        text = "EnvironmentFile=/etc/app/live\nEnvironment=KEY=1\n"
+        own = [f"{top}/systemd/{kind}" for top in ("/etc", "/run") for kind in
+               ("system", "system.control", "system.attached", "user")]
+        own += ["/usr/local/lib/systemd/system", "/usr/local/lib/systemd/user"]
+        others = [f"/run/systemd/{kind}" for kind in ("transient", "generator", "generator.early", "generator.late")]
+        others += ["/usr/lib/systemd/system", "/usr/lib/systemd/user"]          # packages wrote these, or systemd did
+        for folder in own + others:
+            path = f"{folder}/shop.service"
+            with self.subTest(folder=folder):
+                self.tree({path: "[Service]\n" + text})
+                held = [path] if folder in own else []
+                self.assertEqual(ROOT.look_units(), (["/etc/app/live", *held], held))
+                os.remove(self.tmp + path)
+        self.tree({"/etc/systemd/system/dev-swap.swap": "[Swap]\n" + text})
+        path = "/etc/systemd/system/dev-swap.swap"
+        self.assertEqual(ROOT.look_units(), (["/etc/app/live", path], [path]))
+
+    def test_look_takes_spaces_and_tabs_as_blanks_and_no_other(self):
+        for blank in (" ", "\t", " \t "):
+            with self.subTest(blank=ascii(blank)):
+                text = f"[Service]\n{blank}EnvironmentFile{blank}={blank}/etc/app/live{blank}\n"
+                self.assertEqual(self.units_named(text), (["/etc/app/live"], []))
+        for blank in ("\u00a0", "\u2003", "\u0085", "\x0b", "\x0c", "\x1c"):
+            with self.subTest(blank=ascii(blank)):
+                self.assertEqual(self.units_named(f"[Service]\nEnvironmentFile=/etc/app/live{blank}\n"),
+                                 (["/etc/app/live" + blank], []))
+                self.assertEqual(self.units_named(f"[Service]\n{blank}EnvironmentFile=/etc/app/old\n"), ([], []))
+
     def test_the_kernel_s_own_folders_are_hidden_and_the_walk_ends_by_its_clock_too(self):
         self.tree({"/proc/self/mounts": "/dev/sda1 / ext4 rw 0 0\n", "/etc/passwd": "", "/srv/app/.env": "A",
                    "/srv/app/log/app.log": "l", "/usr/src/app/.env": "A", "/usr/share/nginx/html/.env": "A",
@@ -7378,6 +7541,7 @@ UNIT = """[Unit]
 Description=shop
 After=network.target postgresql.service
 Wants=network-online.target
+ConditionPathExists=/var/www/shop/current
 
 [Service]
 Type=simple
@@ -7501,6 +7665,10 @@ class AppUnitAndSettings(AppShape):
             "a control character": ("Description=shop", "Description=shop\x1b[2J", "no control character"),
             "no install line": ("WantedBy=multi-user.target", "", "wanted by multi-user.target"),
             "a key before any section": ("[Unit]", "User=root\n[Unit]", "is not a setting of a section"),
+            "an install line and an empty one": ("WantedBy=multi-user.target", "WantedBy=multi-user.target\nWantedBy=",
+                                                 "wanted by multi-user.target"),
+            "an empty install line and one": ("WantedBy=multi-user.target", "WantedBy=\nWantedBy=multi-user.target",
+                                              "wanted by multi-user.target"),
         }
         for why, (old, new, words) in cases.items():
             with self.subTest(why):
@@ -7549,6 +7717,60 @@ class AppUnitAndSettings(AppShape):
                          ("Description=shop", "Description=caf\u00e9 \u2013 \u6f22\u5b57 \u20ac")):
             with self.subTest(new=ascii(new)):
                 self.assertEqual(self.problem(old, new), "taken")
+
+    def test_a_condition_of_the_unit_names_its_path_with_no_percent_sign(self):
+        line, current = "ConditionPathExists=/var/www/shop/current\n", "/var/www/shop/current"
+        for key in ("ConditionPathExists", "ConditionPathIsDirectory"):
+            for value in (f"{current}/%z", f"{current}/%%", f"{current}/%n", "/etc/%H", "%E/shop", f"!{current}/%z"):
+                for text in (f"{key}={value}\n", line + f"{key}={value}\n", f"{key}={value}\n" + line):
+                    with self.subTest(text=text):
+                        self.assertEqual(self.problem(line, text), f"{key} names a path with no % in it")
+
+    def test_a_path_that_is_too_long_for_systemd_is_no_wait_and_no_folder_of_the_app(self):
+        "A part of a path has at most 255 bytes, and a path at most 4,095 (systemd-analyze verify, 255)."
+        line, current = "ConditionPathExists=/var/www/shop/current\n", "/var/www/shop/current"
+        full = current + "/" + "/".join(["a" * 250] * 16)
+        full += "/" + "a" * (4095 - len(full) - 1)
+        self.assertEqual(len(full), 4095)
+        for path, taken in ((f"{current}/{'a' * 255}", True), (f"{current}/{'a' * 256}", False),
+                            (f"{current}/{'a' * 256}/b", False), (full, True), (full + "a", False)):
+            for key, old, said in (("ConditionPathExists", line, "to [Unit]"),
+                                   ("ConditionPathIsDirectory", line, "to [Unit]"),
+                                   ("WorkingDirectory", f"WorkingDirectory={current}\n", "WorkingDirectory is ")):
+                for sign in ("", "-") if key == "WorkingDirectory" else ("",):
+                    with self.subTest(key=key, sign=sign, length=len(path), taken=taken):
+                        self.assertIn("taken" if taken else said, self.problem(old, f"{key}={sign}{path}\n"))
+        for key in ROOT.UNIT_DIRS:
+            for size, said in ((255, "taken"), (256, "with a plain name")):
+                with self.subTest(key=key, size=size):
+                    self.assertIn(said, self.folders(key, "shop/" + "a" * size))
+        for key in ROOT.UNIT_BINDS:
+            for value in ("/var/lib/shop/{}:/run/shop/x", "/var/lib/shop/x:/run/shop/{}", "/var/lib/shop/{}"):
+                for size, said in ((255, "taken"), (256, "with a plain name")):
+                    with self.subTest(key=key, value=value, size=size):
+                        self.assertIn(said, self.bind(more=f"{key}={value.format('a' * size)}\n"))
+
+    def test_the_working_directory_has_a_plain_name(self):
+        line, current = "WorkingDirectory=/var/www/shop/current\n", "/var/www/shop/current"
+        for value in (f"{current}/%z", f"-{current}/%z", f"{current}/%%", f"{current}/%n", f"--{current}", "~", "-",
+                      "/", "/var/www/shop", "/var/www/shop/shared", f"{current}2", f"{current}/../shared"):
+            with self.subTest(value=value):
+                self.assertIn("WorkingDirectory is /var/www/shop/current or a folder in it",
+                              self.problem(line, f"WorkingDirectory={value}\n"))
+        for value in (current, f"-{current}", f"{current}/apps/web", f"-{current}/packages/@shop/web_2.0+a"):
+            with self.subTest(value=value):
+                self.assertEqual(self.problem(line, f"WorkingDirectory={value}\n"), "taken")
+
+    def test_an_environment_line_has_no_percent_sign_and_no_backslash(self):
+        line, env = 'Environment=PORT=8080 "HOSTNAME=127.0.0.1"', "/var/www/shop/shared/.env"
+        for value in ("HO%iST=0.0.0.0", "HO%%ST=1", "H\\x4fST=0.0.0.0", "POR\\T=9090", "NAME=100%", "NAME=a\\nb",
+                      '"NAME=a\\"b"', "'NAME=a%zb'", "NAME=%h/data"):
+            with self.subTest(value=value):
+                self.assertEqual(self.problem(line, f"{line}\nEnvironment={value}"),
+                                 f"an Environment line has no % and no backslash: such a value is a setting in {env}")
+        for value in ("NAME=a", '"NAME=a b"', "NAME='a b' OTHER=c", "NAME=https://shop.example/a?b=c&d#e", ""):
+            with self.subTest(value=value):
+                self.assertEqual(self.problem(line, f"{line}\nEnvironment={value}"), "taken")
 
     def folders(self, key, *values):
         """What the check says about these values of one of the four folder settings, each on a line of its own, in a
@@ -7687,6 +7909,35 @@ class AppUnitAndSettings(AppShape):
             with self.subTest(value=ascii(value)):
                 self.assertIn("BindPaths binds folders of the app only, with a plain name", self.bind(value))
 
+    def test_a_bind_has_no_option_but_rbind_or_norbind(self):
+        for key in ROOT.UNIT_BINDS:
+            for value in ("/var/lib/shop/x:/run/shop/x:ro", "/var/lib/shop/x:/run/shop/x:",
+                          "/var/lib/shop/x:/run/shop/x: /var/lib/shop/y:/run/shop/y",
+                          "/var/lib/shop/y /var/lib/shop/x:/run/shop/x:rw", "-/var/lib/shop/x:/run/shop/x:RBIND",
+                          "/var/lib/shop/x:/run/shop/x:/run/shop/y"):
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(self.bind(more=f"{key}={value}\n"),
+                                     f"{key} is <source>:<target>, with no option after them but rbind or norbind: "
+                                     "BindReadOnlyPaths makes a bind that is read only")
+            for value in ("/var/lib/shop/x:/run/shop/x:rbind", "-/var/lib/shop/x:/run/shop/x:norbind /var/lib/shop/y"):
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(self.bind(more=f"{key}={value}\n"), "taken")
+
+    def test_a_bind_names_no_path_that_the_releases_and_settings_keep(self):
+        tree = "/var/www/shop"
+        for path in ("artifacts", "artifacts/incoming", "artifacts/incoming/x", "release-blocklist",
+                     "security-blocked-releases.tsv", "shared/.env", "shared/.ops-root-a1b2c3d4", ".ops-root-a1b2c3d4"):
+            for value in (f"{tree}/{path}:/run/shop/x", f"-/var/lib/shop/x:{tree}/{path}:rbind", f"{tree}/{path}"):
+                for key in ROOT.UNIT_BINDS:
+                    with self.subTest(value=value, key=key):
+                        self.assertEqual(self.bind(more=f"{key}={value}\n"),
+                                         f"{key} names {tree}/{path}, which the app's releases and settings keep: name a "
+                                         f"folder of its own, like {tree}/shared/files")
+        for path in ("shared", "shared/files", "shared/.env.d", "shared/.envrc", "shared/artifacts",
+                     "shared/release-blocklist", "shared/uploads/.env", "artifacts2", "data"):
+            with self.subTest(path=path):
+                self.assertEqual(self.bind(f"{tree}/{path}:/run/shop/x"), "taken")
+
     def test_a_bind_names_no_path_in_a_folder_that_the_unit_gives_to_the_app(self):
         for value, holder in (("/var/cache/shop/next/x", "/var/cache/shop/next"),
                               ("-/var/cache/shop/next/x/y:/run/shop/x", "/var/cache/shop/next"),
@@ -7757,19 +8008,95 @@ class AppUnitAndSettings(AppShape):
         for value in (f"/var/lib/shop/uploads:{files}/a /var/lib/shop/avatars:{files}/b",
                       f"/var/lib/shop/uploads:{files} /var/lib/shop/avatars:{files}-avatars",
                       "/var/lib/shop/a:/run/shop/x /var/lib/shop/a/b:/run/shop/y",       # one source in another
-                      "/var/cache/shop/next:/var/lib/shop/a /var/www/shop/shared/releases:/run/shop/previous"):
+                      "/var/cache/shop/next:/var/lib/shop/a /var/www/shop/shared/releases:/run/shop/previous",
+                      "/var/lib/shop/a:/run/shop/x /var/lib/shop/b:/run/shop/x"):       # one target, named twice
             with self.subTest(value=value):
                 self.assertEqual(self.bind(value), "taken")
                 self.assertEqual(self.bind(value, more="LogsDirectory=shop/x\nRuntimeDirectory=shop/z\n"), "taken")
 
     def test_a_bind_names_a_release_by_current(self):
-        for path in ("releases", "releases/one/public", "previous", "previous/public"):
+        for path in ("releases", "releases/one/public", "previous", "previous/public", "current.new", "previous.new"):
             for value in (f"/var/www/shop/{path}:/run/shop/x", f"/var/lib/shop/x:/var/www/shop/{path}"):
                 for key in ROOT.UNIT_BINDS:
                     with self.subTest(value=value, key=key):
                         self.assertEqual(self.bind(more=f"{key}={value}\n"),
                                          f"{key} names /var/www/shop/{path}: name the release that runs, by "
                                          "/var/www/shop/current")
+
+    def test_a_bind_in_a_folder_of_the_app_s_own_says_what_to_write(self):
+        said, wanted = {}, {}
+        for key, top in ROOT.UNIT_DIRS.items():
+            for held, path in (("shop", "shop/next"), ("shop", "shop/a/b-c.9"), ("shop/x", "shop/x/y")):
+                for bind in (f"{top}/{path}:/var/www/shop/shared/x", f"/var/www/shop/shared:{top}/{path}"):
+                    case = f"{key}={held} BindPaths={bind}"
+                    text = UNIT.replace("CacheDirectory=shop/next\n", f"{key}={held}\n").replace(
+                        "BindPaths=/var/cache/shop/next:/var/www/shop/current/.next/cache\n", f"BindPaths={bind}\n")
+                    said[case] = ROOT.unit_problem("shop", text, 8080)
+                    wanted[case] = (f"BindPaths names {top}/{path}, a path in {top}/{held}, which is the app's own: "
+                                    f"write {key}={path} instead of {key}={held}")
+                    text = text.replace(f"{key}={held}\n", f"{key}={path}\n")
+                    self.assertIsNone(ROOT.unit_problem("shop", text, 8080))
+        self.assertEqual(said, wanted)
+
+    def test_binds_in_one_folder_of_the_app_s_own_get_one_line_for_all(self):
+        "The line that the check says to write is one that the check takes, for all paths of the unit's binds."
+        cache, shared = "/var/cache/shop", "/var/www/shop/shared"
+        cases = (       # the folder lines, the binds, and the line to write, or the path that holds another one
+            (["shop"], f"{cache}/b:/run/shop/b {cache}/a:/run/shop/a", "shop/a shop/b"),
+            (["shop"], f"{cache}/a:/run/shop/a {shared}:{cache}/b/c", "shop/a shop/b/c"),
+            (["shop/x shop/y"], f"{cache}/x/1 {cache}/y/2", "shop/x/1 shop/y/2"),
+            (["shop/x", "shop/y"], f"{cache}/y/2", "shop/x shop/y/2"),
+            (["shop/x", "shop/x"], f"{cache}/x/1", "shop/x/1"),
+            (["shop"], f"{cache}:/run/shop/b {cache}/a:/run/shop/a", "shop/a"),
+            (["shop"], f"{cache} {cache}/a/b:/run/shop/a", cache),
+            (["shop"], f"{cache}/a:/run/shop/a {cache}/a:/run/shop/b", "shop/a"),
+            (["shop"], f"{cache}/a:/run/shop/a {cache}/a/b:/run/shop/b", f"{cache}/a"),
+            (["shop"], f"{cache}/a/b:/run/shop/b {cache}/a.x:/run/shop/c {cache}/a:/run/shop/a", f"{cache}/a"))
+        text = UNIT.replace("BindPaths=/var/cache/shop/next:/var/www/shop/current/.next/cache\n", "")
+        for lines, binds, line in cases:
+            old = "".join(f"CacheDirectory={v}\n" for v in lines)
+            for key in ROOT.UNIT_BINDS:
+                with self.subTest(lines=lines, binds=binds, key=key):
+                    unit = text.replace("CacheDirectory=shop/next\n", f"{old}{key}={binds}\n")
+                    said = ROOT.unit_problem("shop", unit, 8080)
+                    if line.startswith(cache):
+                        self.assertEqual(said, f"{key} names {cache}/a/b, a path in {cache}, which is the app's own, and "
+                                               f"in {line}, which the unit binds: put the two side by side")
+                        continue
+                    words = " ".join(dict.fromkeys(" ".join(lines).split()))
+                    self.assertTrue(said.endswith(f"write CacheDirectory={line} instead of CacheDirectory={words}"), said)
+                    self.assertIsNone(ROOT.unit_problem("shop", unit.replace(old, f"CacheDirectory={line}\n"), 8080))
+
+    def test_a_bind_into_the_release_waits_for_the_first_one(self):
+        """unit-new enables the unit before the first release, and a bind makes its target where that is missing: a
+        host that starts in between would hold a folder named `current`, and app-release puts its link there."""
+        current = "/var/www/shop/current"
+        line = f"ConditionPathExists={current}\n"
+        wanted = f"BindPaths names {current}/.next/cache: add ConditionPathExists={current} to [Unit], after the " \
+                 "last empty Condition line if it has one, so that the app starts only after its first release"
+        cases = {"": wanted, "ConditionPathExists=/var/www/shop/shared\n": wanted,
+                 line + "ConditionPathExists=\n": wanted,
+                 f"ConditionPathExists=!{current}\n": wanted, f"ConditionPathExists=|{current}\n": wanted,
+                 f"ConditionPathExists={current}.new\n": wanted, f"AssertPathExists={current}\n": wanted,
+                 "ConditionPathExists=\n" + line + "ConditionPathExists=/var/www/shop/shared\n": "taken",
+                 # one list holds every condition, and an empty one of any kind ends it (systemd-analyze condition, 255)
+                 line + "ConditionPathIsDirectory=\n": wanted, line + "ConditionPathIsDirectory= \t\n": wanted,
+                 "ConditionPathIsDirectory=\n" + line: "taken", line + "AssertPathExists=\n": "taken",
+                 line + "ConditionPathIsDirectory=/var/www/shop/shared\n": "taken",
+                 "ConditionPathIsDirectory=/var/www/shop/shared\n" + line: "taken",
+                 line + "ConditionPathIsDirectory=/var/www/shop/shared\nConditionPathIsDirectory=\n": wanted,
+                 line + "ConditionPathIsDirectory=\n" + line: "taken",
+                 f"ConditionPathIsDirectory={current}\n": "taken",
+                 f"ConditionPathExists={current}/server.js\n": "taken"}
+        wrong = {text: said for text in cases if (said := self.problem(line, text)) != cases[text]}
+        self.assertEqual(wrong, {})
+        text = UNIT.replace(line, "")
+        for value, said in ((f"/var/cache/shop/next:{current}", "to [Unit]"), (f"{current}/public", "to [Unit]"),
+                            (f"{current}/public:/run/shop/public", "taken"),
+                            ("/var/cache/shop/next:/run/shop/x", "taken")):
+            for key in ROOT.UNIT_BINDS:
+                more = text.replace(f"BindPaths=/var/cache/shop/next:{current}/.next/cache", f"{key}={value}")
+                self.assertIn(said, ROOT.unit_problem("shop", more, 8080) or "taken", f"{key}={value}")
 
     def test_binds_of_whole_folders_and_of_the_release_stay_in_a_unit(self):
         for values in (["/var/cache/shop/next:/var/www/shop/current/.next/cache"], ["/var/cache/shop/next"],

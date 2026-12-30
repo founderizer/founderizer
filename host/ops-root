@@ -285,6 +285,7 @@ FILE_REFUSED = ("/var/lib/dpkg/", "/var/lib/dpkg/info/",
 # The app trees and secret paths of every host, beside the host's own list (HIDDEN_FILE). The door's keys and state
 # are in it (its code is under /opt), and the keys and the store of the central vault on a hub's server.
 HIDDEN = ("/var/www", "/srv", "/opt", "/home", "/root", "/etc/letsencrypt", "/etc/ssl/private", "/etc/credstore",
+          "/run/credstore", "/usr/local/lib/credstore", "/usr/lib/credstore",
           "/etc/founderizer", "/var/lib/docker", "/var/lib/containerd", "/var/lib/postgresql", "/var/lib/mysql",
           "/var/lib/redis", "/run/docker.sock", "/var/run/docker.sock", "/run/containerd", "/run/podman",
           "/run/dbus", "/var/run/dbus", "/run/systemd/private", "/run/systemd/io.systemd.ManagedOOM",
@@ -3836,10 +3837,15 @@ LOOK_PSEUDO = frozenset(("proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgrou
                          "fusectl", "efivarfs", "nsfs", "squashfs", "rpc_pipefs", "selinuxfs"))
 LOOK_NETWORK = re.compile(r"nfs[0-9]?|cifs|smb[0-9]?|smbfs|ceph|glusterfs|9p|afs|ocfs2|lustre|davfs|ncpfs|"
                           r"fuse\.(sshfs|s3fs|rclone|gcsfuse|glusterfs|ceph|davfs2?|goofys|blobfuse2?)")
-LOOK_UNITS = ("/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system", "/usr/lib/systemd/system",
-              "/lib/systemd/system")
-LOOK_OWN_UNITS = LOOK_UNITS[:3]         # written on this host: one that holds a value itself is hidden
-LOOK_UNIT_ENDS = (".service", ".socket", ".timer", ".mount", ".path", ".conf")
+# written on this host: one that holds a value itself is hidden
+LOOK_OWN_UNITS = ("/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system",
+                  "/etc/systemd/system.control", "/run/systemd/system.control", "/etc/systemd/system.attached",
+                  "/run/systemd/system.attached", "/etc/systemd/user", "/run/systemd/user",
+                  "/usr/local/lib/systemd/user")
+LOOK_UNITS = LOOK_OWN_UNITS + (         # the system's own units (systemd-analyze unit-paths), and four user folders
+    "/usr/lib/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/user", "/run/systemd/transient",
+    "/run/systemd/generator", "/run/systemd/generator.early", "/run/systemd/generator.late")
+LOOK_UNIT_ENDS = (".service", ".socket", ".timer", ".mount", ".swap", ".path", ".conf")
 LOOK_NO_HOME = frozenset(("/", "/bin", "/sbin", "/usr", "/usr/bin", "/usr/sbin", "/usr/games", "/dev", "/proc",
                           "/sys", "/etc", "/var", "/run", "/tmp", "/nonexistent", "/var/empty"))
 LOOK_SAFE = re.compile(r"(?:/[\w.@+,:=~^#-]+)+")       # a path that goes into a unit's property as it is
@@ -3865,7 +3871,8 @@ def look_mounts():
 
 
 LOOK_SPECIFIERS = {"%E": "/etc", "%t": "/run", "%S": "/var/lib", "%C": "/var/cache", "%L": "/var/log", "%h": "/root",
-                   "%%": "%"}
+                   "%T": "/tmp", "%V": "/var/tmp", "%%": "%"}
+LOOK_NAME_SPECIFIERS = "aAbBgGHijlmMnNopuUvwW"      # each stands for a name with no / in it
 LOOK_SYSTEM_GUARD = LOOK_SKIP + HIDE_NEVER + (SELF, LIB, LOOK_RUN)
 LOOK_SYSTEM_ANCESTORS = frozenset(
     {"/", "/var/www", "/srv", "/opt", "/home"}
@@ -3944,6 +3951,39 @@ def look_secret_inode(path, entry=None):
     return (st.st_dev, st.st_ino) if stat.S_ISREG(st.st_mode) and st.st_nlink > 1 else None
 
 
+UNIT_LINE_END = re.compile(r"(?:\r\n|\n\r|[\n\r])\0?|\0")   # each ends one line of a unit file (seen in systemd 255)
+
+
+def unit_lines(text):
+    """The lines of a unit file (each form seen in systemd 255): a comment goes out first, then the file's first byte
+    order mark at the start of a line, then a line that ends in an odd number of backslashes goes on in the next one,
+    with all blanks of that one."""
+    lines, held, marked = [], "", False
+    for line in UNIT_LINE_END.split(text):
+        if line.lstrip(" \t").startswith(("#", ";")):
+            continue
+        if line.startswith("\ufeff") and not marked:
+            line, marked = line[1:], True
+        held += line
+        if (len(line) - len(line.rstrip("\\"))) % 2:
+            held = held[:-1] + " "
+        else:
+            lines.append(held)
+            held = ""
+    return lines + [held]
+
+
+def unit_files(top):
+    "(folder, its files) of each folder in this one, and of a folder of drop-ins in it that is a link."
+    for folder, folders, files in os.walk(P(top)):
+        yield folder, files
+        for name in folders:
+            full = os.path.join(folder, name)
+            if name.endswith(".d") and os.path.islink(full):
+                with contextlib.suppress(OSError):
+                    yield full, os.listdir(full)
+
+
 def look_units():
     """(paths, unit files): the files that a unit of this host names as its settings or its credentials
     (EnvironmentFile=, LoadCredential=), and the unit files written on this host that hold a value themselves
@@ -3955,23 +3995,23 @@ def look_units():
         if real_top in seen_tops:
             continue
         seen_tops.add(real_top)
-        for folder, _folders, files in os.walk(P(top)):
+        for folder, files in unit_files(top):
             for name in sorted(files):
                 full = os.path.join(folder, name)
                 if not name.endswith(LOOK_UNIT_ENDS) or not os.path.isfile(full):
                     continue
                 try:
-                    with open(full, encoding="utf-8", errors="replace") as f:
-                        text = f.read(256 * 1024)
+                    with open(full, encoding="utf-8", errors="replace", newline="") as f:
+                        text = f.read()
                 except OSError:
                     continue
                 holds = False
                 named_here = []
-                for line in text.replace("\\\n", " ").splitlines():      # a line that goes on after a backslash
-                    key, _, value = line.strip().partition("=")
-                    key, value = key.strip(), value.strip()
+                for line in unit_lines(text):
+                    key, _, value = line.partition("=")
+                    key, value = key.strip(" \t"), value.strip(" \t")
                     if key == "EnvironmentFile":
-                        named_here += look_named(value.lstrip("-"))
+                        named_here += look_named(value.lstrip("-"), many=True)
                     elif key in ("LoadCredential", "LoadCredentialEncrypted"):
                         named_here += look_named(value.partition(":")[2])
                     elif key in ("Environment", "SetCredential", "SetCredentialEncrypted") and value:
@@ -3982,29 +4022,44 @@ def look_units():
                     if target and target != p and look_hideable(target):
                         paths.append(target)
                 listed = full[len(ROOT):] if ROOT else full
-                shown = (look_realpath(listed) or real(listed)) if os.path.islink(full) else listed
+                linked = os.path.islink(full) or os.path.islink(folder)
+                shown = (look_realpath(listed) or real(listed)) if linked else listed
                 if holds and listed.startswith(tuple(t + "/" for t in LOOK_OWN_UNITS)):
                     paths.append(shown)
                     own.append(shown)
     return paths, own
 
 
-def look_named(path):
-    """The files that a unit's path names: the path itself, without its quotes, or what it matches when it has a
-    specifier that this file does not know (%i, %p)."""
-    path = path.strip()
+def look_named(path, many=False):
+    """The files that a unit's path names: the path itself, without its quotes, and what it matches when it has a
+    specifier that stands for a name (%i, %p) or, where the setting takes one (many), a wildcard. For a specifier or a
+    wildcard that is not read here, the folder above the first part that is no plain name."""
+    path = path.strip(" \t")
     if len(path) > 1 and path[0] == path[-1] and path[0] in "\"'":
         path = path[1:-1]
-    for sign, folder in LOOK_SPECIFIERS.items():
-        path = path.replace(sign, folder if sign != "%%" else "\0")
+    # \0 is any name and \1 a value that is not read here; a % before another sign is that % itself
+    path = re.sub(r"%([A-Za-z0-9%])", lambda m: LOOK_SPECIFIERS.get(
+        m[0], "\0" if m[1] in LOOK_NAME_SPECIFIERS else "\1"), path)
     if not path.startswith("/"):
         return []
-    path = os.path.normpath(path)
-    if "%" not in path:
-        return [path.replace("\0", "%")]
     import glob
-    pattern = re.sub(r"%.", "*", glob.escape(P(path)).replace("[%]", "%")).replace("\0", "[%]")
-    return [(p[len(ROOT):] if ROOT else p) for p in sorted(glob.glob(pattern))[:LOOK_MATCHES]]
+    parts = os.path.normpath(path).split("/")
+    odd = [many and bool(re.search(r"\\|\[[:.=]", part)) for part in parts]     # Python's glob reads these otherwise
+    if "\1" in path or any(odd):
+        first = next(i for i, part in enumerate(parts) if odd[i] or re.search(r"[\0\1]", part) or
+                     many and glob.has_magic(part))
+        folder = "/".join(parts[:first]) or "/"
+        if look_hideable(folder):
+            return [folder]
+        parts = ["\0" if o else part.replace("\1", "\0") for part, o in zip(parts, odd)]
+    path = "/".join(parts)
+    named = [] if "\0" in path else [path]
+    if named and not (many and glob.has_magic(path)):
+        return named
+    pattern = path.replace("[^", "[!") if many else glob.escape(path)
+    found = sorted(glob.glob(glob.escape(ROOT or "") + pattern.replace("\0", "*")))
+    found = [p[len(ROOT):] if ROOT else p for p in found]
+    return named + [p for p in found if not any(odd) or look_hideable(p)]
 
 
 def look_homes():
@@ -6369,6 +6424,9 @@ SYSTEM_DIRS = ("/etc", "/var/lib", "/var/cache", "/var/log", "/run", "/opt", "/s
 UNIT_DIRS = {"StateDirectory": "/var/lib", "CacheDirectory": "/var/cache", "LogsDirectory": "/var/log",
              "RuntimeDirectory": "/run"}
 UNIT_BINDS = ("BindPaths", "BindReadOnlyPaths")
+RELEASE_NAMES = ("releases", "previous", "current.new", "previous.new")     # app-release's own, beside `current`
+KEPT_NAMES = ("artifacts", "release-blocklist", "security-blocked-releases.tsv", "shared/.env")     # app_names' others
+UNIT_PATH = re.compile(r"(?=.{1,4095}\Z)(/[A-Za-z0-9._@+-]{1,255})+")       # what systemd takes as it stands
 UNIT_KEYS = {
     "Unit": {"Description", "Documentation", "After", "Before", "Wants", "Requires", "BindsTo", "PartOf",
              "ConditionPathExists", "ConditionPathIsDirectory", "AssertPathExists", "StartLimitIntervalSec",
@@ -6443,7 +6501,7 @@ def unit_problem(app, text, port):
     if blank:
         return (f"line {text.count(chr(10), 0, blank.start()) + 1} has the blank U+{ord(blank.group()):04X}: systemd "
                 "takes only spaces and tabs as blanks in a line")
-    seen, section = {}, None
+    seen, section, waits = {}, None, []
     for number, line in enumerate(text.split("\n"), 1):
         s = line.strip()
         if s.endswith("\\"):
@@ -6462,6 +6520,10 @@ def unit_problem(app, text, port):
         if key not in UNIT_KEYS[section]:
             return f"line {number}: {key} is not a setting that an app's unit has in [{section}]"
         seen.setdefault(key, []).append(value)
+        if key.startswith("Condition"):         # one list for systemd: an empty one of any kind ends those before it
+            if "%" in value:
+                return f"{key} names a path with no % in it"
+            waits = [*waits, value] if value else []
     get = lambda key: seen.get(key, [])    # noqa: E731
     if not get("User") or set(get("User")) != {user} or set(get("Group")) - {user}:
         return f"the unit runs as {user}, and as no other user or group"
@@ -6479,9 +6541,12 @@ def unit_problem(app, text, port):
     if not any(inside(w.strip("'\""), [current]) for w in get("ExecStart")[0].split()):
         return f"ExecStart runs the release under {current}"
     for value in get("WorkingDirectory"):
-        if not inside(value.removeprefix("-"), [current]):
-            return f"WorkingDirectory is {current} or a folder in it"
+        path = value.removeprefix("-")
+        if not inside(path, [current]) or not UNIT_PATH.fullmatch(path):
+            return f"WorkingDirectory is {current} or a folder in it, with a plain name: letters, digits and . _ @ + -"
     for value in get("Environment"):
+        if re.search(r"[\\%]", value):
+            return f"an Environment line has no % and no backslash: such a value is a setting in {env}"
         try:
             words = shlex.split(value)
         except ValueError:
@@ -6502,12 +6567,13 @@ def unit_problem(app, text, port):
     for word in " ".join(get("After") + get("Before")).split():
         if not UNIT.fullmatch(word):
             return f"{word!r} is not the name of a unit"
-    if not get("WantedBy") or set(" ".join(get("WantedBy")).split()) != {"multi-user.target"}:
+    if not get("WantedBy") or any(set(v.split()) != {"multi-user.target"} for v in get("WantedBy")):
         return "the unit is wanted by multi-user.target, and by nothing else"
     for key in UNIT_DIRS:
         words = " ".join(get(key)).split()
         for word in words:
-            if not inside(word, [app]) or not re.fullmatch(r"[A-Za-z0-9._/-]+", word):
+            if not inside(word, [app]) or not re.fullmatch(r"[A-Za-z0-9._/-]+", word) or \
+                    not UNIT_PATH.fullmatch(f"/{word}"):
                 return f"{key} is {app} or a folder in it, with a plain name: letters, digits and . _ -"
             holder = next((w for w in words if word.startswith(w + "/")), None)
             if holder:
@@ -6515,21 +6581,43 @@ def unit_problem(app, text, port):
     for key in UNIT_BINDS:
         for word in " ".join(get(key)).split():
             parts = word.removeprefix("-").split(":")
-            if len(parts) > 3 or not re.fullmatch(r"[A-Za-z0-9._:/-]+", word) or \
-                    not all(inside(p, app_roots(app)) for p in parts[:2]):
+            if not re.fullmatch(r"[A-Za-z0-9._:/-]+", word) or \
+                    not all(UNIT_PATH.fullmatch(p) and inside(p, app_roots(app)) for p in parts[:2]):
                 return f"{key} binds folders of the app only, with a plain name: {', '.join(app_roots(app))}"
+            if parts[2:] not in ([], ["rbind"], ["norbind"]):
+                return (f"{key} is <source>:<target>, with no option after them but rbind or norbind: "
+                        "BindReadOnlyPaths makes a bind that is read only")
             for path in parts[:2]:
-                if inside(path, [f"{WWW}/{app}/releases", f"{WWW}/{app}/previous"]):
+                if inside(path, [f"{WWW}/{app}/{name}" for name in RELEASE_NAMES]):
                     return f"{key} names {path}: name the release that runs, by {current}"
-                holder = next((f for _, f in unit_folders(text) if path.startswith(f + "/")), None)
-                if holder:
-                    return f"{key} names {path}, a path in {holder}, which is the app's own: name that folder itself"
+                if inside(path, [f"{WWW}/{app}/{name}" for name in KEPT_NAMES]) or "/.ops-root-" in path:
+                    return (f"{key} names {path}, which the app's releases and settings keep: name a folder of its "
+                            f"own, like {WWW}/{app}/shared/files")
     targets = unit_binds(text, targets=True)        # systemd binds the outer one first, and looks for the inner one in it
     for key, path in unit_folders(text) + targets:
         target = next((t for _, t in targets if path.startswith(t + "/")), None)
         if target:
             return (f"{key} names {path}, a path in {target}, which a bind fills: put the two side by side, like "
                     f"{target}/a and {target}/b")
+    binds = unit_binds(text)
+    for folder, top in UNIT_DIRS.items():
+        words = list(dict.fromkeys(" ".join(get(folder)).split()))
+        held = {w: sorted({path for _, path in binds if path.startswith(f"{top}/{w}/")}) for w in words}
+        line = " ".join(path for w in words for path in [p[len(top) + 1:] for p in held[w]] or [w])
+        for word, path in [(w, p) for w in words for p in held[w]]:
+            key, own = next(k for k, p in binds if p == path), f"a path in {top}/{word}, which is the app's own"
+            outer = next((p for p in [*held[word], *(t for _, t in targets)] if path.startswith(p + "/")), None)
+            if outer:           # no line of folders holds both
+                return f"{key} names {path}, {own}, and in {outer}, which the unit binds: put the two side by side"
+        if any(held.values()):
+            key, path = next((k, p) for k, p in binds for w in words if p in held[w])
+            word = next(w for w in words if path in held[w])
+            return (f"{key} names {path}, a path in {top}/{word}, which is the app's own: write {folder}={line} "
+                    f"instead of {folder}={' '.join(words)}")
+    for key, path in targets:       # a bind makes its target where that is missing, and `current` is app-release's link
+        if inside(path, [current]) and not any(UNIT_PATH.fullmatch(v) and inside(v, [current]) for v in waits):
+            return (f"{key} names {path}: add ConditionPathExists={current} to [Unit], after the last empty Condition "
+                    "line if it has one, so that the app starts only after its first release")
     checks = [("Type", UNIT_TYPES), ("StandardOutput", UNIT_OUTPUT), ("StandardError", UNIT_OUTPUT)]
     for key, allowed in checks:
         if set(get(key)) - set(allowed):
@@ -6559,8 +6647,8 @@ def unit_binds(text, targets=False):
 
 def unit_way(app, uid, text):
     """Refused, unless each path that the unit names for systemd to make or to bind is a real one: every folder above
-    it that is there, from the app's own one down, is a folder and root's alone. The last one is the app's own folder for
-    a folder setting, and a real folder or file, never a link, for a bind."""
+    it that is there, from the app's own one down, is a folder and root's alone. If the path itself is there, outside
+    `current`: a folder setting's is the app's own folder, and neither side of a bind is a symlink."""
     for key, path in unit_folders(text) + unit_binds(text):
         if inside(path, [f"{WWW}/{app}/current"]):
             continue        # root's own link to the release that runs, and a release holds no link before the first bind
