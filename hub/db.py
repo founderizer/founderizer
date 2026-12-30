@@ -312,6 +312,8 @@ CREATE TABLE IF NOT EXISTS sealed(id INTEGER PRIMARY KEY, sender TEXT, recipient
   ciphertext TEXT, created REAL, fetched INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS secrets(id INTEGER PRIMARY KEY, label TEXT, salt TEXT, hash TEXT, len INTEGER, username TEXT,
                                    tag TEXT);
+-- the salted hash of each login that left secrets, which the trigger login_gone_kept writes (hub/scrub.py login_unseen)
+CREATE TABLE IF NOT EXISTS logins_gone(salt TEXT, hash TEXT, PRIMARY KEY(salt, hash)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, agent TEXT, task INTEGER, kind TEXT, login TEXT, target TEXT,
   created REAL, ok INTEGER, result TEXT, finished REAL);
 CREATE TABLE IF NOT EXISTS hits(id INTEGER PRIMARY KEY, path TEXT, ua TEXT, ts REAL);
@@ -2014,7 +2016,8 @@ QUIET_KEYS = ("tick_ok", "releases_swept", "releases_found", "bridge_seen", "bri
               # the funnel's steps that our side took, and its hold (the SMB audit's Q8: error_report_funnel)
               "error_reports_funnel", "error_reports_funnel_hold",
               # the hub's release control hold and newest Mac build seen for the pull route
-              "release_control_hold", "release_control_mac_build")
+              "release_control_hold", "release_control_mac_build",
+              "login_marks")         # the login mark of the apps and of which logins it is (login_mark_move)
 
 
 def kv_set(k, v):

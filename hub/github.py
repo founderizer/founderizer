@@ -1284,7 +1284,8 @@ def mcp_fingerprints(name, token, client_secret, rotated=False):
         salt = fingerprint_salt(fingerprint_label("mcp", kind))
         items.append({"kind": kind, "len": len(value), "hash": hashlib.sha256((salt + value).encode()).hexdigest(),
                       "tag": scan_tag_here(value)})
-    with login_change("renewed by the hub" if rotated else "tool connect"):
+    with login_change("renewed by the hub" if rotated else "tool connect") as renewed:
+        unseen = rotated and token and login_unseen(token)
         if items:
             register_fingerprints("mcp", items)
         if rotated:
@@ -1295,6 +1296,8 @@ def mcp_fingerprints(name, token, client_secret, rotated=False):
             salt = fingerprint_salt(fingerprint_label("mcp", f"token {name}"))
             q("DELETE FROM secrets WHERE salt=? AND id NOT IN (SELECT id FROM secrets WHERE salt=? ORDER BY id DESC "
               "LIMIT ?)", (salt, salt, MCP_TOKEN_ROWS))
+            if unseen:          # the last step: the login mark stays (login_mark_move), and an error before it moves it
+                renewed.append((salt, hashlib.sha256((salt + token).encode()).hexdigest(), len(token)))
 
 
 def mcp_why(e):

@@ -22,8 +22,8 @@ from test_ui_api import OwnerAPI, quick
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite(cls(name) for cls in (CursorReads, FullCopies, Scale) for name in cls.__dict__
-                              if name.startswith('test_'))
+    return unittest.TestSuite(cls(name) for cls in (CursorReads, FullCopies, LoginMark, Scale) for name in
+                              cls.__dict__ if name.startswith('test_'))
 
 
 class CursorFixture(OwnerAPI):
@@ -1209,6 +1209,55 @@ class FullCopies(CursorFixture):
         self.assertNotIn(marker[:9], line)
         self.assertNotIn("a" * 8, line)
 
+    def test_a_login_that_a_thread_saves_inside_logins_held_is_counted(self):
+        """Bug: the thread holds the logins that it read before (SCRUB), and the look at them took these for the ones
+        of now: the save was no change, or one of another class later."""
+        with hub.logins_held(hub.secret_key()):
+            hub.register_fingerprints(self.REF, self.item("a"))
+        self.assertEqual(self.logins(), {"saved": 1})
+
+    def test_the_first_look_of_a_start_holds_the_lock(self):
+        """Bug: the look at the start ran without LOCK, so a login that another thread wrote then could be counted
+        twice, or not at all."""
+        read, looks = hub.secret_key, []
+
+        def looked(*args, **kwargs):
+            looks.append(hub.LOCK._is_owned())
+            return read(*args, **kwargs)
+        with patch.object(hub, "secret_key", looked):
+            self.restart(planned=False)
+        self.assertEqual(looks, [True])
+
+    def test_a_look_inside_the_moment_of_a_read_leaves_the_logins_to_the_next_look(self):
+        """The read has the rows of its own moment, also when another thread saved a login since."""
+        moment = sqlite3.connect(":memory:")
+        self.addCleanup(moment.close)
+        moment.row_factory = sqlite3.Row
+        hub.register_fingerprints(self.REF, self.item("a"))
+        hub.DB.backup(moment)
+        hub.register_fingerprints(self.REF, self.item("b"))
+        with patch.object(hub.SNAP, "conn", moment):
+            hub.login_look()
+        self.assertEqual(self.logins(), {"saved": 2})
+
+    def test_an_error_in_the_middle_of_a_change_goes_on_and_the_next_change_has_its_own_name(self):
+        with self.assertRaises(ZeroDivisionError), hub.login_change("Google connect"):
+            hub.register_fingerprints(self.REF, self.item("a"))
+            1 / 0
+        self.assertEqual(self.logins(), {"Google connect": 1})
+        hub.register_fingerprints(self.REF, self.item("b"))
+        self.assertEqual(self.logins(), {"saved": 1})
+
+    def test_the_logs_row_has_the_changes_of_the_logins_before_the_causes_of_the_rows(self):
+        hub.FULL_COPIES.update(dict.fromkeys(self.CLASSES, 10 ** 6))
+        self.causes(["+".join(f"a_made_up_function_{i:02}" for i in range(20)), "kv"])
+        printed = self.at_time(self.HOUR + 3600).rstrip("\n")
+        self.assertGreater(len(printed), 700)
+        row = self.rows()[-1]
+        self.assertLessEqual(len(row), 400)
+        self.assertRegex(row, r" Logins changed: 7000000 \(renewed by the hub 1000000, .*and \d others?\)\. .* Reset rows written: 2 "
+                              r"\(and 2 others\)\.$")
+
     def test_a_pass_of_the_timers_writes_the_line(self):
         for at in (self.HOUR + 1800, self.HOUR + 3601, self.HOUR + 3606):
             with patch.object(hub, "now", lambda: at), contextlib.redirect_stdout(io.StringIO()):
@@ -1216,6 +1265,520 @@ class FullCopies(CursorFixture):
         lines = [row["what"] for row in hub.q("SELECT what FROM log WHERE what GLOB 'Full copies*'")]
         self.assertEqual(len(lines), 1, "the passes of the timers wrote no line of the hour, or more than one")
         self.assertIn("2027-01-15 08:00:00 to 2027-01-15 09:00:01 UTC: 0 sent to apps", lines[0])
+
+
+class LoginMark(FullCopies):
+    """The login mark (`mask` of the owner's state): an app keeps its older rows only while it sees the same one, and
+    loads about 1 GB again when it moves (B-1064). A sign-in of a connected tool that the hub itself renews moves it
+    no more, and every other change of the logins does. All values here are made up."""
+    CUT = "The hub's record of the sign-ins that ended is full, or a part of it is gone."
+
+    def setUp(self):
+        super().setUp()
+        self.tool()
+        self.now = 0
+
+    def mark(self):
+        mark = self.state()["mask"]
+        self.assertEqual(self.state("?view=mobile&since=0")["mask"], mark, "the phone has another mark")
+        return mark
+
+    def renewed(self, times=1):
+        for _ in range(times):
+            self.now += 1
+            self.renew(f"refresh-token-{self.now:04}")
+
+    def kept(self, times=1):
+        """The mark, which so many renewals leave as it was."""
+        mark = self.mark()
+        for _ in range(times):
+            self.renewed()
+            self.assertEqual(self.mark(), mark, f"renewal {self.now} of the tool's sign-in moved the login mark")
+        return mark
+
+    def moves(self, change):
+        """This change moves the mark, also after renewals that did not, and the renewals after it leave the new one."""
+        before = self.kept(5)
+        change()
+        after = self.mark()
+        self.assertNotEqual(after, before, "the change did not move the login mark")
+        self.assertEqual(self.mark(), after, "the mark moved twice for one change")
+        self.assertEqual(self.kept(), after)
+
+    def rows_of(self, token):
+        """The rows of the table secrets with this token of the tool."""
+        salt = hub.fingerprint_salt(hub.fingerprint_label("mcp", "token crm"))
+        return hub.q("SELECT id, salt, hash FROM secrets WHERE salt=? AND hash=?",
+                     (salt, hashlib.sha256((salt + token).encode()).hexdigest()))
+
+    # ---- a renewal by the hub
+    def test_a_sign_in_that_the_hub_renews_moves_no_mark_while_fewer_than_four_are_held(self):
+        self.kept(hub.MCP_TOKEN_ROWS - 1)
+        self.assertEqual(len(self.rows_of("refresh-token-0000")), 1, "the first token left already")
+
+    def test_a_sign_in_that_the_hub_renews_moves_no_mark_when_the_oldest_token_goes(self):
+        self.renewed(hub.MCP_TOKEN_ROWS - 1)
+        mark = self.kept(4)
+        self.assertEqual([len(self.rows_of(f"refresh-token-{n:04}")) for n in range(8)], [0] * 4 + [1] * 4)
+        self.assertEqual(self.kept(12), mark)
+        self.assertIn("refresh-token-0019", json.dumps(hub.mcp_saved()[0]))
+        tid = self.insert_task()
+        hub.q("UPDATE tasks SET title='It is refresh-token-0019' WHERE id=?", (tid,))
+        self.assertNotIn("refresh-token-0019", json.dumps(self.state()))
+
+    def test_two_tools_whose_sign_ins_the_hub_renews_move_no_mark(self):
+        hub.mcp_fingerprints("other", "other-token-0000", "other-client-secret")
+        mark = self.mark()
+        for n in range(1, 8):
+            self.renewed()
+            hub.mcp_fingerprints("other", f"other-token-{n:04}", "", rotated=True)
+        self.assertEqual(self.mark(), mark)
+
+    # ---- what still moves it at once
+    def test_a_new_login_that_the_owner_saves_moves_the_mark(self):
+        def save():
+            code, said = self.request("/secrets", {"label": "a-made-up-login", "salt": "0" * 16, "hash": "a" * 64,
+                                                   "len": 12, "username": "somebody"})
+            self.assertEqual(code, 200, said)
+        self.moves(save)
+
+    def test_a_new_login_of_an_agents_vault_moves_the_mark(self):
+        def save():
+            with patch.object(hub.Handler, "allowed", lambda *_, **__: True), \
+                    patch.object(hub, "read_secrets", lambda agent: [(self.REF, "MADE_UP")]):
+                code, said = self.request("/helper/vault/manager/fingerprints",
+                                          {"login": self.REF, "fingerprints": self.item("a")})
+            self.assertEqual((code, said.get("stored")), (200, 1), said)
+        self.moves(save)
+
+    def test_a_changed_login_moves_the_mark(self):
+        hub.register_fingerprints(self.REF, self.item("a"))
+        self.moves(lambda: hub.register_fingerprints(self.REF, self.item("b"), newest=True))
+
+    def test_a_removed_login_moves_the_mark(self):
+        hub.register_fingerprints(self.REF, self.item("a"))
+        self.moves(lambda: hub.q("DELETE FROM secrets WHERE hash=?", ("a" * 64,)))
+
+    def test_a_removed_tool_whose_sign_in_the_hub_renewed_moves_the_mark(self):
+        self.moves(lambda: hub.q("DELETE FROM secrets WHERE label='mcp token crm'"))
+
+    def test_the_newest_token_alone_that_goes_moves_the_mark(self):
+        """The logins are then those of before the renewal, whose mark the hub still keeps."""
+        self.renewed()
+        mark = self.kept()
+        hub.q("DELETE FROM secrets WHERE id=(SELECT MAX(id) FROM secrets)")
+        self.assertNotEqual(self.mark(), mark)
+
+    def test_the_first_connect_of_a_tool_moves_the_mark(self):
+        self.moves(lambda: hub.mcp_fingerprints("other", "other-token-0000", "other-client-secret"))
+
+    def test_a_tool_that_the_owner_connects_again_moves_the_mark(self):
+        self.moves(lambda: hub.mcp_fingerprints("crm", "refresh-token-by-hand", None))
+
+    def test_a_google_connect_moves_the_mark(self):
+        self.moves(lambda: hub.google_fingerprints("somebody@example.org", "google-refresh-token-0001",
+                                                   "google-client-secret-0001"))
+
+    def test_the_practice_key_moves_the_mark(self):
+        self.moves(hub.practice_key)
+
+    def test_a_change_that_no_writer_named_moves_the_mark(self):
+        self.moves(lambda: hub.q("INSERT INTO secrets(label,salt,hash,len) VALUES('a-made-up-login',?,?,12)",
+                                 ("0" * 16, "a" * 64)))
+
+    def test_a_login_that_is_written_over_moves_the_mark_and_ends_the_proof(self):
+        """No writer of the hub does it. The value of before is then a login no more, and the record does not have it."""
+        mark = self.kept(5)
+        hub.q("UPDATE secrets SET hash=? WHERE id=(SELECT MAX(id) FROM secrets)", ("e" * 64,))
+        self.assertNotEqual(self.mark(), mark)
+        self.proves_nothing()
+
+    def test_a_row_that_looks_like_a_renewal_and_that_no_renewal_wrote_moves_the_mark(self):
+        def like():
+            hub.q("INSERT INTO secrets(label,salt,hash,len) SELECT label,salt,?,len FROM secrets "
+                  "WHERE label='mcp token crm' LIMIT 1", ("f" * 64,))
+            hub.q("DELETE FROM secrets WHERE id=(SELECT MIN(id) FROM secrets WHERE label='mcp token crm')")
+        self.moves(like)
+
+    # ---- a restart, and a change that the hub did not see
+    def test_a_restart_knows_which_changes_were_renewals(self):
+        mark = self.kept(5)
+        for planned in (True, False):
+            self.restart(planned)
+            self.assertEqual(self.mark(), mark, "a start of the hub moved the login mark")
+            self.assertEqual(self.kept(5), mark)
+
+    def test_a_change_while_the_hub_was_down_moves_the_mark(self):
+        mark = self.kept(5)
+        hub.LOGINS_SEEN[0] = None               # the process ends, and other code writes
+        hub.q("INSERT INTO secrets(label,salt,hash,len) VALUES('a-made-up-login',?,?,12)", ("0" * 16, "a" * 64))
+        self.restart(planned=False)
+        self.assertNotEqual(self.mark(), mark)
+        self.kept()
+
+    def test_an_older_release_on_the_same_records_costs_one_move(self):
+        """It registers a renewed token and drops the oldest with no word of the mark. The trigger is in the records, so
+        the token that it dropped is known when it comes back."""
+        mark = self.kept(4)
+        with patch.object(hub, "login_mark_move", lambda *_: None), \
+                patch.object(hub, "login_unseen", lambda _: False):
+            self.renewed(2)
+        self.restart(planned=True)
+        after = self.mark()
+        self.assertNotEqual(after, mark)
+        self.assertEqual(self.kept(3), after)
+        self.renew("refresh-token-0002")        # one that the older release dropped
+        self.assertNotEqual(self.mark(), after)
+
+    def test_a_mark_that_the_records_did_not_take_is_a_new_one(self):
+        mark = self.kept(5)
+        hub.q("CREATE TRIGGER made_up_fault BEFORE UPDATE ON kv WHEN NEW.k='login_marks' "
+              "BEGIN SELECT RAISE(ABORT,'made up'); END")
+        self.renewed()                          # the renewal goes on
+        self.assertEqual(len(self.rows_of(f"refresh-token-{self.now:04}")), 1)
+        while_down = self.mark()
+        self.assertNotEqual(while_down, mark)
+        hub.q("DROP TRIGGER made_up_fault")
+        self.restart(planned=False)
+        self.assertNotIn(self.kept(5), (mark, while_down))
+
+    def test_a_new_login_whose_mark_the_records_did_not_take_moves_it_at_the_next_renewal(self):
+        """The records take no mark from the save on, until the middle of the renewal."""
+        mark, real = self.kept(5), hub.register_fingerprints
+        hub.q("CREATE TRIGGER made_up_fault BEFORE UPDATE ON kv WHEN NEW.k='login_marks' "
+              "BEGIN SELECT RAISE(ABORT,'made up'); END")
+        real(self.REF, self.item("a"))
+
+        def then_it_takes_them(login, items, **more):
+            hub.q("DROP TRIGGER made_up_fault")
+            return real(login, items, **more)
+        with patch.object(hub, "register_fingerprints", then_it_takes_them):
+            self.renewed()
+        self.assertNotEqual(self.mark(), mark)
+        self.kept()
+
+    def test_a_mark_that_the_records_lost_is_a_new_one(self):
+        for text in (None, "", "no JSON", "[]", "[[], 0]", "[[[1, 2]], 0]", '[[["a", "b", "c"]], 0]', '[[["a", "b"]], "0"]'):
+            with self.subTest(text):
+                hub.q("DELETE FROM logins_gone")
+                hub.q("DELETE FROM kv WHERE k IN ('login_marks','logins_gone_rows')")
+                marks = [self.kept(5)]
+                hub.kv_set("login_marks", text)
+                for _ in range(3):
+                    marks.append(self.mark())
+                    self.renewed()
+                self.assertEqual(len({*marks, self.mark()}), 5)
+
+    def stops_nothing(self, record):
+        """With these bytes as the record of the marks, the Mac's and the phone's read and the next renewals go on."""
+        def spoil():
+            hub.q("UPDATE kv SET v=CAST(? AS TEXT) WHERE k='login_marks'", (record,))
+        marks = [self.kept(5)]
+        for suffix in ("", "?view=mobile&since=0"):
+            with self.subTest(suffix or "state"):
+                spoil()
+                marks.append(self.state(suffix)["mask"])
+        spoil()
+        for n in range(2):
+            with self.subTest(renewal=n):
+                self.renewed()
+                self.assertEqual(len(self.rows_of(f"refresh-token-{self.now:04}")), 1)
+                marks.append(self.mark())
+        self.assertEqual(len(set(marks)), 5)
+
+    def test_a_mark_that_is_no_text_stops_no_read_of_the_state_and_no_renewal(self):
+        """The bytes of the record are no UTF-8, and SQLite gives an error for such a text."""
+        self.stops_nothing(b"[[\xff],0]")
+
+    def test_a_mark_that_is_nested_too_deep_stops_no_read_of_the_state_and_no_renewal(self):
+        """Bug: Python gives a RecursionError for such a JSON text, and each read of the state answered 500."""
+        self.stops_nothing(b"[" * 200_000)
+
+    # ---- a mixed moment
+    def test_a_login_that_came_before_a_renewal_with_no_look_between_moves_the_mark(self):
+        def both():
+            hub.q("INSERT INTO secrets(label,salt,hash,len) VALUES('a-made-up-login',?,?,12)", ("0" * 16, "a" * 64))
+            self.renewed()
+        self.moves(both)
+
+    def test_a_login_that_comes_inside_a_renewal_moves_the_mark(self):
+        real = hub.register_fingerprints
+
+        def with_another(login, items, **more):
+            real(self.REF, self.item("a"))
+            return real(login, items, **more)
+
+        def both():
+            with patch.object(hub, "register_fingerprints", with_another):
+                self.renewed()
+        self.moves(both)
+
+    def test_a_login_that_leaves_inside_a_renewal_moves_the_mark(self):
+        """Another tool's, and one of the same tool that the renewal does not drop."""
+        hub.register_fingerprints(self.REF, self.item("a"))
+        for what, gone in (("another login", "hash='" + "a" * 64 + "'"),
+                           ("the same tool", "id=(SELECT MAX(id) FROM secrets WHERE label='mcp token crm')")):
+            real = hub.register_fingerprints
+
+            def with_a_removal(login, items, **more):
+                hub.q(f"DELETE FROM secrets WHERE {gone}")
+                return real(login, items, **more)
+
+            def both():
+                with patch.object(hub, "register_fingerprints", with_a_removal):
+                    self.renewed()
+            with self.subTest(what):
+                self.moves(both)
+
+    def test_a_renewal_inside_another_change_or_an_open_transaction_moves_the_mark(self):
+        def inside(block):
+            with block:
+                self.now += 1
+                hub.mcp_fingerprints("crm", f"refresh-token-{self.now:04}", "", rotated=True)
+        self.moves(lambda: inside(hub.login_change("saved")))
+        self.moves(lambda: inside(hub.transaction()))
+
+    def test_an_error_inside_a_renewal_moves_the_mark(self):
+        real = hub.q
+
+        def full(sql, *args):
+            if sql.startswith("DELETE FROM secrets"):
+                raise sqlite3.OperationalError("made up: database or disk is full")
+            return real(sql, *args)
+
+        def fails():
+            with patch.object(hub, "q", full), self.assertRaises(sqlite3.OperationalError):
+                self.now += 1
+                hub.mcp_fingerprints("crm", f"refresh-token-{self.now:04}", "", rotated=True)
+        self.moves(fails)
+
+    # ---- a slow copy
+    def test_a_slow_copy_of_before_a_renewal_has_the_same_mark_and_not_the_new_token(self):
+        """It read its rows and its logins before the renewal, and ends after it. A row that is written after the
+        renewal, with the new token in it, is not in the copy: a copy reads its logins after its rows."""
+        self.renewed(5)
+        for shape in ("", "?view=mobile&since=0"):
+            real, read, go, first = hub.scrub, threading.Event(), threading.Event(), []
+
+            def slow(value, *args, **kwargs):
+                if threading.current_thread() is not threading.main_thread() and not first:
+                    first.append(hub.SCRUB.key)         # the logins that this copy is masked with
+                    read.set()
+                    go.wait(5)
+                return real(value, *args, **kwargs)
+            copy, before = [], self.mark()
+            with self.subTest(shape or "state"), patch.object(hub, "scrub", slow):
+                of_before = hub.secret_key()
+                slow_copy = threading.Thread(target=lambda: copy.append(self.state(shape)))
+                slow_copy.start()
+                self.assertTrue(read.wait(5))
+                self.renewed()
+                token = f"refresh-token-{self.now:04}"
+                tid = self.insert_task()
+                hub.q("UPDATE tasks SET title=? WHERE id=?", (f"It is {token}", tid))
+                go.set()
+                slow_copy.join(5)
+                self.assertEqual(first, [of_before], "the copy was not masked with the logins of before")
+                self.assertNotIn(token, json.dumps(copy))
+                self.assertNotIn(tid, [task["id"] for task in copy[0]["tasks"]])
+                self.assertEqual(copy[0]["mask"], before)
+                newer = self.state(shape)
+                self.assertIn(tid, [task["id"] for task in newer["tasks"]])
+                self.assertNotIn(token, json.dumps(newer))
+                self.assertEqual(newer["mask"], before)
+
+    def test_a_copy_that_reads_its_logins_after_a_renewal_masks_the_new_token(self):
+        """The renewal comes between the rows of the copy and its logins."""
+        self.renewed(5)
+        for shape in ("", "?view=mobile&since=0"):
+            real, done, before = hub.owner_computer, [], self.mark()
+
+            def then_a_renewal():
+                if not done:
+                    done.append(1)
+                    self.renewed()
+                return real()
+            with self.subTest(shape or "state"), patch.object(hub, "owner_computer", then_a_renewal):
+                self.assertEqual(self.state(shape)["mask"], before)
+                self.assertEqual(done, [1])
+                self.assertEqual(self.mark(), before)
+
+    def test_a_slow_copy_of_before_a_new_login_has_the_mark_of_before(self):
+        mark, of_before = self.kept(), hub.secret_key()
+        hub.register_fingerprints(self.REF, self.item("a"))
+        self.assertEqual(hub.cursor_mask(of_before), mark)
+        self.assertNotEqual(self.mark(), mark)
+        for digit in "bcdef0123":               # more changes than the hub keeps marks for
+            hub.register_fingerprints(self.REF, self.item(digit))
+        self.assertNotEqual(hub.cursor_mask(of_before), mark)
+
+    # ---- a value that the hub held before
+    def test_a_token_that_another_login_has_moves_the_mark(self):
+        value = "refresh-token-of-two"
+        salt = hub.fingerprint_salt(hub.fingerprint_label(self.REF, "password"))
+        hub.register_fingerprints(self.REF, [{"kind": "password", "len": len(value),
+                                              "hash": hashlib.sha256((salt + value).encode()).hexdigest()}])
+        self.moves(lambda: self.renew(value))
+
+    def test_a_token_that_a_renewal_dropped_moves_the_mark_when_it_comes_back(self):
+        self.renewed(8)
+        self.assertEqual(self.rows_of("refresh-token-0002"), [])
+        self.moves(lambda: self.renew("refresh-token-0002"))
+
+    def test_a_token_that_left_by_another_path_moves_the_mark_when_it_comes_back(self):
+        hub.mcp_fingerprints("other", "other-token-0000", None)
+        hub.q("DELETE FROM secrets WHERE label='mcp token other'")
+        self.moves(lambda: self.renew("other-token-0000"))
+
+    # ---- the record of the logins that left
+    def cut(self):
+        return [row["what"] for row in hub.q("SELECT what FROM log WHERE agent='hub'") if row["what"].startswith(self.CUT)]
+
+    def proves_nothing(self, words=1):
+        """Each renewal from now on moves the mark, also after a restart, and the log says it so often."""
+        marks = [self.mark()]
+        for n in range(4):
+            self.renewed()
+            marks.append(self.mark())
+            if n == 1:
+                self.restart(planned=True)
+        self.assertEqual(len(set(marks)), 5, "a renewal moved no mark, with no record that proves anything")
+        said = self.cut()
+        self.assertEqual(len(said), words)
+        for line in said:
+            self.assertLess(len(line), 400)
+            self.assertNotIn("crm", line)
+            self.assertNotRegex(line, "[0-9a-f]{16}|refresh-token")
+
+    def test_a_record_that_lost_a_row_proves_nothing_any_more(self):
+        self.kept(6)
+        hub.q("DELETE FROM logins_gone WHERE hash=(SELECT MIN(hash) FROM logins_gone)")
+        self.proves_nothing()
+
+    def test_a_record_that_lost_a_row_before_another_change_proves_nothing_either(self):
+        self.kept(6)
+        hub.q("DELETE FROM logins_gone")
+        hub.register_fingerprints(self.REF, self.item("a"))
+        self.proves_nothing()
+
+    def comes_back_after_its_row_was_lost(self, fault="kv_set", what=None):
+        """A token whose row is lost comes back when another login that left has taken its place in the count, and an
+        app can hold an older row that shows it. With `what`, the function `fault` of the hub fails once for it, in the
+        look before that other login leaves."""
+        def save(digit):
+            code, said = self.request("/secrets", {"label": "a-made-up-login", "salt": "0" * 16, "hash": digit * 64,
+                                                   "len": 12})
+            self.assertEqual(code, 200, said)
+
+        def rows():
+            return hub.q1("SELECT COUNT(*) n FROM logins_gone")["n"]
+
+        def lose(token):
+            salt = hub.fingerprint_salt(hub.fingerprint_label("mcp", "token crm"))
+            before = rows()
+            hub.q("DELETE FROM logins_gone WHERE hash=?", (hashlib.sha256((salt + token).encode()).hexdigest(),))
+            self.assertEqual(rows(), before - 1)
+        save("a")
+        self.kept(6)
+        kept = rows()
+        lose("refresh-token-0001")
+        real, failed = getattr(hub, fault), []
+
+        def fails_once(first, *args):
+            if first == what and not failed:
+                failed.append(hub.q1("SELECT COUNT(*) n FROM secrets WHERE hash=?", ("a" * 64,))["n"])
+                raise sqlite3.OperationalError("made up")
+            return real(first, *args)
+        with patch.object(hub, fault, fails_once):
+            save("b")           # another value of the same login
+        self.assertEqual(failed, [1] if what else [], "the fault was not in the look before the login left")
+        self.assertEqual(rows(), kept)
+        mark = self.mark()
+        self.renew("refresh-token-0001")
+        self.assertNotEqual(self.mark(), mark)
+        self.assertEqual(len(self.cut()), 1)
+
+    def test_a_lost_row_is_seen_also_when_another_login_that_leaves_takes_its_place_in_the_count(self):
+        self.comes_back_after_its_row_was_lost()
+
+    def test_a_lost_row_is_seen_also_when_the_look_after_the_loss_cannot_count_the_record(self):
+        self.comes_back_after_its_row_was_lost("read_rows", "SELECT count(*) FROM logins_gone")
+
+    def test_a_lost_row_is_seen_also_when_the_records_do_not_take_what_the_look_after_the_loss_found(self):
+        self.comes_back_after_its_row_was_lost("kv_set", "login_marks")
+
+    def test_a_row_that_came_with_no_change_of_the_logins_is_counted_too(self):
+        """The owner saves the value of the newest login again: its old row leaves, and the logins are as they were."""
+        self.kept(6)
+        hub.register_fingerprints(self.REF, self.item("a"))
+        mark, kept = self.mark(), hub.q1("SELECT COUNT(*) n FROM logins_gone")["n"]
+        hub.register_fingerprints(self.REF, self.item("a"), newest=True)
+        self.assertEqual((self.mark(), hub.q1("SELECT COUNT(*) n FROM logins_gone")["n"]), (mark, kept + 1))
+        hub.q("DELETE FROM logins_gone WHERE hash<>? AND hash=(SELECT MIN(hash) FROM logins_gone WHERE hash<>?)",
+              ("a" * 64, "a" * 64))
+        self.proves_nothing()
+
+    def test_a_record_that_is_cut_proves_nothing_any_more(self):
+        self.kept(5)
+        self.assertGreaterEqual(hub.LOGINS_GONE_MOST, 50 * 365 * 5)
+        words = hub.LOGIN_GONE_TRIGGER.replace(str(hub.LOGINS_GONE_MOST), "4")
+        self.assertNotEqual(words, hub.LOGIN_GONE_TRIGGER)
+        with patch.object(hub, "LOGINS_GONE_MOST", 4), patch.object(hub, "LOGIN_GONE_TRIGGER", words):
+            self.assertEqual(hub.migrate(), [])
+            self.kept(2)
+            self.assertEqual(hub.q1("SELECT COUNT(*) n FROM logins_gone")["n"], 4)
+            self.proves_nothing()
+            self.assertEqual(hub.q1("SELECT COUNT(*) n FROM logins_gone")["n"], 4, "the record grew past its bound")
+        self.proves_nothing()                   # and a higher bound of a later release does not fill the gap
+
+    def test_a_record_that_a_login_left_without_proves_nothing_any_more(self):
+        self.kept(5)
+        hub.q("DROP TRIGGER login_gone_kept")
+        self.proves_nothing()
+
+    def test_a_record_that_cannot_be_read_moves_the_mark_and_stops_no_renewal(self):
+        mark = self.kept(5)
+        hub.q("ALTER TABLE logins_gone RENAME TO logins_gone_away")
+        marks = {mark}
+        for _ in range(3):
+            self.renewed()
+            self.assertEqual(len(self.rows_of(f"refresh-token-{self.now:04}")), 1)
+            marks.add(self.mark())
+        self.assertEqual(len(marks), 4)
+        hub.q("ALTER TABLE logins_gone_away RENAME TO logins_gone")
+        self.assertNotIn(self.kept(5), marks)
+        self.assertEqual(self.cut(), [])
+
+    def test_a_start_makes_the_trigger_of_the_record_again_and_only_with_its_table(self):
+        def trigger():
+            return [row["sql"] for row in hub.q("SELECT sql FROM sqlite_master WHERE name='login_gone_kept'")]
+        hub.q("DROP TRIGGER login_gone_kept")
+        hub.q("CREATE TRIGGER login_gone_kept AFTER DELETE ON secrets BEGIN SELECT 1; END")
+        self.assertEqual(hub.migrate(), [])
+        self.assertEqual(trigger(), [hub.LOGIN_GONE_TRIGGER])
+        ran = []
+        hub.DB.set_trace_callback(lambda sql: ran.append(sql) if "login_gone_kept" in sql else None)
+        try:
+            self.assertEqual(hub.migrate(), [])
+        finally:
+            hub.DB.set_trace_callback(None)
+        self.assertEqual([sql for sql in ran if not sql.startswith("SELECT")], [])
+        hub.q("DROP TABLE logins_gone")
+        with patch.object(hub, "SCHEMA", hub.SCHEMA.replace("CREATE TABLE IF NOT EXISTS logins_gone(", "-- (")):
+            hub.migrate()
+        self.assertEqual(trigger(), [])
+        hub.q("DELETE FROM secrets")            # a login can still leave
+
+    def test_no_hash_of_the_record_is_in_an_answer_a_line_or_the_log(self):
+        self.renewed(8)
+        self.renew("refresh-token-0001")
+        held = [text for row in hub.q("SELECT salt, hash FROM logins_gone UNION SELECT salt, hash FROM secrets")
+                for text in (row["salt"], row["hash"])]
+        self.assertGreater(len(held), 10)
+        shown = json.dumps([self.state(), self.state("?view=mobile&since=0"), self.line(),
+                            [row["what"] for row in hub.q("SELECT what FROM log")]])
+        for text in held:
+            self.assertFalse(text in shown, "a salt or a hash of a login is shown")
 
 
 class Scale(CursorFixture):

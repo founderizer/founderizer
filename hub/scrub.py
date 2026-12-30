@@ -4,7 +4,7 @@
 # paths do with a find; scrub.
 
 import base64, bisect, builtins, codecs, collections, contextlib, diagnostics, dis, functools, hashlib, hidden, inspect
-import json, math, os, re, sqlite3, subprocess, sys, threading, time, unicodedata
+import json, math, os, re, secrets, sqlite3, subprocess, sys, threading, time, unicodedata
 from typing import NamedTuple
 
 
@@ -36,19 +36,20 @@ LOGINS_READ = ("SELECT CAST(json_group_array(json_array(id, salt, hash, len, tag
                "count(CASE WHEN salt>=x'' OR hash>=x'' OR len>=x'' OR tag>=x'' THEN 1 END) FROM secrets")
 
 
-def secret_key():
+def secret_key(fresh=False):
     """The registered logins as a hashable key: (salt, hash, length) per row. The hub keeps only salted hashes.
 
     read_rows and not q: guard and mask_secrets reach here, and both now run on the start-text path, which
     admit_task calls inside the transaction that writes a task, its first attempt and its start event together or
     not at all. q commits at once, so a q here committed the half-written task. A read needs no commit.
 
-    While this thread runs scrub(), it gives the logins that scrub read once for its whole value (SCRUB).
+    While this thread runs scrub(), it gives the logins that scrub read once for its whole value (SCRUB); `fresh`
+    reads those of now there too (login_look).
 
     It keeps each row's tag (R14) in SCAN["tags"] for the search (scan_parts): a row's tag is of its value, so it is
     never wrong for that row, and the map is made again, of the rows of now, when it holds twice as many."""
     held = getattr(SCRUB, "key", None)
-    if held is not None:
+    if held is not None and not fresh:
         return held
     read, of_bytes = read_rows(LOGINS_READ)[0]
     if of_bytes:        # never go on as if those logins were not there
@@ -71,47 +72,164 @@ def secret_key():
 
 
 # Why the registered logins changed, for the hourly count (full_copies_line; B-1064). A change of them moves the login
-# mark (cursor_mask), and an app then loads its older history again. The mark is taken at a read of the state, so it says
-# neither why it moved nor how often: a slow read that ends after a newer one gives an older mark, and the next one moves
-# again. So a change is counted where it is written, in the class that its writer names, with FULL_COPIES in memory.
+# mark (login_mark_move says which does not), and an app then loads its older history again. The count of the marks is
+# taken at a read of the state, so it says neither why the mark moved nor how often: a slow read that ends after a newer
+# one gives an older mark, and the next one moves again. So a change is counted where it is written, in the class that
+# its writer names, with FULL_COPIES in memory.
 LOGIN_CHANGES = ("renewed by the hub", "tool connect", "Google connect", "saved", "practice key", "removed", "any other")
 LOGINS_SEEN = [None]            # under LOCK: the registered logins (secret_key) at the last look
 LOGINS_NAMED = [False]          # under LOCK: a login_change runs, whose name its inner ones take
 
 
-def login_look(cause=None):
-    """Inside LOCK: count one change when the registered logins are not those of the last look, in the class `cause`.
-    With no cause, the change is one that no writer named: "removed" when logins went and none came, else "any other",
-    and two of them between two looks are one. The first look of a process has nothing to compare with.
+def login_look(cause=None, renewed=()):
+    """Count one change when the registered logins are not those of the last look, in the class `cause`, and give those
+    of now their mark (login_mark_move, which reads `renewed`). With no cause, the change is one that no writer named:
+    "removed" when logins went and none came, else "any other", and two of them between two looks are one. The first
+    look of a process has nothing to compare with.
 
-    Rows that an open transaction wrote can still go back, so it leaves them to the next look. An error of the records
-    stops no write of a login: the next look has its change."""
-    if getattr(TX, "open", 0):
+    Rows that an open transaction wrote can still go back, and a read of the state has the rows of its own moment
+    (SNAP), so it leaves both to the next look. An error of the records stops no write of a login: the next look has its
+    change."""
+    if getattr(TX, "open", 0) or SNAP.conn is not None:
         return
-    with contextlib.suppress(sqlite3.Error):
-        logins = secret_key()
+    with LOCK, contextlib.suppress(sqlite3.Error):
+        logins = secret_key(fresh=True)
         before, LOGINS_SEEN[0] = LOGINS_SEEN[0], logins
         if before not in (None, logins):
             gone = len(logins) < len(before) and not collections.Counter(logins) - collections.Counter(before)
             full_copy(cause or ("removed" if gone else "any other"))
+        login_mark_move(before, logins, renewed)
 
 
 @contextlib.contextmanager
 def login_change(cause):
     """The writes of one change of the registered logins, in one hold of LOCK. They count as one change of the class
     `cause` (LOGIN_CHANGES), also when they are several rows, and as none when they leave the logins and their order as
-    they were (a search tag, the same value again). The outermost one names the change."""
+    they were (a search tag, the same value again). The outermost one names the change.
+
+    It gives its block a list. A renewal by the hub puts the row there that it wrote, as its last step, when the login
+    mark can stay (mcp_fingerprints). The list of an inner one goes nowhere: it cannot speak for the whole change."""
     with LOCK:
         if LOGINS_NAMED[0]:
-            yield
+            yield []
             return
         login_look()            # what a write with no name changed before this one
-        LOGINS_NAMED[0] = True
+        LOGINS_NAMED[0], renewed = True, []
         try:
-            yield
+            yield renewed
         finally:
             LOGINS_NAMED[0] = False
-            login_look(cause)
+            login_look(cause, renewed)
+
+
+# The login mark (`mask` of the owner's state, cursor_mask). An app keeps its older rows only while it sees the mark
+# with which it got them, because the hub masked them with the logins of then. The mark was a digest of all the logins,
+# so each sign-in of a connected tool that the hub itself renewed moved it, about 12 times a day, and each app loaded up
+# to 1.3 GB again (B-1064). No older row can hold a token that was made in that moment. So now the hub gives the mark,
+# and keeps it in its records (kv login_marks) with a digest of the logins that it is for: a start knows it again, and
+# an older release, which reads neither, gives its own digest. The mark stays only at a renewal of which the hub can
+# prove that nothing else changed and that it never held the value before. Each other change gets a new mark, also one
+# that the hub cannot place, such as one that came while it was down: in doubt, the apps load their history again.
+LOGIN_MARKS_KEPT = 8            # a slow copy, masked with the logins of before a change, finds their mark among these
+# The salted hash of each login that left the table secrets, since the release with this record: when a value comes
+# back, an app can hold a row that it got while the hub did not mask that value. A trigger writes it, so no path of a
+# removal can forget it, and an older release on the same records writes it too. The bound: 50 renewals a day for five
+# years, about 10 MB. At the bound the record is cut, and from there on no renewal keeps the mark. The trigger also
+# counts its rows (kv logins_gone_rows), in the same transaction, so a row that is lost later is missing for good.
+LOGINS_GONE_MOST = 50 * 365 * 5
+LOGIN_GONE_TRIGGER = ("CREATE TRIGGER login_gone_kept AFTER DELETE ON secrets WHEN (SELECT count(*) FROM logins_gone) "
+                      f"< {LOGINS_GONE_MOST} BEGIN INSERT OR IGNORE INTO logins_gone(salt, hash) VALUES (OLD.salt, "
+                      "OLD.hash); INSERT INTO kv(k, v) VALUES ('logins_gone_rows', changes()) "
+                      "ON CONFLICT(k) DO UPDATE SET v=v+excluded.v; END")
+
+
+def logins_digest(logins):
+    return hashlib.sha256(json.dumps(logins).encode()).hexdigest()
+
+
+def login_marks():
+    """What the records keep of the login mark: [(digest of the logins, their mark), ...], the newest last, and how many
+    rows logins_gone has at the least. LOGINS_GONE_MOST there says that this record is not whole, and None that the log
+    has the line about it too (login_unseen). With no such text in the records: no mark, and a record in doubt.
+
+    read_row and not kv_get: a read of the state takes the logins and their mark after its moment, both through the
+    hub's connection, so it still answers when SQLite refuses the read connection (state_moment, db_read). It reads the
+    bytes: a text that is no UTF-8 is a lost mark, and SQLite's error for it is the one of any read that failed."""
+    row = read_row("SELECT CAST(v AS BLOB) FROM kv WHERE k=?", ("login_marks",))
+    try:
+        marks, gone = json.loads(row[0] if row else "")
+        if marks and (gone is None or type(gone) is int) and all(
+                isinstance(digest, str) and isinstance(mark, str) for digest, mark in marks):
+            return [(digest, mark) for digest, mark in marks], gone
+    except (TypeError, ValueError, RecursionError):         # the last: nested too deep
+        pass
+    return [], LOGINS_GONE_MOST
+
+
+def login_mark_move(before, logins, renewed):
+    """Inside LOCK, from login_look: the mark of the logins of now, where the newest mark is not theirs. It is the mark
+    of before only when `before`, the logins of the last look, have the newest mark, and the logins of now are exactly
+    what the one renewal in `renewed` leaves of them. Else it is a new one, which no app holds for other logins.
+
+    Each look keeps how many rows logins_gone has, also when the mark is theirs: a row that is lost is seen before the
+    next login that leaves takes its place in the count."""
+    marks, kept = login_marks()
+    digest, count = logins_digest(logins), read_rows("SELECT count(*) FROM logins_gone")[0][0]
+    gone = LOGINS_GONE_MOST if kept is not None and count < kept else kept
+    if marks and marks[-1][0] == digest:
+        if gone is not None and max(gone, count) != kept:       # a look that finds nothing new writes nothing
+            kv_set("login_marks", json.dumps([marks, max(gone, count)]))
+        return
+    first, stays = not marks and not count, False
+    if first:
+        gone = 0
+    if marks and before is not None and marks[-1][0] == logins_digest(before):
+        if gone is not None and not all(read_rows("SELECT 1 FROM logins_gone WHERE salt=? AND hash=?", row[:2])
+                                        for row in set(before) - set(logins)):
+            gone = LOGINS_GONE_MOST         # a login left, and the record does not have it
+        if len(renewed) == 1 and gone not in (None, LOGINS_GONE_MOST):
+            # exactly its new row, last, and without the oldest of its tool
+            old = [row for row in before if row[0] == renewed[0][0]][:1 - MCP_TOKEN_ROWS]
+            stays = logins == (*(row for row in before if row not in old), renewed[0])
+    # the first look of a hub with this record gives the mark that the release before it gave for the same logins
+    marks.append((digest, marks[-1][1] if stays else digest[:16] if first else secrets.token_hex(8)))
+    kv_set("login_marks", json.dumps([marks[-LOGIN_MARKS_KEPT:], None if gone is None else max(gone, count)]))
+
+
+def login_unseen(value):
+    """Inside a login_change, before its writes: True when the hub can prove that it never held this value as a login,
+    because no login of now has it, under any label, and none that left has it (logins_gone). Else an app can hold an
+    older row that it got while the hub did not mask the value. A record that is cut, or has not exactly the rows that
+    its trigger counted, proves nothing from then on, and the log says so once. One that cannot be read proves nothing
+    now. Neither stops the renewal."""
+    with contextlib.suppress(sqlite3.Error):
+        marks, gone = login_marks()
+        if gone is None:
+            return False
+        count = read_rows("SELECT count(*) FROM logins_gone")[0][0]
+        if not gone <= count < LOGINS_GONE_MOST or kv_get("logins_gone_rows", "0") != str(count):
+            kv_set("login_marks", json.dumps([marks, None]))
+            log("hub", "The hub's record of the sign-ins that ended is full, or a part of it is gone. From now on, "
+                       "each renewed sign-in of a connected tool makes the apps load their older history again.")
+            return False
+        for table in ("secrets", "logins_gone"):
+            for row in read_rows(f"SELECT DISTINCT salt FROM {table} WHERE typeof(salt)='text'"):
+                digest = hashlib.sha256((row["salt"] + value).encode()).hexdigest()
+                if read_rows(f"SELECT 1 FROM {table} WHERE salt=? AND hash=?", (row["salt"], digest)):
+                    return False
+        return True
+    return False
+
+
+def login_mark(logins):
+    """The mark of these logins, with which a copy was masked. When they are not those of the newest mark, either a
+    write that named no change came (login_look finds it here), or the copy was slow and its logins are of before a
+    change: it gets the mark that they had. Logins that no kept mark is for give a digest of their own."""
+    digest, marks = logins_digest(logins), login_marks()[0]
+    if not marks or marks[-1][0] != digest:
+        login_look()
+        marks = login_marks()[0]
+    return next((mark for kept, mark in reversed(marks) if kept == digest), digest[:16])
 
 
 # No login that the hub finds is shorter: fingerprint_items and POST /secrets take a length of 8 or more, a row

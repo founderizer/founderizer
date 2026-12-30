@@ -763,10 +763,10 @@ def cursor_mark(marks):
 def cursor_mask(logins):
     """The mark of these registered logins (secret_key), with which scrub masked a snapshot: a client keeps the rows of
     older blocks across a snapshot of the same database only while it holds the same mark, because those rows were
-    masked with the logins of before. A digest of salted digests: it says no login. The hourly count has how often it
-    moved from one snapshot to the next (full_copies_line), which can be more often than the logins changed: a slow
-    snapshot that ends after a newer one moves it back, and the next one moves it again (login_change counts those)."""
-    mark = hashlib.sha256(json.dumps(logins).encode()).hexdigest()[:16]
+    masked with the logins of before. It says no login (login_mark). The hourly count has how often it moved from one
+    snapshot to the next (full_copies_line), which can be more often than the logins changed: a slow snapshot that ends
+    after a newer one moves it back, and the next one moves it again (login_change counts those)."""
+    mark = login_mark(logins)
     with FULL_COPIES_LOCK:
         FULL_COPIES["login mark"] += LOGIN_MARK[0] not in (None, mark)
         LOGIN_MARK[0] = mark

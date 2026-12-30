@@ -809,13 +809,15 @@ def migrate(schema_stepped=False):
     # forget it. Each is made again only when its words differ from PERSON_BOUND_TRIGGERS, so that a start that changes
     # nothing runs no statement of a trigger (test_older_rows), as older_schema does; and only while people has its
     # column bound: a trigger that names a column which a refused step did not add would make every removal of a
-    # handle fail.
+    # handle fail. The same for a login that leaves, with the table that keeps its salted hash (LOGIN_GONE_TRIGGER).
     column = "bound" in {r["name"] for r in q("PRAGMA table_info(people)")}
-    for name, words in PERSON_BOUND_TRIGGERS.items():
+    table = bool(q("PRAGMA table_info(logins_gone)"))
+    for name, words, ready in (*((name, words, column) for name, words in PERSON_BOUND_TRIGGERS.items()),
+                               ("login_gone_kept", LOGIN_GONE_TRIGGER, table)):
         kept = q1("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,))
-        if kept is not None and (not column or kept["sql"] != words):
+        if kept is not None and (not ready or kept["sql"] != words):
             sql_step(f"DROP TRIGGER {name}", problems)
-        if column and (kept is None or kept["sql"] != words):
+        if ready and (kept is None or kept["sql"] != words):
             sql_step(words, problems)
     # A duty is a title, a sentence and an agent that holds it (owner direction, 19 October 2026). A database that
     # still carries the reaction time and the two authority lists loses those columns here.

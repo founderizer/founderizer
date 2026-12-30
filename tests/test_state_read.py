@@ -615,8 +615,10 @@ class AfterTheLock(StateCase):
 
 class Reads(StateCase):
     def test_a_read_of_the_state_reads_the_logins_once(self):
-        """Before this change scrub read them once for each text of the answer, and each read took the hub's lock."""
+        """Before this change scrub read them once for each text of the answer, and each read took the hub's lock. The
+        first read after logins that no writer named reads them once more, to give them their mark (login_look)."""
         self.fill()
+        self.state_bytes()
         _, seen = self.traced(self.state_bytes)
         self.assertEqual(sum(s.startswith(LOGINS_READ) for s in seen), 1)
         _, before = self.traced(lambda: self.run_with(each_part_alone(), self.state_bytes))
@@ -1359,6 +1361,7 @@ class OwnMoment(StateCase):
             with self.subTest(full=full):
                 if full:
                     self.fill()
+                    self.state_bytes()      # the first read after logins that no writer named gives them their mark
                 hub.readers_for(self.path)
                 own, seen = self.statements(self.state_bytes)
                 hub.readers_for(None)

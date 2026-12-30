@@ -1800,12 +1800,13 @@ class MobileMoment(unittest.TestCase):
         """The phone's page read from its own connection is the same bytes, with the same ETag, as the page read under
         the lock, with the same statements in the same order, for a fleet with nothing yet and for one with every part.
         Of its statements only the start of its read transaction holds the lock (the moment), where the read under the
-        lock holds it for the whole build; scrub's one read of the logins comes after the build. An unchanged fleet
-        answers 304 from its own moment too."""
+        lock holds it for the whole build; scrub's one read of the logins and the read of their mark come after the
+        build. An unchanged fleet answers 304 from its own moment too."""
         for full in (False, True):
             with self.subTest(full=full):
                 if full:
                     self.fill()
+                    self.read()     # the first read after logins that no writer named gives them their mark
                 hub.readers_for(self.path)
                 own, seen = self.statements(self.read)
                 hub.readers_for(None)
@@ -1820,7 +1821,8 @@ class MobileMoment(unittest.TestCase):
                 self.assertEqual({held for _, held in build}, {False})
                 self.assertEqual({held for _, held in before[start:start + len(build)]}, {True})
                 self.assertIn(("SELECT * FROM needs WHERE answer IS NULL ORDER BY id", False), build)
-                self.assertEqual(seen[end + 1:], [(hub.LOGINS_READ, True)])
+                self.assertEqual(seen[end + 1:], [(hub.LOGINS_READ, True),
+                                                  ("SELECT CAST(v AS BLOB) FROM kv WHERE k='login_marks'", True)])
                 self.assertEqual(before[start + len(build):], seen[end + 1:])
         page, text = json.loads(own[2]), own[2].decode()
         self.assertEqual(([t["id"] for t in page["tasks"]], [t["id"] for t in page["recent"]]),

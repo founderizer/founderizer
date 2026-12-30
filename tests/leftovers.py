@@ -45,6 +45,14 @@ ROOT = TEST_DIR if any(os.path.isfile(os.path.join(TEST_DIR, name)) for name in 
     else os.path.dirname(TEST_DIR)
 
 
+# Program files of the hub whose names the Mac app's list (HubDiagnostics.files) gets with a later Mac version. A change
+# of the hub that adds one of them then needs no file of the app, and so starts no Mac version of its own. Until the app
+# has a name, it shows a frame of that file as `lib`. The app's change that adds a name takes it out here, which
+# test_hub_package.py and test_publish.py hold.
+APP_NAMES_LATER = frozenset({"cloud_server_enroll.py", "cloud_server_ops.py", "hub/access_changes.py",
+                             "hub/access_followups.py", "hub/signing_keys.py"})
+
+
 # The hub's code is the package hub/ (R16): hub/__init__.py runs each part of its PARTS, in that order, in the one
 # namespace of `hub`. hub.__file__ names hub/__init__.py alone, and inspect.getsource(hub) gives that file alone, so a
 # test that reads the hub's source reads it through these two. A checkout from before the package has the one hub.py.

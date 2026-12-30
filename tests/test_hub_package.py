@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import hub
-from leftovers import ROOT, TEST_DIR, hub_code_files
+from leftovers import APP_NAMES_LATER, ROOT, TEST_DIR, hub_code_files
 
 PACKAGE = Path(ROOT) / "hub"
 # Lines of one part at most. A compile's peak memory grows with the largest file that it compiles: the one hub.py of
@@ -196,12 +196,14 @@ class SourceReaders(unittest.TestCase):
 
     def test_the_apps_list_of_the_hubs_files_names_each_part(self):
         """The Mac app shows a frame of a fault in a file that its list does not name as `lib`
-        (app/Sources/FleetCore/Diagnostics.swift, files). Bug: a new part whose faults the app shows as `lib`."""
+        (app/Sources/FleetCore/Diagnostics.swift, files). Bug: a new part whose faults the app shows as `lib`. Only the
+        names that wait for the next Mac version (leftovers.APP_NAMES_LATER) are not in it."""
         swift = Path(ROOT) / "app" / "Sources" / "FleetCore" / "Diagnostics.swift"
         if not swift.exists():          # the published repository has no copy of the apps
             self.skipTest("the apps are not in this tree")
         named = set(re.findall(r'"(hub/[a-z_]+\.py)"', swift.read_text(encoding="utf-8")))
-        self.assertEqual(named, {f"hub/{os.path.basename(path)}" for path in hub_code_files()} | {"hub/__main__.py"})
+        files = {f"hub/{os.path.basename(path)}" for path in hub_code_files()} | {"hub/__main__.py"}
+        self.assertEqual(named, files - APP_NAMES_LATER)
 
 
 if __name__ == "__main__":
