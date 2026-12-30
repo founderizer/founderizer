@@ -7889,8 +7889,9 @@ def do_log_filter(req, data):
 # ---- the app's vhost (new-projects plan N7)
 #
 # vhost-new <app> installs /etc/nginx/sites-available/<app> and its link in sites-enabled, as the agent's own call, once
-# code has read it. It holds server blocks only. It listens only on 127.0.0.1 and [::1], at one port of its own that is
-# not 80, 443 or the app's own port, and that no listener and no other app has. No other vhost serves its server_name.
+# code has read it. It holds server blocks only. Each of them has its own listen on 127.0.0.1 and on [::1], and no
+# other, at one port of the vhost's own that is not 80, 443 or the app's own port, and that no listener and no other app
+# has. No other vhost serves its server_name.
 # It sends requests only to the app's own port on loopback, serves files only from the app's own tree, includes only
 # nginx's own snippets, and writes logs only to /var/log/nginx, because nginx opens those files as root. nginx -t must
 # pass with no warning that was not there before, and nginx reloads. The two folders' immutable bit goes back as it was
@@ -7912,7 +7913,8 @@ def nginx_directives(text):
     """[(name, args, blocks)] of every directive of an nginx text, at any depth, where blocks names the blocks that
     hold it; None when its braces or semicolons do not close or quoting/escaping is ambiguous. Strict ASCII scanner
     matching ngx_conf_read_token: quotes only begin at token boundaries (never on directive names), must close before
-    whitespace/delimiter, and unquoted tokens hold no quotes or ambiguous backslashes."""
+    whitespace/delimiter, and unquoted tokens hold no quotes, no ambiguous backslashes and no ${, whose brace nginx
+    takes into the word."""
     out, words, stack = [], [], []
     i, n = 0, len(text)
     ws = " \t\r\n"
@@ -7969,7 +7971,7 @@ def nginx_directives(text):
         # Unquoted token: reject quotes unconditionally; allow regex escapes (e.g. \. or \/) in args only
         start = i
         while i < n and text[i] not in delims:
-            if text[i] in "\"'":
+            if text[i] in "\"'" or text.startswith("${", i):
                 return None
             if text[i] == "\\":
                 if not words or i + 1 >= n or text[i + 1] in unquoted_bad_esc:
@@ -7986,10 +7988,14 @@ def vhost_problem(app, text, port):
     directives = nginx_directives(text)
     if directives is None or re.search(r"[\x00-\x08\x0b-\x1f\x7f]", text):
         return "the vhost does not parse: each directive ends with ; and each block closes", None, []
-    tree, ports, names = f"{WWW}/{app}", set(), []
+    tree, ports, names, listens = f"{WWW}/{app}", set(), [], []      # listens: the addresses of each server block
     for name, args, blocks in directives:
         if not blocks and name != "server":
             return f"the vhost holds server blocks only, and {name} is not one", None, []
+        if name == "server":
+            if args or blocks:
+                return "a server block is server { ... }, with no argument and in no other block", None, []
+            listens.append(set())       # blocks side by side look the same in blocks, so each server begins its own
         if name in VHOST_REFUSED or name.startswith(("perl", "js_", "lua_")) or "_by_lua" in name:
             return f"{name} is not a directive of an app's vhost", None, []
         if any("$" in a for a in args) and name in ("proxy_pass", "root", "alias", "include", "access_log",
@@ -8000,6 +8006,8 @@ def vhost_problem(app, text, port):
             if not found:
                 return "the vhost listens only on 127.0.0.1:<port> and [::1]:<port>, with nothing more", None, []
             ports.add(int(found.group(2)))
+            if blocks == ("server",):
+                listens[-1].add(found.group(1))
         elif name == "server_name":
             names += args
         elif name == "proxy_pass":
@@ -8022,6 +8030,8 @@ def vhost_problem(app, text, port):
         elif "ssl" in name or any(a.startswith("engine:") for a in args):
             return (f"{name} is a TLS setting, which nginx's master reads as root (engine: loads a library): an "
                     f"app's vhost listens on loopback behind the tunnel and needs none"), None, []
+    if any(own != {"127.0.0.1", "[::1]"} for own in listens):
+        return "each server block has its own listen on 127.0.0.1:<port> and on [::1]:<port>", None, []
     if len(ports) != 1:
         return "the vhost listens on one port of its own, on 127.0.0.1 and [::1]", None, []
     vport = ports.pop()

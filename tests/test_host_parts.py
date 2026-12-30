@@ -9477,6 +9477,58 @@ class AppVhost(AppShape):
         self.assertFalse(os.path.lexists(self.tmp + "/etc/nginx/sites-available/shop"))
         self.assertFalse([a for a in self.ran if a[0] == "chattr"])
 
+    def test_each_server_block_has_its_own_listen_on_both_loopback_addresses(self):
+        """T-18414: nginx listens on every address for a server block with no listen of its own, whatever the block
+        beside it says. So the listens count for the block that holds them, and never for the file."""
+        both = "    listen 127.0.0.1:8081;\n    listen [::1]:8081;\n"
+        self.assertIn(both, VHOST)
+        name = "    server_name old.example.com;\n"
+
+        def beside(inside, head="server {"):
+            return f"{head}\n{inside}{name}    return 301 https://shop.example.com$request_uri;\n}}\n"
+        own = "each server block has its own listen on 127.0.0.1:<port> and on [::1]:<port>"
+        shape = "with no argument and in no other block"
+        for why, text, words in (
+                ("the second has none", VHOST + beside(""), own),
+                ("the first has none", beside("") + VHOST, own),
+                ("the second of three has none", VHOST + beside("") + beside(both), own),
+                ("the second has 127.0.0.1 only", VHOST + beside("    listen 127.0.0.1:8081;\n"), own),
+                ("the second has [::1] only", VHOST + beside("    listen [::1]:8081;\n"), own),
+                ("the only one has 127.0.0.1 only", VHOST.replace("    listen [::1]:8081;\n", ""), own),
+                ("the only one has [::1] only", VHOST.replace("    listen 127.0.0.1:8081;\n", ""), own),
+                ("one address twice", VHOST.replace("[::1]:8081", "127.0.0.1:8081"), own),
+                ("a listen of a block inside", VHOST + beside(f"    types {{\n{both}    }}\n"), own),
+                ("no block at all", VHOST + "server;\n", own),
+                ("an argument", VHOST.replace("server {", "server shop {", 1), shape),
+                ("an argument on the second", VHOST + beside(both, "server default {"), shape),
+                ("a server in a server", VHOST.replace("    location / {", beside(both) + "    location / {"), shape),
+                ("a server in a location", VHOST.replace("        include /etc/nginx/proxy_params;",
+                                                         beside(both)), shape)):
+            with self.subTest(why):
+                self.assertNotEqual(text, VHOST)
+                self.assertIn(words, ROOT.vhost_problem("shop", text, 8080)[0] or "it is accepted")
+        with self.assertRaisesRegex(ROOT.Refused, "each server block has its own listen"):
+            self.vhost(VHOST + beside(""))
+        self.assertFalse(os.path.lexists(self.tmp + "/etc/nginx/sites-available/shop"))
+        said = self.vhost(VHOST + beside(both) + beside(both).replace("old.", "older."))     # each block has both
+        self.assertIn("serves shop.example.com, www.shop.example.com, old.example.com, older.example.com on "
+                      "127.0.0.1:8081 and [::1]:8081", said)
+
+    def test_a_brace_after_a_dollar_does_not_make_a_listen_that_nginx_does_not_read(self):
+        """nginx reads ${ as the start of a variable, inside the word: the words after it are arguments of the same
+        directive, so a listen there is none. A reader that opens a block at that brace would count it."""
+        hidden = ("    gzip_types ${}listen 127.0.0.1:8081;\n    gzip_types ${}listen [::1]:8081;\n"
+                  "    server_name old.example.com;\n")
+        for text in (f"server {{\n{hidden}}}\n", "a ${}b c;", "a b${}c d;", "a ${ b; }"):
+            with self.subTest(text):
+                self.assertIsNone(ROOT.nginx_directives(text))
+        with self.assertRaisesRegex(ROOT.Refused, "does not parse"):
+            self.vhost(VHOST + f"server {{\n{hidden}}}\n")
+        # An escaped dollar, a quoted variable and a dollar before a space are as before
+        self.assertEqual(ROOT.nginx_directives('location ~ /a\\${ b "${c}d"; }\nlocation ~ \\.js$ { e $f; }'),
+                         [("location", ["~", "/a\\$"], ()), ("b", ["${c}d"], ("location",)),
+                          ("location", ["~", "\\.js$"], ()), ("e", ["$f"], ("location",))])
+
     def test_vhost_new_refuses_a_taken_port_or_name(self):
         self.listening = "LISTEN 0 511 127.0.0.1:8081 0.0.0.0:*\n"
         with self.assertRaisesRegex(ROOT.Refused, "something listens on port 8081"):
