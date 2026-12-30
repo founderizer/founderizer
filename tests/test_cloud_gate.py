@@ -1055,7 +1055,8 @@ class HubParityAndAST(unittest.TestCase):
             for alias in node.names:
                 self.assertIsNone(alias.asname, f"import alias not allowed: {alias.name} as {alias.asname}")
                 names.add(alias.name.split(".")[0])
-        self.assertEqual(names, {"argparse", "hashlib", "ipaddress", "os", "re", "socket", "ssl", "sys", "threading", "time"})
+        # pwd and os.geteuid: the servers' gate looks up which user it is, because it may be neither root nor the owner's gate's.
+        self.assertEqual(names, {"argparse", "hashlib", "ipaddress", "os", "pwd", "re", "socket", "ssl", "sys", "threading", "time"})
 
         functions = {f.name: f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)}
 
@@ -1098,7 +1099,7 @@ class HubParityAndAST(unittest.TestCase):
                 family = n.args[0] if n.args else None
                 self.assertIsInstance(family, ast.Attribute, "a socket without a named family")
                 sockets.append((family.attr, inside(n)))
-        self.assertEqual(os_attrs, {"stat"})
+        self.assertEqual(os_attrs, {"stat", "geteuid"})
         self.assertEqual(sorted(sockets), [
             ("AF_INET", ["listening_socket"]),
             ("AF_INET6", ["listening_socket"]),

@@ -1,0 +1,693 @@
+{
+ "version": 1,
+ "never_agent": [
+  "join",
+  "owner"
+ ],
+ "headers": [
+  "Accept",
+  "Accept-Encoding",
+  "Authorization",
+  "Content-Encoding",
+  "Content-Type",
+  "Git-Protocol",
+  "MCP-Protocol-Version",
+  "Mcp-Session-Id",
+  "User-Agent",
+  "X-Fleet-Caller",
+  "X-Fleet-Caller-User",
+  "X-Fleet-Db",
+  "X-Fleet-Reader"
+ ],
+ "routes": [
+  {
+   "id": "health",
+   "methods": [
+    "GET"
+   ],
+   "path": "/health",
+   "who": "none",
+   "mark": "N",
+   "body": 0,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "events",
+   "methods": [
+    "GET"
+   ],
+   "path": "/events/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 0,
+   "line": 16384,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-status",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/status/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-session",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/session/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-events",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/events/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-ack",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/ack/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-control",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/control/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-chat-stop",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/chat-stop/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-limit",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/limit/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-presence",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/presence/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-turn",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/turn/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-usage",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/usage/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-takeover",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/takeover/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-mint",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/mint/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-repo-upstream",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/repo-upstream/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-integrations",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/integrations/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 100,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-mcp-program",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/mcp/program/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-dialog",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/dialog/(?P<agent>[a-z][a-z0-9-]{1,30})/[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-fresh",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/fresh/(?P<agent>[a-z][a-z0-9-]{1,30})/[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-job",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/job/(?P<agent>[a-z][a-z0-9-]{1,30})/[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-trigger",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/trigger/(?P<agent>[a-z][a-z0-9-]{1,30})/[1-9][0-9]{0,17}",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-deposit",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/deposit/(?P<agent>[a-z][a-z0-9-]{1,30})/[1-9][0-9]{0,17}",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-withdraw",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/withdraw/(?P<agent>[a-z][a-z0-9-]{1,30})/[1-9][0-9]{0,17}",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-conversation-start",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/conversations/(?P<agent>[a-z][a-z0-9-]{1,30})/[1-9][0-9]{0,17}/start",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-desktop",
+   "methods": [
+    "GET",
+    "POST"
+   ],
+   "path": "/helper/desktop/(?P<agent>[a-z][a-z0-9-]{1,30})/[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+   "who": "agent",
+   "mark": "A",
+   "body": 1500000,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-login",
+   "methods": [
+    "GET",
+    "POST"
+   ],
+   "path": "/helper/login/(?P<agent>[a-z][a-z0-9-]{1,30})/[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-knowledge",
+   "methods": [
+    "GET",
+    "POST"
+   ],
+   "path": "/helper/knowledge/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-blob-put",
+   "methods": [
+    "PUT"
+   ],
+   "path": "/helper/blobs/(?P<agent>[a-z][a-z0-9-]{1,30})/[0-9a-f]{64}",
+   "who": "agent",
+   "mark": "A",
+   "body": 25165824,
+   "line": 4096,
+   "hub_silence": 130,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-blob-get",
+   "methods": [
+    "GET"
+   ],
+   "path": "/helper/blobs/(?P<agent>[a-z][a-z0-9-]{1,30})/[0-9a-f]{64}",
+   "who": "agent",
+   "mark": "A",
+   "body": 0,
+   "line": 4096,
+   "hub_silence": 130,
+   "reader_silence": 300
+  },
+  {
+   "id": "helper-outputs-send",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/outputs/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 35651584,
+   "line": 4096,
+   "hub_silence": 130,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-outputs-list",
+   "methods": [
+    "GET"
+   ],
+   "path": "/helper/outputs/(?P<agent>[a-z][a-z0-9-]{1,30})/T-[1-9][0-9]{0,17}",
+   "who": "agent",
+   "mark": "A",
+   "body": 0,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-pages",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/pages/(?P<agent>[a-z][a-z0-9-]{1,30})",
+   "who": "agent",
+   "mark": "A",
+   "body": 35651584,
+   "line": 4096,
+   "hub_silence": 130,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-vault",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/vault/(?P<agent>[a-z][a-z0-9-]{1,30})(?:/(?:fingerprints|created|read|signed))?",
+   "who": "agent",
+   "mark": "B",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "helper-vault-swap",
+   "methods": [
+    "POST"
+   ],
+   "path": "/helper/vault/(?P<agent>[a-z][a-z0-9-]{1,30})/swap",
+   "who": "agent",
+   "mark": "W",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "mcp",
+   "methods": [
+    "GET",
+    "POST",
+    "DELETE"
+   ],
+   "path": "/mcp/(?P<agent>[a-z][a-z0-9-]{1,30})(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/[A-Za-z0-9][A-Za-z0-9._-]{0,63}/[A-Za-z0-9][A-Za-z0-9._-]{0,63})?",
+   "who": "agent",
+   "mark": "C",
+   "body": 8388608,
+   "line": 4096,
+   "hub_silence": 130,
+   "reader_silence": 60
+  },
+  {
+   "id": "hook-permission",
+   "methods": [
+    "POST"
+   ],
+   "path": "/hook/permission/(?P<agent>[a-z][a-z0-9-]{1,30})/[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+   "who": "agent",
+   "mark": "A",
+   "body": 8388608,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "hook-activity",
+   "methods": [
+    "POST"
+   ],
+   "path": "/hook/activity/(?P<agent>[a-z][a-z0-9-]{1,30})/[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+   "who": "agent",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "sealed-open",
+   "methods": [
+    "GET"
+   ],
+   "path": "/sealed/[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+   "who": "query:agent",
+   "mark": "B",
+   "body": 0,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "sealed-send",
+   "methods": [
+    "POST"
+   ],
+   "path": "/sealed",
+   "who": "body:sender",
+   "mark": "A",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "attachment-get",
+   "methods": [
+    "GET"
+   ],
+   "path": "/attachment/file/(?P<token>[A-Za-z0-9_-]{16,128})",
+   "who": "link",
+   "mark": "T",
+   "body": 0,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 300
+  },
+  {
+   "id": "attachment-send",
+   "methods": [
+    "POST"
+   ],
+   "path": "/attachment/file/(?P<token>[A-Za-z0-9_-]{16,128})",
+   "who": "link",
+   "mark": "T",
+   "body": 26214400,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "google-get",
+   "methods": [
+    "GET"
+   ],
+   "path": "/google/file/(?P<token>[A-Za-z0-9_-]{16,128})",
+   "who": "link",
+   "mark": "T",
+   "body": 0,
+   "line": 4096,
+   "hub_silence": 130,
+   "reader_silence": 300
+  },
+  {
+   "id": "google-send",
+   "methods": [
+    "POST"
+   ],
+   "path": "/google/file/(?P<token>[A-Za-z0-9_-]{16,128})",
+   "who": "link",
+   "mark": "T",
+   "body": 52428800,
+   "line": 4096,
+   "hub_silence": 130,
+   "reader_silence": 60
+  },
+  {
+   "id": "server-status",
+   "methods": [
+    "POST"
+   ],
+   "path": "/server/(?P<server>[a-z][a-z0-9-]{1,30})/status",
+   "who": "server",
+   "mark": "S",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "server-jobs",
+   "methods": [
+    "GET"
+   ],
+   "path": "/server/(?P<server>[a-z][a-z0-9-]{1,30})/jobs",
+   "who": "server",
+   "mark": "S",
+   "body": 0,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "server-job",
+   "methods": [
+    "POST"
+   ],
+   "path": "/server/(?P<server>[a-z][a-z0-9-]{1,30})/jobs/[1-9][0-9]{0,17}",
+   "who": "server",
+   "mark": "S",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "server-signin",
+   "methods": [
+    "POST"
+   ],
+   "path": "/server/(?P<server>[a-z][a-z0-9-]{1,30})/signin",
+   "who": "server",
+   "mark": "S",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "server-egress",
+   "methods": [
+    "POST"
+   ],
+   "path": "/server/(?P<server>[a-z][a-z0-9-]{1,30})/egress",
+   "who": "server",
+   "mark": "S",
+   "body": 4194304,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "server-homes",
+   "methods": [
+    "POST"
+   ],
+   "path": "/server/(?P<server>[a-z][a-z0-9-]{1,30})/homes",
+   "who": "server",
+   "mark": "S",
+   "body": 8388608,
+   "line": 4096,
+   "hub_silence": 60,
+   "reader_silence": 60
+  },
+  {
+   "id": "code-refs",
+   "methods": [
+    "GET"
+   ],
+   "path": "/code/[A-Za-z0-9][A-Za-z0-9._-]{0,99}/info/refs",
+   "who": "caller",
+   "mark": "G",
+   "body": 0,
+   "line": 4096,
+   "hub_silence": 310,
+   "reader_silence": 300,
+   "query": "service=git-upload-pack"
+  },
+  {
+   "id": "code-pack",
+   "methods": [
+    "POST"
+   ],
+   "path": "/code/[A-Za-z0-9][A-Za-z0-9._-]{0,99}/git-upload-pack",
+   "who": "caller",
+   "mark": "G",
+   "body": 1048576,
+   "line": 4096,
+   "hub_silence": 310,
+   "reader_silence": 300
+  }
+ ]
+}

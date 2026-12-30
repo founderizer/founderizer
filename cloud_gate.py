@@ -35,12 +35,19 @@ Trust and isolation boundary:
         [--listen 127.0.0.1] [--port 8443] [--socket /var/lib/founderizer-cloud/hub.sock]
 
     python3 -I cloud_gate.py --tbs-sha256 /path/to/device.crt
+
+With `--servers` the same program is another service: the gate for the fleet's own servers, on the hub's private address, with
+the worker CA and version 2 of the headers to the hub. Its rules stand at "The servers' gate" below. Nothing starts it yet.
+
+    python3 -I cloud_gate.py --servers --listen 10.0.0.2 --owner-name fleet-1.cloud.example.com --owner-ca hub-ca.crt \\
+        --cert server.crt --key server.key --ca worker-ca.crt --revoked revoked.txt
 """
 
 import argparse
 import hashlib
 import ipaddress
 import os
+import pwd
 import re
 import socket
 import ssl
@@ -119,7 +126,9 @@ REASONS = {
     400: "Bad Request",
     403: "Forbidden",
     404: "Not Found",
+    405: "Method Not Allowed",
     408: "Request Timeout",
+    411: "Length Required",
     413: "Content Too Large",
     414: "URI Too Long",
     421: "Misdirected Request",
@@ -132,12 +141,12 @@ REASONS = {
 
 class Answer(Exception):
     """A request that the gate answers itself without forwarding anything to the hub."""
-    def __init__(self, status, text, detail=""):
+    def __init__(self, status, text, detail="", mark="", allow=""):
         super().__init__(text)
-        self.status, self.text, self.detail = status, text, detail
+        self.status, self.text, self.detail, self.mark, self.allow = status, text, detail, mark, allow
 
 
-def plain(status, text):
+def plain(status, text, more=""):
     body = (text + "\n").encode("ascii", "replace")
     later = f"Retry-After: {RETRY_AFTER}\r\n" if status == 503 else ""
     return (
@@ -145,7 +154,7 @@ def plain(status, text):
         f"Content-Type: text/plain; charset=utf-8\r\n"
         f"Content-Length: {len(body)}\r\n"
         f"Cache-Control: no-store\r\n"
-        f"{later}Connection: close\r\n\r\n"
+        f"{later}{more}Connection: close\r\n\r\n"
     ).encode("ascii") + body
 
 
@@ -191,15 +200,20 @@ def tbs_sha256(cert_der):
     return hashlib.sha256(tbs_certificate_bytes(cert_der)).hexdigest()
 
 
-def tbs_sha256_pem_file(pem_path):
-    """Read a PEM X.509 file containing exactly one certificate and return its 64-hex `tbsCertificate` SHA-256."""
+def one_certificate(pem_path):
+    """The DER bytes of the one certificate that a PEM file may hold."""
     with open(pem_path, "r", encoding="ascii") as fh:
         pem = fh.read()
     begins = re.findall(r"-----BEGIN [^-]+-----", pem)
     ends = re.findall(r"-----END [^-]+-----", pem)
     if begins != ["-----BEGIN CERTIFICATE-----"] or ends != ["-----END CERTIFICATE-----"]:
         raise ValueError("PEM file must contain exactly one certificate")
-    return tbs_sha256(ssl.PEM_cert_to_DER_cert(pem))
+    return ssl.PEM_cert_to_DER_cert(pem)
+
+
+def tbs_sha256_pem_file(pem_path):
+    """Read a PEM X.509 file containing exactly one certificate and return its 64-hex `tbsCertificate` SHA-256."""
+    return tbs_sha256(one_certificate(pem_path))
 
 
 def route_allowed(method, path):
@@ -527,7 +541,7 @@ def linger(sock, seconds=0.5, limit=BODY_MAX):
         pass
 
 
-def close_tls(conn, drain=False):
+def close_tls(conn, drain=False, seconds=0.5):
     """Send TLS close_notify via unwrap(), drain unread peer bytes when requested, then close cleanly."""
     if isinstance(conn, ssl.SSLSocket):
         try:
@@ -536,7 +550,7 @@ def close_tls(conn, drain=False):
         except (OSError, ValueError):
             pass
     if drain:
-        linger(conn)
+        linger(conn, seconds)
     try:
         conn.close()
     except OSError:
@@ -853,19 +867,653 @@ class CloudGate:
             hub.close()
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# The servers' gate: `--servers`, a second service of this program for the fleet's own servers (B-588).
+#
+# It is a process of its own: its user, socket, CA and places are not the owner's gate's, so nothing that happens here can
+# take the owner's way in. It listens on the hub's private address alone, takes certificates of the worker CA alone, passes
+# on the routes of SERVERS_ROWS alone, and tells the hub which server calls. The hub decides what that server may do.
+# Nothing installs or starts this mode yet.
+
+SERVERS_VERSION = "2"
+SERVERS_NAME = "workers.founderizer.internal"           # the same in each fleet; the owner's gate may never have it
+SERVERS_SOCKET = "/run/founderizer-cloud-servers/hub.sock"
+SERVERS_NETWORKS = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+OWNER_GATE_USER = "founderizer-gate"
+SERVERS_CONNECTIONS = 512               # places in all, held from the accept to the end
+SERVERS_EACH = 128                      # places of one server: by its address, and by the name in its certificate
+SERVERS_BUSY = 16                       # places to say "busy" in, at most SERVERS_BUSY_EACH of them for one address
+SERVERS_BUSY_EACH = 4
+SERVERS_HEAD_TIME = 20                  # seconds for the whole head, from the accept, the handshake included
+SERVERS_BODY_SILENCE = 25               # seconds in which no byte of a body comes
+SERVERS_BODY_TIME = 130                 # seconds for a whole body, and one more for each begun SERVERS_BODY_STEP bytes
+SERVERS_BODY_STEP = 16384
+SERVERS_HUB_TAKES = 15                  # seconds in which the hub takes no byte
+SERVERS_CHECK_EVERY = 1.0               # seconds between two looks at the certificate, so that a cut comes within 2 s
+SERVERS_ANSWER_HEAD = 65536             # bytes of the head of one answer of the hub
+SERVER_CN = re.compile(r"[a-z][a-z0-9-]{1,30}")
+NEVER_SERVERS = ("hub", "owner", "door")
+
+_AGENT = r"(?P<agent>[a-z][a-z0-9-]{1,30})"
+_SERVER = r"(?P<server>[a-z][a-z0-9-]{1,30})"
+_LINK = r"(?P<token>[A-Za-z0-9_-]{16,128})"
+_ID = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+_REPO = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+_NUMBER = r"[1-9][0-9]{0,17}"
+_SHA = r"[0-9a-f]{64}"
+
+# Every route of a server, as cloud_worker_routes.json has it (a test compares the two). What is not here is refused.
+# id, methods, path, whose name it carries, the hub's rule for it, largest body, longest request line, seconds that the hub
+# may be silent, seconds that the reader of the answer may take nothing, the one query that it takes.
+SERVERS_ROWS = (
+    ("health", "GET", r"/health", "none", "N", 0, 4096, 60, 60),
+    ("events", "GET", rf"/events/{_AGENT}", "agent", "A", 0, 16384, 60, 60),
+    ("helper-status", "POST", rf"/helper/status/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-session", "POST", rf"/helper/session/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-events", "POST", rf"/helper/events/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-ack", "POST", rf"/helper/ack/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-control", "POST", rf"/helper/control/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-chat-stop", "POST", rf"/helper/chat-stop/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-limit", "POST", rf"/helper/limit/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-presence", "POST", rf"/helper/presence/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-turn", "POST", rf"/helper/turn/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-usage", "POST", rf"/helper/usage/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-takeover", "POST", rf"/helper/takeover/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-mint", "POST", rf"/helper/mint/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-repo-upstream", "POST", rf"/helper/repo-upstream/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-integrations", "POST", rf"/helper/integrations/{_AGENT}", "agent", "A", 1048576, 4096, 100, 60),
+    ("helper-mcp-program", "POST", rf"/helper/mcp/program/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-dialog", "POST", rf"/helper/dialog/{_AGENT}/{_ID}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-fresh", "POST", rf"/helper/fresh/{_AGENT}/{_ID}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-job", "POST", rf"/helper/job/{_AGENT}/{_ID}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-trigger", "POST", rf"/helper/trigger/{_AGENT}/{_NUMBER}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-deposit", "POST", rf"/helper/deposit/{_AGENT}/{_NUMBER}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-withdraw", "POST", rf"/helper/withdraw/{_AGENT}/{_NUMBER}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-conversation-start", "POST", rf"/helper/conversations/{_AGENT}/{_NUMBER}/start", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-desktop", "GET POST", rf"/helper/desktop/{_AGENT}/{_ID}", "agent", "A", 1500000, 4096, 60, 60),
+    ("helper-login", "GET POST", rf"/helper/login/{_AGENT}/{_ID}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-knowledge", "GET POST", rf"/helper/knowledge/{_AGENT}", "agent", "A", 1048576, 4096, 60, 60),
+    ("helper-blob-put", "PUT", rf"/helper/blobs/{_AGENT}/{_SHA}", "agent", "A", 25165824, 4096, 130, 60),
+    ("helper-blob-get", "GET", rf"/helper/blobs/{_AGENT}/{_SHA}", "agent", "A", 0, 4096, 130, 300),
+    ("helper-outputs-send", "POST", rf"/helper/outputs/{_AGENT}", "agent", "A", 35651584, 4096, 130, 60),
+    ("helper-outputs-list", "GET", rf"/helper/outputs/{_AGENT}/T-{_NUMBER}", "agent", "A", 0, 4096, 60, 60),
+    ("helper-pages", "POST", rf"/helper/pages/{_AGENT}", "agent", "A", 35651584, 4096, 130, 60),
+    ("helper-vault", "POST", rf"/helper/vault/{_AGENT}(?:/(?:fingerprints|created|read|signed))?", "agent", "B", 1048576, 4096, 60, 60),
+    ("helper-vault-swap", "POST", rf"/helper/vault/{_AGENT}/swap", "agent", "W", 1048576, 4096, 60, 60),
+    ("mcp", "GET POST DELETE", rf"/mcp/{_AGENT}(?:/{_ID}/{_ID}/{_ID})?", "agent", "C", 8388608, 4096, 130, 60),
+    ("hook-permission", "POST", rf"/hook/permission/{_AGENT}/{_ID}", "agent", "A", 8388608, 4096, 60, 60),
+    ("hook-activity", "POST", rf"/hook/activity/{_AGENT}/{_ID}", "agent", "A", 1048576, 4096, 60, 60),
+    ("sealed-open", "GET", rf"/sealed/{_ID}", "query:agent", "B", 0, 4096, 60, 60),
+    ("sealed-send", "POST", r"/sealed", "body:sender", "A", 1048576, 4096, 60, 60),
+    ("attachment-get", "GET", rf"/attachment/file/{_LINK}", "link", "T", 0, 4096, 60, 300),
+    ("attachment-send", "POST", rf"/attachment/file/{_LINK}", "link", "T", 26214400, 4096, 60, 60),
+    ("google-get", "GET", rf"/google/file/{_LINK}", "link", "T", 0, 4096, 130, 300),
+    ("google-send", "POST", rf"/google/file/{_LINK}", "link", "T", 52428800, 4096, 130, 60),
+    ("server-status", "POST", rf"/server/{_SERVER}/status", "server", "S", 1048576, 4096, 60, 60),
+    ("server-jobs", "GET", rf"/server/{_SERVER}/jobs", "server", "S", 0, 4096, 60, 60),
+    ("server-job", "POST", rf"/server/{_SERVER}/jobs/{_NUMBER}", "server", "S", 1048576, 4096, 60, 60),
+    ("server-signin", "POST", rf"/server/{_SERVER}/signin", "server", "S", 1048576, 4096, 60, 60),
+    ("server-egress", "POST", rf"/server/{_SERVER}/egress", "server", "S", 4194304, 4096, 60, 60),
+    ("server-homes", "POST", rf"/server/{_SERVER}/homes", "server", "S", 8388608, 4096, 60, 60),
+    ("code-refs", "GET", rf"/code/{_REPO}/info/refs", "caller", "G", 0, 4096, 310, 300, "service=git-upload-pack"),
+    ("code-pack", "POST", rf"/code/{_REPO}/git-upload-pack", "caller", "G", 1048576, 4096, 310, 300),
+)
+NEVER_AGENTS = ("join", "owner")
+SERVERS_HEADERS = (
+    "Accept", "Accept-Encoding", "Authorization", "Content-Encoding", "Content-Type", "Git-Protocol",
+    "MCP-Protocol-Version", "Mcp-Session-Id", "User-Agent", "X-Fleet-Caller", "X-Fleet-Caller-User", "X-Fleet-Db",
+    "X-Fleet-Reader",
+)
+SERVERS_KEPT = {name.lower(): name for name in SERVERS_HEADERS}
+SERVERS_ONCE = ("host", "authorization", "content-length", "x-fleet-caller", "x-fleet-reader", "x-fleet-caller-user")
+
+
+class Route:
+    """One row of SERVERS_ROWS."""
+    def __init__(self, id, methods, path, who, mark, body, line, hub_silence, reader_silence, query=None):
+        self.id, self.methods, self.path, self.who, self.mark = id, tuple(methods.split()), path, who, mark
+        self.body, self.line, self.hub_silence, self.reader_silence = body, line, hub_silence, reader_silence
+        self.query, self.whole = query, re.compile(path, re.ASCII)
+
+
+SERVERS_ROUTES = tuple(Route(*row) for row in SERVERS_ROWS)
+SERVERS_LINE_MAX = max(route.line for route in SERVERS_ROUTES)
+
+
+def servers_line(reader, limit, status):
+    """One line of a head, and whether it ended as a line must. Its size is judged first, so a bad end never hides it."""
+    while True:
+        end = reader.data.find(b"\n")
+        stop = end if end >= 0 else len(reader.data)
+        size = stop - 1 if stop and reader.data[stop - 1] == 13 else stop
+        if size > limit:
+            raise Answer(status, "a line of the request is too long")
+        if end >= 0:
+            out = bytes(reader.data[:size])
+            del reader.data[:end + 1]
+            return out, size < stop
+        reader.more()
+
+
+class ServersReader(Reader):
+    """A Reader for a server's head. No wait of it is longer than the time to the next look at the certificate: `look` gives
+    the seconds until then, or raises the refusal. The deadline stays the one of the whole head."""
+    def __init__(self, conn, deadline, look):
+        super().__init__(conn, deadline)
+        self.look = look
+
+    def more(self):
+        while True:
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise Answer(408, "the request took too long")
+            self.conn.settimeout(min(self.look(), left))
+            try:
+                chunk = self.conn.recv(65536)
+            except socket.timeout:
+                continue
+            if not chunk:
+                raise ConnectionResetError("the client went away")
+            self.data += chunk
+            return
+
+
+class ServersRequest:
+    """One checked request of a server. The first rule that it breaks gives the status, in the order of the contract:
+    sizes, form, a browser's headers, the host, the route, the caller's name, the body's length."""
+    def __init__(self, reader):
+        line, good = servers_line(reader, SERVERS_LINE_MAX, 414)
+        parts = line.decode("latin-1").split(" ")
+        path, _, query = (parts[1] if len(parts) > 1 else "").partition("?")
+        found = [(route, route.whole.fullmatch(path)) for route in SERVERS_ROUTES]
+        found = [(route, m) for route, m in found if m]
+        if len(line) > max([route.line for route, _ in found] or [LINE_MAX]):
+            raise Answer(414, "the request line is too long")
+        raw, total = [], 0
+        while True:
+            one, ended = servers_line(reader, LINE_MAX, 431)
+            good = good and ended
+            if not one:
+                break
+            total += len(one) + 2
+            if total > HEAD_MAX:
+                raise Answer(431, "the request's headers are too large")
+            raw.append(one.decode("latin-1"))
+        shape = REQUEST_LINE.fullmatch(line.decode("latin-1"))
+        self.headers = []
+        for text in raw:
+            name, colon, value = text.partition(":")
+            good = good and bool(colon and TOKEN.fullmatch(name) and VALUE.fullmatch(value))
+            self.headers.append((name.lower(), value.strip(" \t")))
+        if not shape or not good:
+            raise Answer(400, "the request line, a header or the end of a line is malformed")
+        self.method, self.target = shape.group(1), shape.group(2)
+        if any(name in BROWSER_HEADERS for name, _ in self.headers):
+            raise Answer(403, "browser requests are not accepted on this address")
+        once = {name: self.one(name) for name in SERVERS_ONCE}
+        if once["host"] is None:
+            raise Answer(400, "a request has one Host header")
+        if once["host"].lower() != SERVERS_NAME:
+            raise Answer(421, "this address serves another name")
+        found = [(route, m) for route, m in found
+                 if m.groupdict().get("agent") not in NEVER_AGENTS and (route.query is None or query == route.query)]
+        if not found:
+            raise Answer(404, "not found")
+        self.route = next((route for route, _ in found if self.method in route.methods), None)
+        if self.route is None:
+            raise Answer(405, "this path does not take this method",
+                         allow=", ".join(sorted({one for route, _ in found for one in route.methods})))
+        if self.route.who == "caller" and not self.known_caller(once["x-fleet-caller"]):
+            raise Answer(403, "X-Fleet-Caller names no caller of this route")
+        if any(name == "transfer-encoding" for name, _ in self.headers):
+            raise Answer(411, "a body comes with a Content-Length here")
+        length = once["content-length"]
+        if length is not None and not re.fullmatch(r"[0-9]+", length):
+            raise Answer(400, "Content-Length is malformed")
+        self.size = int(length or "0")
+        if self.size > self.route.body:
+            raise Answer(413, f"the body is larger than {self.route.body} bytes")
+
+    def one(self, name):
+        found = [value for key, value in self.headers if key == name]
+        if len(found) > 1:
+            raise Answer(400, f"the header {name} is there two times")
+        return found[0] if found else None
+
+    @staticmethod
+    def known_caller(value):
+        kind, _, name = (value or "").partition(" ")
+        if kind == "agent":
+            return bool(SERVER_CN.fullmatch(name)) and name not in NEVER_AGENTS
+        return value == "server"
+
+    def head(self, digest, server, source):
+        """The head that goes to the hub: the listed headers as they came, and the gate's own five."""
+        lines = [f"{self.method} {self.target} HTTP/1.1", f"Host: {SERVERS_NAME}"]
+        lines += [f"{SERVERS_KEPT[name]}: {value}" for name, value in self.headers if name in SERVERS_KEPT]
+        lines += [
+            f"X-Cloud-Gate-Version: {SERVERS_VERSION}",
+            "X-Cloud-CA: worker",
+            f"X-Cloud-Device-TBS-SHA256: {digest}",
+            f"X-Cloud-Device-CN: {server}",
+            f"X-Cloud-Source: {source}",
+            f"Content-Length: {self.size}", "Connection: close", "", "",
+        ]
+        return "\r\n".join(lines).encode("ascii")
+
+
+class HubAnswer:
+    """The head of one answer of the hub, and where its body ends. ValueError when it is not well formed.
+
+    The gate has to know the end: an answer that the hub did not finish must never look like a whole one to the server.
+    """
+    REFUSED = ("invalid", "unknown", "revoked", "expired", "removed")
+
+    def __init__(self, head):
+        first, *lines = head.split(b"\r\n")
+        m = re.fullmatch(rb"HTTP/1\.[01] ([2-5][0-9]{2})(?: [\x20-\xff]*)?", first)
+        if not m:
+            raise ValueError("no status line")
+        self.status, self.refused, kept, lengths, codings, refusals = int(m.group(1)), None, [first], [], [], []
+        for line in lines:
+            name, colon, value = line.partition(b":")
+            name, value = name.decode("latin-1").lower(), value.strip(b" \t")
+            if not colon or not TOKEN.fullmatch(name) or b"\r" in value or b"\n" in value or b"\x00" in value:
+                raise ValueError("a malformed header")
+            if name == "x-cloud-cert-refused":
+                refusals.append(value.decode("latin-1"))
+            if name.startswith("x-cloud-") or name in ("connection", "keep-alive"):
+                continue
+            if name == "content-length":
+                lengths.append(value)
+            if name == "transfer-encoding":
+                codings.append(value.lower())
+            kept.append(line)
+        if refusals:
+            if self.status != 403 or len(refusals) != 1 or refusals[0] not in self.REFUSED:
+                raise ValueError("a malformed refusal of a certificate")
+            self.refused = refusals[0]
+        if len(lengths) + len(codings) > 1 or codings not in ([], [b"chunked"]) \
+                or not all(re.fullmatch(rb"[0-9]{1,18}", one) for one in lengths):
+            raise ValueError("a body with no clear end")
+        self.head = b"\r\n".join(kept + [b"Connection: close", b"", b""])
+        self.chunked = bool(codings)
+        self.left = 0 if self.status in (204, 304) else int(lengths[0]) if lengths else None
+        self.until_close = self.left is None and not self.chunked
+        self.done = self.left == 0
+        self.step, self.line = "size", bytearray()
+
+    def feed(self, data):
+        """How many of these bytes belong to the body; sets `done` at its last one."""
+        if self.until_close:
+            return len(data)
+        if not self.chunked:
+            size = min(self.left, len(data))
+            self.left -= size
+            self.done = self.left == 0
+            return size
+        pos = 0
+        while pos < len(data) and not self.done:
+            if self.step == "data":
+                size = min(self.left, len(data) - pos)
+                self.left, pos = self.left - size, pos + size
+                if not self.left:
+                    self.step = "size"
+                continue
+            end = data.find(b"\n", pos)
+            stop = end + 1 if end >= 0 else len(data)
+            self.line += data[pos:stop]
+            pos = stop
+            if len(self.line) > LINE_MAX:
+                raise ValueError("a line of a chunk is too long")
+            if end < 0:
+                break
+            line, self.line = bytes(self.line).strip(), bytearray()
+            if self.step == "trailer":
+                self.done = not line
+                continue
+            size = line.split(b";", 1)[0].strip()
+            if not re.fullmatch(rb"[0-9A-Fa-f]{1,8}", size):
+                raise ValueError("a malformed chunk")
+            self.left = int(size, 16) + 2               # the line end after the chunk's bytes
+            self.step = "data" if self.left > 2 else "trailer"
+        return pos
+
+
+class Places:
+    """Places for connections: so many in all, and so many for one key."""
+    def __init__(self, whole, each):
+        self.whole, self.each, self.held, self.lock = whole, each, {}, threading.Lock()
+
+    def take(self, key):
+        with self.lock:
+            if sum(self.held.values()) >= self.whole or self.held.get(key, 0) >= self.each:
+                return False
+            self.held[key] = self.held.get(key, 0) + 1
+            return True
+
+    def give(self, key):
+        with self.lock:
+            self.held[key] -= 1
+            if not self.held[key]:
+                del self.held[key]
+
+
+class ServersCall:
+    """What the gate knows of one connection while it lasts."""
+    def __init__(self, source):
+        self.source, self.started = source, time.monotonic()
+        self.digest, self.server, self.not_after, self.next_look = "", "", 0, 0.0
+        self.method, self.route, self.status, self.note = "-", "-", 0, ""
+        self.named = self.began = self.whole_body = False
+
+
+def ca_name_and_key(path):
+    """(name, public key) of the one CA certificate in a file: two CAs of a fleet must differ in both."""
+    tbs = tbs_certificate_bytes(one_certificate(path))
+    trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trust.load_verify_locations(cafile=path)
+    known = trust.get_ca_certs()
+    if len(known) != 1:
+        raise ValueError(f"{path} holds no CA certificate")
+    _, pos, _ = _der_read_tlv(tbs, 0, 0x30)
+    if tbs[pos] == 0xA0:                                # the version, which an old certificate may leave out
+        pos = _der_read_tlv(tbs, pos)[2]
+    for _ in range(5):                                  # serial, algorithm, issuer, dates, subject
+        pos = _der_read_tlv(tbs, pos)[2]
+    key = tbs[pos:_der_read_tlv(tbs, pos, 0x30)[2]]
+    return tuple((kind, text.casefold()) for part in known[0]["subject"] for kind, text in part), key
+
+
+def cut(conn):
+    """End an answer that is not whole: a reset and no TLS close, so that nobody can take it for a whole one."""
+    try:
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, (1).to_bytes(4, sys.byteorder) + bytes(4))
+    except OSError:
+        pass
+    conn.close()
+
+
+class ServersGate(CloudGate):
+    """The servers' gate. From CloudGate it has the listener, the TLS rules, the revocation list and the log helpers; how it
+    counts, reads and relays is its own. It raises ValueError or OSError when it must stay off."""
+    WORDS = {408: "slow-request", 502: "hub-away", 503: "revocation-unavailable"}
+
+    def __init__(self, cert_path, key_path, ca_path, owner_ca_path, owner_name, revoked_path, listen, port=PORT,
+                 socket_path=SERVERS_SOCKET, connections=SERVERS_CONNECTIONS, each=SERVERS_EACH,
+                 head_time=SERVERS_HEAD_TIME, body_silence=SERVERS_BODY_SILENCE, body_time=SERVERS_BODY_TIME,
+                 hub_takes=SERVERS_HUB_TAKES, check_every=SERVERS_CHECK_EVERY, log=None):
+        user = os.geteuid()
+        try:
+            owners = pwd.getpwnam(OWNER_GATE_USER).pw_uid
+        except KeyError:
+            owners = None
+        if user in (0, owners):
+            raise ValueError("the servers' gate runs as a user of its own, never as root or as the owner's gate's user")
+        if not owner_name or owner_name.lower().rstrip(".") == SERVERS_NAME:
+            raise ValueError(f"the owner's gate may not have the name {SERVERS_NAME}: the servers' gate stays off")
+        if not revoked_path:
+            raise ValueError("the servers' gate needs the list of revoked certificates")
+        address = ipaddress.ip_address(listen)
+        if not any(address in network for network in SERVERS_NETWORKS):
+            raise ValueError(f"{listen} is no private address: the servers' gate stays off")
+        name, key = ca_name_and_key(ca_path)
+        owner_ca_name, owner_ca_key = ca_name_and_key(owner_ca_path)
+        if name == owner_ca_name or key == owner_ca_key:
+            raise ValueError("the worker CA and the owner's CA have the same name or the same key")
+        super().__init__(SERVERS_NAME, cert_path, key_path, ca_path, socket_path=socket_path, listen=listen, port=port,
+                         revoked_path=revoked_path, head_time=head_time, body_time=body_time, log=log)
+        # The network is read from the socket itself: the /24 of the address that it really has.
+        self.network = ipaddress.ip_network(f"{self.sock.getsockname()[0]}/24", strict=False)
+        self.places, self.servers = Places(connections, each), Places(connections, each)
+        self.busy = Places(SERVERS_BUSY, SERVERS_BUSY_EACH)
+        self.body_silence, self.hub_takes, self.check_every = body_silence, hub_takes, check_every
+
+    def serve_forever(self):
+        while not self.stopped:
+            try:
+                raw_conn, peer = self.sock.accept()
+            except OSError:
+                if self.stopped:
+                    return
+                time.sleep(0.05)
+                continue
+            source = peer[0]
+            if ipaddress.ip_address(source) not in self.network:
+                self._log_tls_refused(source, "another network")
+                raw_conn.close()
+                continue
+            # A server that finds no place is told so, over its own TLS connection: it must know why it waits.
+            held = self.places if self.places.take(source) else self.busy if self.busy.take(source) else None
+            if held is None:
+                self._busy_close(raw_conn, "all places are taken, and those to say so")
+                continue
+            try:
+                threading.Thread(target=self.one, args=(raw_conn, source, held), daemon=True).start()
+            except RuntimeError:
+                held.give(source)
+                self._busy_close(raw_conn, "a thread could not start")
+
+    def one(self, raw_conn, source, held):
+        """One connection, from its handshake to its end."""
+        call, conn, end = ServersCall(source), raw_conn, "gone"
+        try:
+            raw_conn.settimeout(self.head_time if held is self.places else self.handshake_time)
+            conn = self.tls.wrap_socket(raw_conn, server_side=True, do_handshake_on_connect=False)
+            conn.do_handshake()
+            try:
+                self._serve(call, conn, held is self.busy)
+                end = "whole"
+            except Answer as e:
+                word = e.mark or self.WORDS.get(e.status, "refused")
+                if call.began:
+                    call.note, end = f" cut={word}{e.detail}", "cut"
+                else:
+                    call.status, call.note, end = e.status, f" gate={word}{e.detail}", "refused"
+                    allow = f"Allow: {e.allow}\r\n" if e.allow else ""
+                    try:
+                        conn.settimeout(5)
+                        conn.sendall(plain(e.status, e.text, f"{allow}X-Cloud-Gate-Answer: {word}\r\n"))
+                    except OSError:
+                        end = "gone"
+        except (OSError, ValueError) as e:              # the caller went away, or its certificate is not good
+            end = "cut" if call.began else "refused" if isinstance(e, ssl.SSLError) else "gone"
+            call.note = f" {type(e).__name__}"
+            if not call.digest:
+                self._log_tls_refused(source, type(e).__name__)
+        except Exception as e:
+            end = "cut"
+            self._safe_log(f"fault {type(e).__name__} on {call.method} {call.route} server={call.server or '-'}")
+        finally:
+            try:
+                if call.digest or call.status:
+                    self._safe_log(f"{call.status or '-'} {call.method} {call.route} server={call.server or '-'} "
+                                   f"{time.monotonic() - call.started:.1f}s{call.note}")
+                if end == "cut":
+                    cut(conn)
+                elif end == "gone":
+                    conn.close()
+                else:
+                    close_tls(conn, drain=end == "refused" or not call.whole_body, seconds=1.0)
+            finally:
+                if call.named:
+                    self.servers.give(call.server)
+                held.give(source)
+
+    def _serve(self, call, conn, busy):
+        try:
+            call.digest, name, call.not_after = peer_identity(conn)
+        except Answer as e:
+            raise Answer(403, e.text, mark="cert-invalid") from None
+        if not SERVER_CN.fullmatch(name) or name in NEVER_SERVERS:
+            raise Answer(403, "the certificate names no server", mark="cert-invalid")
+        call.server = name
+        self._look(call, now=True)
+        call.named = not busy and self.servers.take(name)
+        if not call.named:
+            raise Answer(503, "all places of the servers' gate are taken", mark="busy")
+        reader = ServersReader(conn, call.started + self.head_time, lambda: self._look(call))
+        try:
+            reader.more()
+        except Answer:                                  # too late, or its certificate counts no more
+            raise ConnectionResetError("no byte of a request came") from None
+        request = ServersRequest(reader)
+        call.method, call.route, route = request.method, request.route.id, request.route
+        self._look(call, now=True)
+        with self._hub(call) as hub:
+            taken = self._send(call, hub, request.head(call.digest, name, call.source), self.hub_takes) \
+                and self._body(call, conn, reader, hub, request.size)
+            # A hub that takes no more may have said why already: that answer goes to the server like any other.
+            self._answer(call, conn, hub, route, route.hub_silence if taken else self.check_every)
+
+    def _look(self, call, now=False):
+        """Is the certificate still good? Gives the seconds until the next look: no wait of a call may be longer than that,
+        so a revocation reaches the open ones."""
+        left = call.next_look - time.monotonic()
+        if left > 0 and not now:
+            return left
+        if time.time() >= call.not_after:
+            raise Answer(403, "this certificate has ended", mark="cert-expired")
+        if self.revocations.is_revoked(call.digest):
+            raise Answer(403, "this certificate has been revoked", mark="cert-revoked")
+        call.next_look = time.monotonic() + self.check_every
+        return self.check_every
+
+    def _hub(self, call):
+        end = time.monotonic() + self.hub_takes
+        while True:
+            try:
+                return hub_connection(self.socket_path, self.hub_takes)
+            except BlockingIOError:                     # the hub's queue is full: there may be room in a moment
+                self._look(call)
+                if time.monotonic() >= end:
+                    raise Answer(502, "the hub takes no connection") from None
+                time.sleep(0.05)
+            except OSError as e:
+                raise Answer(502, "the hub does not answer", detail=f" {type(e).__name__}") from None
+
+    def _send(self, call, sock, data, silence):
+        """Send all of it. False when the other end is gone, or took nothing for `silence` seconds."""
+        view, last = memoryview(data), time.monotonic()
+        while view:
+            sock.settimeout(min(self._look(call), silence))
+            try:
+                sent = sock.send(view)
+            except socket.timeout:
+                sent = 0
+            except OSError:
+                return False
+            if sent:
+                view, last = view[sent:], time.monotonic()
+            elif time.monotonic() - last >= silence:
+                return False
+        return True
+
+    def _body(self, call, conn, reader, hub, size):
+        """Pass a body on as it comes, never whole in memory. Its clocks run only while the gate waits for the server."""
+        left, silent, waited = size, 0.0, 0.0
+        allowed = self.body_time + (size + SERVERS_BODY_STEP - 1) // SERVERS_BODY_STEP
+        while left:
+            if not reader.data:
+                if silent >= self.body_silence or waited >= allowed:
+                    raise Answer(408, "the body took too long")
+                conn.settimeout(min(self._look(call), self.body_silence - silent, allowed - waited))
+                start = time.monotonic()
+                try:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        raise ConnectionResetError("the server went away")
+                    reader.data += chunk
+                except socket.timeout:
+                    pass
+                took = time.monotonic() - start
+                silent, waited = 0.0 if reader.data else silent + took, waited + took
+                continue
+            chunk = reader.take(min(left, len(reader.data)))
+            left -= len(chunk)
+            self._look(call, now=not left)              # the hub never gets the last byte of a revoked server's body
+            if not self._send(call, hub, chunk, self.hub_takes):
+                return False
+        call.whole_body = True
+        return True
+
+    @staticmethod
+    def _left(call, conn):
+        """Has the server closed its connection? Asked only after its whole body, when nothing more may come from it."""
+        if not call.whole_body:
+            return False
+        conn.settimeout(0)
+        try:
+            return not conn.recv(4096)
+        except ssl.SSLWantReadError:
+            return False
+        except OSError:
+            return True
+
+    def _hear(self, call, conn, hub, silence):
+        """The next bytes of the hub's answer, or b"" at its end. A server that left gives its place back at the next look."""
+        last = time.monotonic()
+        while True:
+            hub.settimeout(min(self._look(call), silence))
+            try:
+                return hub.recv(65536)
+            except socket.timeout:
+                if time.monotonic() - last >= silence:
+                    raise Answer(502, "the hub did not answer in time", detail=" hub-silent") from None
+                if self._left(call, conn):
+                    raise ConnectionResetError("the server went away") from None
+            except OSError as e:
+                raise Answer(502, "the hub does not answer", detail=f" {type(e).__name__}") from None
+
+    def _answer(self, call, conn, hub, route, first_wait):
+        """Relay the hub's answer. Until its first byte goes out a fault is an answer of the gate; after it, a cut."""
+        data, end = bytearray(), -1
+        while end < 0:
+            chunk = self._hear(call, conn, hub, route.hub_silence if data else first_wait)
+            data += chunk
+            end = data.find(b"\r\n\r\n")
+            if end < 0 and (not chunk or len(data) > SERVERS_ANSWER_HEAD):
+                raise Answer(502, "the hub gave no whole answer")
+        try:
+            answer = HubAnswer(bytes(data[:end]))
+            if answer.refused:
+                raise Answer(403, "the hub does not take this certificate", mark="cert-" + answer.refused)
+            chunk = bytes(data[end + 4:])
+            chunk = answer.head + chunk[:answer.feed(chunk)]
+            call.status = answer.status
+            while True:
+                call.began = True
+                if not self._send(call, conn, chunk, route.reader_silence):
+                    raise Answer(408, "the reader took nothing", mark="reader-gone")
+                if answer.done:
+                    return
+                chunk = self._hear(call, conn, hub, route.hub_silence)
+                if not chunk:
+                    if answer.until_close:
+                        return
+                    raise Answer(502, "the hub's answer is not whole")
+                chunk = chunk[:answer.feed(chunk)]
+        except ValueError as e:
+            raise Answer(502, "the hub's answer is not well formed", detail=f" {e}") from None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="TLS 1.3 mTLS door for Founderizer Cloud hubs")
     ap.add_argument("--tbs-sha256", help="print the 64-hex tbsCertificate SHA-256 of a PEM certificate and exit")
     ap.add_argument("--name", help="the fleet's full lowercase DNS name")
     ap.add_argument("--cert", help="server TLS certificate PEM")
     ap.add_argument("--key", help="server TLS private key PEM")
-    ap.add_argument("--ca", help="fleet Hub CA certificate PEM for client verification")
+    ap.add_argument("--ca", help="fleet Hub CA certificate PEM for client verification (with --servers: the worker CA)")
     rev_group = ap.add_mutually_exclusive_group()
     rev_group.add_argument("--revoked", help="revoked device TBS SHA-256 digest file (must end with '# end')")
     rev_group.add_argument("--no-revocation", action="store_true", help="explicitly disable revocation checking")
-    ap.add_argument("--listen", default=LISTEN, help="listen IP address (default 127.0.0.1)")
+    ap.add_argument("--listen", help=f"listen IP address (default {LISTEN}; --servers needs the hub's private address)")
     ap.add_argument("--port", type=int, default=PORT)
-    ap.add_argument("--socket", default=SOCKET, help="hub Unix socket path")
+    ap.add_argument("--socket", help=f"hub Unix socket path (default {SOCKET}, with --servers {SERVERS_SOCKET})")
+    ap.add_argument("--servers", action="store_true",
+                    help="run the servers' gate, a service of its own for the fleet's own servers, not the owner's gate")
+    ap.add_argument("--owner-ca", help="with --servers: the Hub CA certificate PEM of the owner's gate, only to compare")
+    ap.add_argument("--owner-name", help="with --servers: the DNS name of the owner's gate, only to compare")
     args = ap.parse_args(argv)
     if args.tbs_sha256:
         try:
@@ -874,28 +1522,46 @@ def main(argv=None):
         except (OSError, ValueError) as e:
             print("cloud_gate: " + str(e), file=sys.stderr)
             return 1
-    missing = [flag for flag, val in (("--name", args.name), ("--cert", args.cert), ("--key", args.key), ("--ca", args.ca)) if not val]
+    if args.servers and (args.name or args.no_revocation):
+        ap.error("--servers takes neither --name nor --no-revocation")
+    if not args.servers and (args.owner_ca or args.owner_name):
+        ap.error("--owner-ca and --owner-name go with --servers")
+    needed = [("--cert", args.cert), ("--key", args.key), ("--ca", args.ca)]
+    if args.servers:
+        needed += [("--owner-ca", args.owner_ca), ("--owner-name", args.owner_name), ("--revoked", args.revoked), ("--listen", args.listen)]
+    else:
+        needed.insert(0, ("--name", args.name))
+    missing = [flag for flag, val in needed if not val]
     if missing:
         ap.error("missing required argument(s): " + ", ".join(missing))
     if not args.revoked and not args.no_revocation:
         ap.error("one of --revoked or --no-revocation is required")
+    listen = args.listen or LISTEN
     try:
-        gate = CloudGate(
-            args.name.lower(),
-            cert_path=args.cert,
-            key_path=args.key,
-            ca_path=args.ca,
-            socket_path=args.socket,
-            listen=args.listen,
-            port=args.port,
-            revoked_path=None if args.no_revocation else args.revoked,
-        )
+        if args.servers:
+            gate = ServersGate(args.cert, args.key, args.ca, args.owner_ca, args.owner_name, args.revoked, listen, args.port,
+                               args.socket or SERVERS_SOCKET)
+        else:
+            gate = CloudGate(
+                args.name.lower(),
+                cert_path=args.cert,
+                key_path=args.key,
+                ca_path=args.ca,
+                socket_path=args.socket or SOCKET,
+                listen=listen,
+                port=args.port,
+                revoked_path=None if args.no_revocation else args.revoked,
+            )
     except (ValueError, OSError, ssl.SSLError) as e:
         print("cloud_gate: " + str(e), file=sys.stderr)
         return 1
     rev_desc = "revocation=disabled (--no-revocation)" if args.no_revocation else f"revocation={args.revoked} ({gate.revoked_count} entries)"
-    loop_note = "; loopback only, pass --listen <public-ip> for public mTLS" if ipaddress.ip_address(args.listen).is_loopback else ""
-    print(f"cloud_gate: version {VERSION} on {args.listen}:{gate.port} for {gate.name} ({rev_desc}{loop_note})", file=sys.stderr, flush=True)
+    if args.servers:
+        note = f"; servers of {gate.network} only"
+    else:
+        note = "; loopback only, pass --listen <public-ip> for public mTLS" if ipaddress.ip_address(listen).is_loopback else ""
+    version = SERVERS_VERSION if args.servers else VERSION
+    print(f"cloud_gate: version {version} on {listen}:{gate.port} for {gate.name} ({rev_desc}{note})", file=sys.stderr, flush=True)
     gate.serve_forever()
     return 0
 
