@@ -8171,9 +8171,10 @@ class AppUnitAndSettings(AppShape):
         with self.assertRaisesRegex(ROOT.Refused, "not root's file of mode 0600"):
             self.call("env-add", "shop", "THIRD_KEY", "random", data=b"v")
 
-    # An older app: no record, no /var/www/<app>, and one settings file under /var/www/<app>-nonroot that root's
-    # service files name. Its file is 0640 and of the app's own user and group, in a folder that this user writes.
-    # The tests do not run as root, so self.owners gives a file another owner in each stat. The lease is the kernel's.
+    # An older app: no record, and one settings file under /var/www/<app>-nonroot that root's service files name. A
+    # /var/www/<app> from before that folder can be there too. The file is 0640 and of the app's own user and group, in
+    # a folder that this user writes. The tests do not run as root, so self.owners gives a file another owner in each
+    # stat. The lease is the kernel's.
     SHARED = "/var/www/shop-api-nonroot/shared"
     OLDER = SHARED + "/.env"
     KEY, SECRET = "WEB_TURNSTILE_SECRET_KEY", b"0x4AAA-example-secret"
@@ -8200,6 +8201,7 @@ class AppUnitAndSettings(AppShape):
             users = {"root": user("root", os.geteuid(), 5009), "shopapi": user("shopapi", 5001, 5009),
                      "other": user("other", 5003, 5009)}
             groups = {"shopweb": group("shopweb", 5002), "others": group("others", 5004)}
+            self.users = users
             self.addCleanup(signal.signal, signal.SIGIO, signal.signal(signal.SIGIO, signal.SIG_DFL) or signal.SIG_DFL)
             for p in (patch.object(os, "fstat", seen(os.fstat)), patch.object(os, "stat", seen(os.stat)),
                       patch.object(os, "lstat", seen(os.lstat)), patch.object(ROOT, "LEASE_WAIT", 0.01),
@@ -8367,7 +8369,7 @@ class AppUnitAndSettings(AppShape):
         self.whole(f"# {self.KEY}=old\n{self.KEY}={self.SECRET.decode()}\n")
 
     @LEASED
-    def test_an_app_with_a_record_or_a_folder_is_never_led_to_a_nonroot_file(self):
+    def test_an_app_with_a_record_is_never_led_to_a_nonroot_file(self):
         self.older()
         self.older("shop", units=["shop-old.service"])
         app_new = os.lstat(self.tmp + "/var/www/shop/shared/.env")
@@ -8382,27 +8384,140 @@ class AppUnitAndSettings(AppShape):
                          "".join(f"{name}={self.SECRET.decode()}\n" for name in (self.KEY, "SESSION_SECRET")))
         self.assertEqual(self.get("/var/www/shop-nonroot/shared/.env"), self.BEFORE)
         record = "/etc/ops-root/apps/shop-api.json"
-        for why, path, words in (("a folder", "/var/www/shop-api", self.UNKNOWN),
-                                 ("a link", "/var/www/shop-api", self.UNKNOWN),
-                                 ("a record", record, "/var/www/shop-api/shared/.env cannot be read here: app-new "
-                                                      "makes it"),
-                                 ("the record of an app that has the -nonroot folder",
-                                  "/etc/ops-root/apps/shop-api-nonroot.json", self.UNKNOWN)):
-            with self.subTest(why):
-                if why == "a folder":
-                    os.mkdir(self.tmp + path)
-                elif why == "a link":
-                    os.symlink("nowhere", self.tmp + path)
-                else:
-                    self.put(path, "{}")
-                with self.assertRaises(ROOT.Refused) as refused:
-                    self.add()
-                self.assertEqual(str(refused.exception), words)
-                self.assertNotIn("-nonroot", self.call("app-check", "shop-api"))
-                self.whole()
-                (os.rmdir if why == "a folder" else os.remove)(self.tmp + path)
+        unread = "/var/www/shop-api/shared/.env cannot be read here: app-new makes it"
+        for old_folder in (False, True):            # a /var/www/<app> beside the record changes nothing
+            if old_folder:
+                os.mkdir(self.tmp + "/var/www/shop-api")
+            for why, path, words in (("a record", record, unread), ("a half-written record", record, unread),
+                                     ("an empty record", record, unread), ("a link to nothing", record, self.UNKNOWN),
+                                     ("a folder", record, self.UNKNOWN),
+                                     ("the record of an app that has the -nonroot folder",
+                                      "/etc/ops-root/apps/shop-api-nonroot.json", self.UNKNOWN)):
+                with self.subTest(why, old_folder=old_folder):
+                    if why == "a folder":
+                        os.mkdir(self.tmp + path)
+                    elif why == "a link to nothing":
+                        os.symlink("nowhere", self.tmp + path)
+                    else:
+                        self.put(path, {"a half-written record": '{"app": "sho', "an empty record": ""}.get(why, "{}"))
+                    with self.assertRaises(ROOT.Refused) as refused:
+                        self.add()
+                    self.assertEqual(str(refused.exception), words)
+                    self.assertNotIn("-nonroot", self.call("app-check", "shop-api"))
+                    self.whole()
+                    (os.rmdir if why == "a folder" else os.remove)(self.tmp + path)
         self.add()
         self.whole(self.AFTER)
+
+    @LEASED
+    def test_an_older_app_can_have_a_folder_from_before_its_nonroot_folder(self):
+        """The record alone says that app-new made an app. What an older app left in /var/www/<app> does not count,
+        and env-add neither reads nor writes it."""
+        old = self.tmp + "/var/www/shop-api"
+
+        def folder():
+            os.makedirs(old + "/shared")
+            self.put("/var/www/shop-api/shared/.env", "OLD=1\n", 0o600)
+
+        def its_unit():                             # a service file from before, which still names the old file
+            folder()
+            self.put("/etc/systemd/system/shop-api-old.service", OLDER_UNIT.replace("-nonroot", ""))
+        for why, make in (("an old folder", folder), ("an old service file too", its_unit),
+                          ("an empty folder", lambda: os.mkdir(old)), ("a link", lambda: os.symlink("nowhere", old)),
+                          ("a link to the -nonroot folder", lambda: os.symlink("shop-api-nonroot", old)),
+                          ("a file", lambda: self.put("/var/www/shop-api", "x"))):
+            with self.subTest(why):
+                self.older() if not hasattr(self, "owners") else self.fresh()
+                make()
+                before = json.loads(self.call("app-check", "shop-api"))
+                self.assertEqual((before["file"], before["env-add"], before["units"]),
+                                 (self.OLDER, "ok", ["shop-api-job@.service", "shop-api.service"]))
+                self.add()
+                self.whole(self.AFTER)
+                if why in ("an old folder", "an old service file too"):
+                    self.assertEqual(self.get("/var/www/shop-api/shared/.env"), "OLD=1\n")
+                with self.assertRaisesRegex(ROOT.Refused, "only a setting whose name ends in _TURNSTILE_SECRET_KEY"):
+                    self.add("shop-api", "BILLING_OPS_TOKEN", "key")
+                self.assertRaises(ROOT.Refused, self.add, "shop-api", "API_TURNSTILE_SECRET_KEY", "key", op="env-new")
+                self.whole(self.AFTER)
+                (shutil.rmtree if os.path.isdir(old) and not os.path.islink(old) else os.remove)(old)
+        os.mkdir(old)                               # the folder alone, with no service file that names the -nonroot one
+        for unit in os.listdir(self.tmp + "/etc/systemd/system"):
+            os.remove(self.tmp + "/etc/systemd/system/" + unit)
+        with self.assertRaises(ROOT.Refused) as refused:
+            self.add()
+        self.assertEqual(str(refused.exception), self.UNKNOWN)
+
+    @LEASED
+    def test_an_app_of_app_new_without_its_record_is_not_led_to_an_older_app_of_its_name(self):
+        """An older "blog" whose service file has another name does not stop app-new: it makes a new "blog" beside it.
+        When app-new is killed before it writes the record, or the record is lost, the new app's own user keeps env-add
+        out of the older app's file."""
+        class Killed(BaseException):
+            "What app-new cannot catch, so that it takes nothing back."
+        self.older("blog", units=["blog-old.service"])
+        env, run = "/var/www/blog-nonroot/shared/.env", ROOT.run
+
+        def useradd(argv, *args, **kwargs):
+            if argv[0] == "useradd":
+                self.users[argv[-1]] = self.users["other"]
+            return run(argv, *args, **kwargs)
+        for why, step in (("killed after its first user", "checked"), ("killed after its first folder", "own_root"),
+                          ("killed before the record", "replace"), ("a lost record", "")):
+            with self.subTest(why):
+                with patch.object(ROOT, "run", useradd):
+                    if step:
+                        with patch.object(ROOT, step, side_effect=Killed), self.assertRaises(Killed):
+                            self.call("app-new", "blog", "8090", "/health")
+                    else:
+                        self.call("app-new", "blog", "8090", "/health")
+                        os.remove(self.tmp + "/etc/ops-root/apps/blog.json")
+                self.assertIn("blog-app", self.users)
+                with self.assertRaises(ROOT.Refused) as refused:
+                    self.add("blog", self.KEY, "key")
+                self.assertEqual(str(refused.exception), "blog is no app of this host: app-new makes it first")
+                self.assertNotIn("-nonroot", self.call("app-check", "blog"))
+                self.assertEqual(self.get(env), self.BEFORE)
+            for user in ("blog-app", "blog-deploy"):
+                self.users.pop(user, None)
+            shutil.rmtree(self.tmp + "/var/www/blog", ignore_errors=True)
+            self.put(env, self.BEFORE, 0o640)
+            self.own(env, 5001, 5002)
+        self.add("blog", self.KEY, "key")           # with no new "blog" on the host, the older one takes its secret
+        self.assertEqual(self.get(env), self.AFTER)
+
+    @LEASED
+    def test_an_app_of_app_new_that_lost_its_record_reaches_no_file(self):
+        """Its service names /var/www/<app>/shared/.env, which is no older app's file. When its own name ends in
+        -nonroot, that file is root's alone and not of its service's group, so the app before the "-nonroot" does not
+        reach it either."""
+        self.older()
+        made = OLDER_UNIT.replace("shop-api-nonroot", "shop").replace("shopapi", "other").replace("shopweb", "others")
+        self.put("/etc/systemd/system/shop.service", made)
+        record = self.tmp + "/etc/ops-root/apps/shop.json"
+        self.add("shop", "SESSION_SECRET", "random")
+        kept = self.get("/var/www/shop/shared/.env")
+        os.remove(record)
+        for nonroot in (False, True):               # and with a -nonroot folder that no service file names
+            if nonroot:
+                self.older("shop", units=[])
+            with self.subTest(nonroot=nonroot), self.assertRaises(ROOT.Refused) as refused:
+                self.add("shop", self.KEY, "key")
+            self.assertEqual(str(refused.exception), "shop is no app of this host: app-new makes it first")
+            self.assertEqual(self.get("/var/www/shop/shared/.env"), kept)
+        self.assertEqual(self.get("/var/www/shop-nonroot/shared/.env"), self.BEFORE)
+        self.older("blog", units=["blog-nonroot.service"])      # app-new made "blog-nonroot", and its record is lost
+        blog = "/var/www/blog-nonroot/shared/.env"
+        os.chmod(self.tmp + blog, 0o600)
+        self.own(blog, os.geteuid(), os.getegid())
+        for old_folder in (False, True):
+            if old_folder:
+                os.mkdir(self.tmp + "/var/www/blog")
+            with self.subTest(old_folder=old_folder), \
+                    self.assertRaisesRegex(ROOT.Refused, f"^{blog} is not of the user, or root, and the group that "):
+                self.add("blog", self.KEY, "key")
+        self.assertEqual(self.get(blog), self.BEFORE)
+        self.whole()
 
     @LEASED
     def test_the_name_of_one_older_app_never_reaches_the_file_of_another(self):

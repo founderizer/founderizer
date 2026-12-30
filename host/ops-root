@@ -6768,10 +6768,11 @@ def do_env_add(req, data):
 
 # ---- the settings file of an older app
 #
-# An older app came to its host before app-new: it has no record in APPS and no /var/www/<app>. Its one settings file is
-# /var/www/<app>-nonroot/shared/.env: code makes that path from the app's name, and no caller gives one. The file
-# counts only when a service file that only root writes names exactly it (older_units). Then env-add adds one Turnstile
-# secret to it, from the key that the owner saved for this app and this name, and app-check says how the file stands.
+# An older app came to its host before app-new: it has no record in APPS. A /var/www/<app> from before its -nonroot
+# folder can still be there, and nothing here opens it. Its one settings file is /var/www/<app>-nonroot/shared/.env:
+# code makes that path from the app's name, and no caller gives one. The file counts only when a service file that only
+# root writes names exactly it (older_units). Then env-add adds one Turnstile secret to it, from the key that the owner
+# saved for this app and this name, and app-check says how the file stands.
 #
 # The app's own user can own the file and its folder: it can put another file or a link under each name at any moment,
 # and a program of it can save the file. So root opens each folder with no link followed and works on the open file. It
@@ -6845,10 +6846,15 @@ def older_units(env):
 
 
 def older_app(app):
-    """(settings file, the units that name it) of an older app, or None. An app with a record or a /var/www/<app> is
-    none, and neither is one whose -nonroot folder is the folder of an app that app-new made."""
+    """(settings file, the units that name it) of an older app, or None. An app with a record is none, whatever the
+    record holds, and neither is one whose -nonroot folder is the folder of an app with a record. A /var/www/<app>
+    alone says nothing: an older app can have one from before its -nonroot folder. The user <app>-app, which app-new
+    makes first and takes back last, says that app-new made an app of this name, also when its record is missing."""
     n, env = app_names(app), f"{WWW}/{app}-nonroot/shared/.env"
-    if any(os.path.lexists(P(path)) for path in (n["settings"], n["tree"], app_names(f"{app}-nonroot")["settings"])):
+    if any(os.path.lexists(P(path)) for path in (n["settings"], app_names(f"{app}-nonroot")["settings"])):
+        return None
+    with contextlib.suppress(KeyError):
+        pwd.getpwnam(n["users"][0])
         return None
     units = older_units(env)
     return (env, units) if units else None
