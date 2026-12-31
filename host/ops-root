@@ -4175,21 +4175,46 @@ def look_named(path, many=False):
     return named + [p for p in found if not any(odd) or look_hideable(p)]
 
 
+def look_mount_table():
+    """(rows, remote) of this host's own table of mounts: (device, the folder of it that is shown, mount point) of each
+    mount, with "" for /, and the start of each path on a file server's mount (LOOK_NETWORK)."""
+    rows, kinds = [], {}
+    for line in read("/proc/self/mountinfo").splitlines():
+        parts = [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), part) for part in line.split(" ")]
+        if len(parts) > 4:
+            rows.append((parts[2], parts[3].rstrip("/"), parts[4].rstrip("/")))
+            kinds[rows[-1][2]] = line.partition(" - ")[2].split(" ")[0]
+    return rows, tuple(at + "/" for at, kind in kinds.items() if at and LOOK_NETWORK.fullmatch(kind))
+
+
+def look_home_paths(home, table):
+    """Each path of one account's home, without LOOK_NO_HOME: this one, its real path, and each place where the table
+    (look_mount_table) shows that folder: a second mount of it or of a folder above it, and what its own mount was made
+    from. No place on a file server's mount: one that does not answer would hold the look. The walk (look_names) hides
+    each such mount that it comes to whole, and enters none."""
+    rows, remote = table
+    real_home = look_realpath(home) or home
+    paths = [home, real_home]
+    if real_home not in LOOK_NO_HOME:
+        for device, shown, at in rows:
+            if (real_home + "/").startswith(at + "/"):
+                inner = shown + real_home[len(at):]         # the home's path on that device
+                paths += [there + inner[len(top):] or "/" for other, top, there in rows
+                          if other == device and (inner + "/").startswith(top + "/")]
+    return [p for p in dict.fromkeys(paths) if p not in LOOK_NO_HOME and
+            (p in (home, real_home) or not (p + "/").startswith(remote))]
+
+
 def look_homes():
     """The dot entries of the home of each account of this host: its keys, its histories and its tools' logins,
     plus canonical targets of dot symlinks so `~/.aws_creds -> /opt/shared/creds` hides `/opt/shared/creds`."""
-    paths, seen_homes = [], set()
+    paths, seen_homes, table = [], set(), look_mount_table()
     for line in read("/etc/passwd").splitlines():
         parts = line.split(":")
         raw_home = os.path.normpath(parts[5]) if len(parts) > 5 and parts[5].startswith("/") else None
         if not raw_home or raw_home in LOOK_NO_HOME:
             continue
-        candidates = [raw_home]
-        if os.path.islink(P(raw_home)):
-            real_home = look_realpath(raw_home)
-            if real_home and real_home not in LOOK_NO_HOME and real_home != raw_home:
-                candidates.append(real_home)
-        for home in candidates:
+        for home in look_home_paths(raw_home, table):
             if home in seen_homes:
                 continue
             seen_homes.add(home)
@@ -4539,15 +4564,10 @@ def look_deny(fuse_roots=()):
     with contextlib.suppress(FileExistsError):
         os.mkdir(P(DEPLOY_LOCKS), 0o700)
     docker, logs, containers = look_docker()
-    own_hidden = []
-    for p in hidden_paths():
-        if p not in ("/var/www", "/srv", "/opt", "/home"):
-            own_hidden.append(p)
-            target = look_realpath(p)
-            if target and target != p and look_hideable(target):
-                own_hidden.append(target)
-    fixed = [p for p in LOOK_KEYS if p not in ("/var/www", "/srv", "/opt", "/home")] + own_hidden
+    fixed = [p for p in set(LOOK_KEYS) | set(hidden_paths()) if p not in ("/var/www", "/srv", "/opt", "/home")]
     declared, units = look_units()
+    for listed in (fixed, declared):    # at its real path too, whichever folder above it is a link
+        listed += {real for real in map(look_realpath, listed) if real and look_hideable(real)} - set(listed)
     homes = look_homes()                # hidden here, so the walk does not read them: a tool's cache in a home
     #                                     holds 65,536 folders at one level
     seed_inodes = set()
@@ -4865,6 +4885,15 @@ def _fuse_unmount_dir(gate_dir):
     shutil.rmtree(gate_dir, ignore_errors=True)
 
 
+def look_folder_id(path):
+    """(st_dev, st_ino) of a folder of this host, the same on each path that leads to it, or None."""
+    try:
+        st = os.lstat(P(path))
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
+
+
 class LookFuse:
     """Minimal zero-dependency Linux /dev/fuse read-only projection layer (FUSE protocol 7.31) for look_box.
 
@@ -4889,13 +4918,14 @@ class LookFuse:
             log[:i] for log in self.docker_logs for i, c in enumerate(log) if c == "/" and i
         }
         self.mounts = look_mounts()
-        self.homes = set()
+        self.homes, table = set(), look_mount_table()
         for line in read("/etc/passwd").splitlines():
             parts = line.split(":")
             if len(parts) > 5 and parts[5].startswith("/"):
                 h = os.path.normpath(parts[5])
                 if h not in LOOK_NO_HOME:
-                    self.homes.add(h)
+                    self.homes.update(look_home_paths(h, table))
+        self.home_ids = {look_folder_id(h) for h in self.homes} - {look_folder_id(p) for p in LOOK_NO_HOME} - {None}
         self.roots = self.discover_roots()
         self.root_set = (
             set(self.roots)
@@ -5036,9 +5066,16 @@ class LookFuse:
                     return True
         return False
 
+    def _home_dot(self, path):
+        """A dot entry right in an account's home, known by its path or by its folder's identity."""
+        folder, name = os.path.split(path)
+        return name.startswith(".") and (folder in self.homes or look_folder_id(folder) in self.home_ids)
+
     def _dynamic_dir_hidden(self, folder):
         if folder == "/":
             return False
+        if self._home_dot(folder):
+            return True
         if self.mounts.get(folder, "") in LOOK_PSEUDO and folder not in LOOK_NOT_SKIPPED and self._inside(folder):
             return True                 # also where the walk searches no names (LOOK_UNSEARCHED)
         if self._in_skipped(folder):
@@ -5100,7 +5137,7 @@ class LookFuse:
             if target[i] == "/" and self._dynamic_dir_hidden(target[:i]):
                 return True
         folder, name = os.path.dirname(target), os.path.basename(target)
-        if folder in self.homes and name.startswith("."):
+        if self._home_dot(target):
             return True
         if not self._in_skipped(target):
             low = name.lower()
@@ -5164,7 +5201,7 @@ class LookFuse:
                 return "EMPTY_DIR", None
             return "EMPTY_FILE", None
         folder, name = os.path.dirname(path), os.path.basename(path)
-        if folder in self.homes and name.startswith("."):
+        if self._home_dot(path):
             if stat.S_ISLNK(st.st_mode):
                 target = look_realpath(path)
                 if target and target != path and look_hideable(target):

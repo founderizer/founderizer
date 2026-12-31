@@ -4694,15 +4694,16 @@ class Look(HostCase):
         self.assertIn("--setenv=LOOK_FUSE=1", fbox)
 
 
-    def fuse_wire(self, roots=None, mounts=None):
+    def fuse_wire(self, roots=None, mounts=None, walk=False):
         """A LookFuse on this test's host and its wire, one call each: a path's node (or the error, < 0), a folder's
-        names, a file's bytes. roots and mounts stand for this host's own top folders and its table of mounts."""
+        names, a file's bytes. roots and mounts stand for this host's own top folders and its table of mounts. walk:
+        with the list that a look makes of this host first."""
         with contextlib.ExitStack() as stack:
             if roots is not None:
                 stack.enter_context(patch.object(ROOT.LookFuse, "discover_roots",
                                                  classmethod(lambda cls: list(roots))))
             stack.enter_context(patch.object(ROOT, "look_mounts", lambda: dict(mounts or {"/": "ext4"})))
-            fuse = ROOT.LookFuse({"paths": [], "inodes": [], "docker": None, "logs": []})
+            fuse = ROOT.LookFuse(ROOT.look_deny() if walk else {"paths": [], "inodes": [], "docker": None, "logs": []})
         self.addCleanup(fuse.close)
 
         def call(op, nodeid, body=b""):
@@ -4774,6 +4775,120 @@ class Look(HostCase):
             for outside in ("/proc/kcore", "/srv/tool.elf"):
                 err, _ = call(14, fuse._node_for(outside), ROOT.FUSE_OPEN_IN.pack(os.O_RDONLY, 0))
                 self.assertEqual(err, -errno.ENOENT, outside)
+
+    def test_stricter_look_a(self):
+        self.tree({"/etc/passwd": "alice:x:1:1::/home/alice:/bin/bash\nbob:x:2:2::/srv/bob:/bin/bash\n",
+                   "/home/alice/notes.txt": "NOTES", "/data/bob/notes.txt": "NOTES"},
+                  links=(("/srv/bob", "../data/bob"), ("/srv/way", "../data/bob/.new.txt")))
+        fuse, _, _, _, content = self.fuse_wire(walk=True)
+        new, hidden = (".new.txt", ".new/session.txt", ".new/sub/deep.txt"), [b"", -errno.ENOENT, -errno.ENOENT]
+        for home in ("/data/bob", "/home/alice"):
+            self.tree({f"{home}/{name}": "NEW-SECRET" for name in new})
+            with self.subTest(home=home):
+                # the link first: a read marks the file itself
+                self.assertEqual(fuse._classify("/srv/way")[0], "EMPTY_FILE")
+                self.assertEqual([content(f"{home}/{name}") for name in new + ("notes.txt",)], hidden + [b"NOTES"])
+        os.rename(self.tmp + "/home/alice", self.tmp + "/home/before")      # another folder at the home's own path
+        self.tree({f"/home/alice/{name}": "NEW-SECRET" for name in new})
+        self.assertEqual([content(f"/home/alice/{name}") for name in new], hidden)
+
+    def test_stricter_look_b(self):
+        self.tree({"/etc/passwd": "alice:x:1:1::/srv/home/alice:/bin/bash\n",
+                   "/data/home/alice/.bash_history": "HISTORY-SECRET",
+                   "/data/home/alice/.config/tool/session.txt": "SESSION-SECRET",
+                   "/data/home/alice/notes.txt": "NOTES"},
+                  links=(("/srv/home", "../data/home"), ("/srv/way", "../data/home/alice/.bash_history")))
+        fuse, _, _, _, content = self.fuse_wire(walk=True)
+        self.assertEqual(fuse._classify("/srv/way")[0], "EMPTY_FILE")       # asked first: a read marks the file itself
+        home = "/data/home/alice"               # what the kernel asks for at either path: it walks a link itself
+        self.assertEqual([content(home + name) for name in ("/.bash_history", "/.config/tool/session.txt",
+                                                            "/notes.txt")], [b"", -errno.ENOENT, b"NOTES"])
+
+    def test_stricter_look_c(self):
+        self.tree({"/etc/passwd": "alice:x:1:1::/var/run/alice:/bin/bash\nbob:x:2:2::/srv/home/bob:/bin/bash\n",
+                   "/run/alice/.bash_history": "HISTORY-SECRET", "/usr/home/bob/.bash_history": "HISTORY-SECRET"},
+                  links=(("/var/run", "../run"), ("/srv/home", "../usr/home")))
+        roots = ["/etc", "/srv", "/var"]        # neither home really lies in a folder that the projection answers for
+        box = ROOT.look_box("u", dict(ROOT.look_deny(fuse_roots=roots), fuse={"mount": "/m", "roots": roots}))
+        for home in ("/run/alice", "/usr/home/bob"):
+            self.assertIn(f"InaccessiblePaths=-{home}/.bash_history", box)
+
+    def test_stricter_look_d(self):
+        self.tree({"/data/etcd/member.txt": "STORE-SECRET", "/data/notes.txt": "NOTES",
+                   "/data/units/a.service.d/b.conf": "[Service]\nEnvironment=TOKEN=UNIT-SECRET\n"},
+                  links=(("/var/lib/etcd", "../../data/etcd"), ("/etc/systemd/system", "../../data/units")))
+        content = self.fuse_wire(walk=True)[4]
+        self.assertEqual([content("/data/" + name) for name in ("etcd/member.txt", "units/a.service.d/b.conf",
+                                                                "notes.txt")], [-errno.ENOENT, b"", b"NOTES"])
+
+    def test_stricter_look_control(self):
+        """An account whose home is a folder of the system (LOOK_NO_HOME), or a link to one, hides nothing there."""
+        self.tree({"/etc/passwd": "x:x:3:3::/var:/bin/false\ny:x:4:4::/srv/y:/bin/false\n",
+                   "/var/.seen/a.txt": "SEEN"}, links=(("/srv/y", "../var"),))
+        _, _, _, _, content = self.fuse_wire(walk=True)
+        self.assertEqual(content("/var/.seen/a.txt"), b"SEEN")
+        self.tree({"/etc/passwd": "z:x:5:5::/srv/z:/bin/false\n", "/srv/z/a.txt": "SEEN"})
+        lstat = os.lstat                # a home that is a mount of the system's folder has that folder's identity
+        with patch.object(os, "lstat", lambda path: lstat(self.tmp + "/var" if path == self.tmp + "/srv/z" else path)):
+            _, _, _, _, content = self.fuse_wire(walk=True)
+        self.assertEqual(content("/var/.seen/a.txt"), b"SEEN")
+
+    def test_stricter_look_e(self):
+        row = "%d 21 %s %s %s rw,relatime shared:1 - %s /dev/x rw\n"
+        mounts = (("8:1", "/", "/", "ext4"), ("8:2", "/", "/home", "ext4"), ("8:1", "/", "/mnt/root", "ext4"),
+                  ("8:2", "/", "/run/schroot/mount/s1/home", "ext4"), ("8:2", "/alice", "/usr/chroot/a\\040b", "ext4"),
+                  ("8:1", "/usr/data/bob", "/srv/bob", "ext4"), ("8:3", "/", "/run/media/other", "ext4"),
+                  ("8:2", "/", "/mnt/share", "nfs4"), ("8:2", "/", "/mnt/share/under", "ext4"),
+                  ("8:2", "/", "/mnt/shared", "ext4"))
+        places = {      # and none on a file server's mount, none on another disk, none of a system folder
+            "/home/alice": {"/home/alice", "/mnt/root/home/alice", "/run/schroot/mount/s1/home/alice",
+                            "/usr/chroot/a b", "/mnt/shared/alice"},
+            "/srv/bob": {"/srv/bob", "/mnt/root/srv/bob", "/usr/data/bob", "/mnt/root/usr/data/bob"},
+            "/mnt/root": {"/mnt/root", "/mnt/root/mnt/root"}, "/srv/y": {"/srv/y"}}
+        dots = {place + "/.bash_history" for home in ("/home/alice", "/srv/bob") for place in places[home]}
+        self.tree({"/etc/passwd": "".join(f"x:x:1:1::{home}:/bin/bash\n" for home in places),
+                   "/proc/self/mountinfo": "".join(row % (n, *m) for n, m in enumerate(mounts, 30)),
+                   **dict.fromkeys(dots, "HISTORY-SECRET")}, links=(("/srv/y", "../var"),))
+        table = ROOT.look_mount_table()
+        self.assertEqual({home: set(ROOT.look_home_paths(home, table)) for home in places}, places)
+        deny = ROOT.look_deny()
+        self.assertLessEqual(dots, set(deny["paths"]))
+        self.assertIn("InaccessiblePaths=-/run/schroot/mount/s1/home/alice/.bash_history", ROOT.look_box("u", deny))
+
+    def test_stricter_look_f(self):
+        self.tree({"/etc/passwd": "alice:x:1:1::/srv/home/alice:/bin/bash\nbob:x:2:2::/srv/home/bob:/bin/bash\n",
+                   "/data/home/alice/notes.txt": "NOTES"}, links=(("/srv/home", "../data/home"),))
+        content = self.fuse_wire(walk=True)[4]
+        os.rename(self.tmp + "/data/home/alice", self.tmp + "/data/before")     # another folder in its place
+        for home in ("/data/home/alice", "/data/home/bob"):                     # and one made after the start
+            self.tree({home + "/.new.txt": "NEW-SECRET", home + "/.new/session.txt": "NEW-SECRET",
+                       home + "/notes.txt": "NOTES"})
+            self.assertEqual([content(home + name) for name in ("/.new.txt", "/.new/session.txt", "/notes.txt")],
+                             [b"", -errno.ENOENT, b"NOTES"], home)
+
+    def test_stricter_look_g(self):
+        """A fixed key folder that leads into the system's own folders: its own path only (look_hideable)."""
+        self.tree({"/usr/share/etcd/member.txt": "x"}, links=(("/var/lib/etcd", "../../usr/share/etcd"),))
+        paths = ROOT.look_deny()["paths"]
+        self.assertIn("/var/lib/etcd", paths)
+        self.assertNotIn("/usr/share/etcd", paths)
+
+    def test_stricter_look_h(self):
+        """An account whose home is a link that leads nowhere stops no look."""
+        self.tree({"/etc/passwd": "x:x:3:3::/srv/x:/bin/false\nalice:x:1:1::/home/alice:/bin/bash\n",
+                   "/home/alice/.bash_history": "HISTORY-SECRET"}, links=(("/srv/x", "x"),))
+        self.assertEqual(self.fuse_wire(walk=True)[4]("/home/alice/.bash_history"), b"")
+
+    def test_stricter_look_i(self):
+        """A folder on another disk with the number of an account's home is no home."""
+        self.tree({"/etc/passwd": "alice:x:1:1::/home/alice:/bin/bash\n", "/home/alice/notes.txt": "NOTES",
+                   "/data/other/.seen.txt": "SEEN"})
+        fuse, lstat = self.fuse_wire(walk=True)[0], os.lstat
+        home = lstat(self.tmp + "/home/alice")
+        for disk, known in ((home.st_dev, True), (home.st_dev + 1, False)):
+            other = os.stat_result((home.st_mode, home.st_ino, disk) + tuple(home)[3:])
+            with patch.object(os, "lstat", lambda path: other if path == self.tmp + "/data/other" else lstat(path)):
+                self.assertEqual(fuse._home_dot("/data/other/.seen.txt"), known)
 
     def test_look_fuse_hides_pseudo_mounts_inside_roots(self):
         """S1: a file system that is no file on a disk, mounted inside a root (a chroot's /proc, /sys and debugfs
@@ -5207,6 +5322,31 @@ echo end
         for good in ("ETC-README", "VAR-LOG-LINE", "JOURNAL-OK"):
             self.assertIn(good, out)
         self.assertEqual([line for line in out.splitlines() if not line.startswith("(")][-1], "end", out[-300:])
+
+    def test_9e_stricter_look(self):
+        """Only with /dev/fuse: SECURITY.md says what a server without it has."""
+        fuse_probe = ROOT.LookFuse.start(ROOT.look_deny())
+        if fuse_probe is None:
+            self.skipTest("this machine gives no /dev/fuse")
+        fuse_probe.close()
+        home = "/home/iiluser"
+        os.makedirs(home + "/.config/iil", exist_ok=True)
+        self.addCleanup(shutil.rmtree, home + "/.config/iil")
+        for path in (home + "/.iil_history", home + "/.config/iil/session.txt"):
+            with open(path, "w") as f:
+                f.write("SECOND-SECRET")
+        self.addCleanup(os.unlink, home + "/.iil_history")
+        for shown, at, second in ((home, "/srv/iil/second", "/srv/iil/second"),
+                                  ("/home", "/run/iil-second/home", "/run/iil-second/home/iiluser"),
+                                  (home, "/usr/iil-second", "/usr/iil-second")):
+            os.makedirs(at, exist_ok=True)
+            subprocess.run(["mount", "--bind", shown, at], check=True)
+            self.addCleanup(subprocess.run, ["umount", at], check=True)
+            with self.subTest(at=at):
+                out = self.look(f"cat {second}/.iil_history {second}/.config/iil/session.txt 2>&1; "
+                                f"cat {second}/notes.txt\n")
+                self.assertNotIn("SECOND-SECRET", out)
+                self.assertIn("HOME-NOTES", out)
 
     def test_9c_symlinks_hardlinks_read_scrubbing_and_50k_cold_start_hold_in_the_real_box(self):
         """R07 live acceptance checks: symlink targets (including `<dir_symlink>/..`), home dot-symlinks, hardlink

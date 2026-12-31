@@ -638,7 +638,10 @@ approves a look. The box is the boundary, so this section says what it stops and
   pages, such as `.php` or `.ts`, or of a unit),
   the dot entries of each account's home, the canonical target (`look_realpath`) of any symlink with such a secret
   name, unit reference or home dot-entry, and any sibling hard link sharing `(st_dev, st_ino)` with a hidden secret
-  file or fixed key file (`/etc/shadow`, `/etc/mysql/debian.cnf`). A hidden file is an empty file for the script.
+  file or fixed key file (`/etc/shadow`, `/etc/mysql/debian.cnf`). Each of them, and each fixed key folder, is
+  hidden at its real path too, whichever folder above it is a link; in the folders that the system's packages fill or
+  that the box runs from (most of `/usr`, `/etc/ssl/certs`), that holds for a home's dot entries only. A hidden file is
+  an empty file for the script.
   With `/dev/fuse` active, lookup and open check names, canonical targets and inodes on each call (`entry_valid=0`),
   so an atomic rename during a look keeps the new file hidden too. A form of the door
   that puts a file in its place waits until no look runs. So does a form that runs the agent's own command or
@@ -672,7 +675,9 @@ entries, Docker's folder, other processes' environments, the limits) on a real U
   folder that Python's own settings move elsewhere (`PYTHONPYCACHEPREFIX`), or a copy written there during the look.
 - **A hidden file that another program renames during a look without `/dev/fuse`:** where `/dev/fuse` is active,
   `entry_valid=0` re-evaluates the new inode and keeps it hidden; only in an unprivileged container where `/dev/fuse`
-  cannot mount can an unlocked mid-look `rename` replace an `InaccessiblePaths` bind mount until that look ends.
+  cannot mount can an unlocked mid-look `rename` replace an `InaccessiblePaths` bind mount until that look ends. A
+  server without `/dev/fuse` has no check at lookup or open: a look there hides only what its list held at its start.
+  The same is true everywhere for a folder that no projected folder holds.
 - **Data that is no key:** logs with customers' data, uploaded files, a mail queue.
 - **What a key is worth.** The agent's session has the network. A key that a look does read can be used from there:
   where an app's key is in a file that no rule hides, a look is worth that app's own rights.
