@@ -3572,9 +3572,9 @@ def t_read_output(agent, a):
     delivery's paths (outputs_allow), and the hub reads only a plain file there, never a link or a gitlink, and none
     past OUTPUTS_FILE_MAX.
 
-    Known limit: a task id names its folder for ever. After a restore of an older database, settle_task_numbers keeps
-    each new task's number above every folder on the ref, so no new task takes a lost task's folder; a lost task has no
-    row, so its folder is read by no session through this tool."""
+    Known limit: a task id names its folder for ever. After a restore of an older copy, settle_lost_numbers keeps each
+    new task's number above those of the lost tasks, so no new task takes a lost task's folder; a lost task has no row,
+    so its folder is read by no session through this tool."""
     if a.get("task") in (None, ""):
         raise ToolError("read_output needs task: the task that sent the files, for example task T-7, and path for one "
                         "file of its folder. Nothing was read.")

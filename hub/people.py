@@ -2938,7 +2938,8 @@ def conversation_refusal(agent, person=None, grants=PERSON_OWN):
 # removed person's number, and a task, an event, the history's cursor, a CM-<id> or the owner's N-<id> push that still
 # named it would reach another person. person_remove keeps the highest id that each table gave out in kv
 # row_floor:<table>. A task's number names its folder on the configuration ref, which outlives the records, so the
-# tasks' floor comes from there too (settle_task_numbers). The history's floor rises with each row that leaves it
+# tasks' floor comes from there too (settle_task_numbers), and after a restore from the tasks that the copy does not
+# hold (settle_lost_numbers). The history's floor rises with each row that leaves it
 # (history_drop_row), because its contentless index can keep a row's words after the row (15 November 2026). The
 # lessons' floor is kept by an agent's delete, which takes its lessons (remove_rows): the lesson search index
 # (memory_fts) keeps a lesson's words under its id, and the starts that showed a lesson (memory_shown) and the folds
@@ -3023,6 +3024,71 @@ def settle_task_numbers():
         if top >= unused_id("tasks"):
             DB.execute("INSERT INTO kv(k,v) VALUES('row_floor:tasks',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                        (str(top),))
+
+
+# What settle_lost_numbers takes for each day that a copy lacks: the tasks of the copy's busiest day, and at least so
+# many, for a fleet that was small then. So many days more, also for a copy of a moment ago. And its limit, for a copy
+# whose clock was wrong: the apps read an empty block for each 100 numbers that no task has (older_read).
+LOST_TASKS_A_DAY, LOST_TASKS_DAYS, LOST_TASKS_MAX = 500, 2, 100_000
+LOST_TASKS_SET = "lost_task_numbers"        # kv: the restore (restored_at) that it looked at last
+
+
+def settle_lost_numbers():
+    """At the first start after a restore: the next task's number is above those of the tasks that the lost hub made
+    after the copy. Such a number lives on outside the records: in the names of branches, in what agents wrote, and
+    in the folder outputs/T-<id>/ of its agent's checkout, whose files went to the hub with the result of the next
+    task that got the number. Since R15 no folder of a task is on the configuration ref, where settle_task_numbers
+    reads the highest one.
+
+    The records that a restore replaced hold the highest number (replaced_task_number). On a new server nothing
+    does, so it is guessed, and rather too high: from the copy's age and its busiest day. The copy is as old as its
+    newest log line; the lines of the last hour before the restore can be those of this start (build_schema).
+
+    Once for each restore, also one that an older release took. When the hub made tasks since, their numbers and the
+    floor say nothing of the copy: then the guess starts at the copy's own newest task, and a hub that is past it goes
+    on with its numbers. An error is logged, the start goes on, and the next one tries again."""
+    restored = kv_get("restored_at")
+    if not restored or kv_get(LOST_TASKS_SET) == restored:
+        return
+    try:
+        at = float(restored)
+        copy = read_rows("SELECT MAX(id) top, MAX(created) newest FROM tasks WHERE created<?", (at,))[0]
+        line = read_rows("SELECT ts FROM log WHERE ts<? ORDER BY id DESC LIMIT 1", (at - 3600,))
+        newest = max(copy["newest"] or 0, line[0]["ts"] if line else 0) or at
+        busy = read_rows("SELECT MAX(n) n FROM (SELECT COUNT(*) n FROM tasks WHERE created<? "
+                         "GROUP BY CAST(created/86400 AS INTEGER))", (at,))[0]["n"] or 0
+        lost = min(LOST_TASKS_MAX, int(((at - newest) / 86400 + LOST_TASKS_DAYS) * max(busy, LOST_TASKS_A_DAY)))
+        since = read_rows("SELECT 1 FROM tasks WHERE created>=? LIMIT 1", (at,))
+        floor = 0 if since else int(kv_get("row_floor:tasks") or 0)
+        top = max(max(copy["top"] or 0, floor) + lost, replaced_task_number())
+        with area("quiet"), transaction():
+            free = unused_id("tasks")
+            if top >= free:
+                DB.execute("INSERT INTO kv(k,v) VALUES('row_floor:tasks',?) ON CONFLICT(k) DO UPDATE SET "
+                           "v=excluded.v", (str(top),))
+                log_row("hub", f"after the restore the next new task is T-{top + 1}, and not T-{free}: the lost hub "
+                               f"can have given the numbers between them to tasks that the copy does not hold")
+            kv_set_rows(LOST_TASKS_SET, restored)
+    except Exception as e:      # a start step never stops the start (main)
+        print_fault()
+        with contextlib.suppress(sqlite3.Error):
+            log("hub", f"the numbers of the tasks that the restored copy does not hold were not kept free at this "
+                       f"start, and the next start tries again: {type(e).__name__}: {e}")
+
+
+def replaced_task_number():
+    """The highest number of a task in the records that restores put aside (take_restore), 0 with none: read as they
+    lie there (immutable), so that SQLite puts no file beside them. Each set of them counts, because the newest one is
+    beside an earlier one that no replacement writes over (numbered), and one that cannot be read counts as none."""
+    top = 0
+    for path in itertools.takewhile(os.path.exists, numbered(CFG["db_path"] + REPLACED_SUFFIX)):
+        with contextlib.suppress(sqlite3.Error, ValueError, TypeError):
+            with contextlib.closing(sqlite3.connect(f"file://{urllib.parse.quote(os.path.abspath(path))}"
+                                                    f"?mode=ro&immutable=1", uri=True)) as old:
+                top = max(top, int(old.execute("SELECT MAX(id) FROM tasks").fetchone()[0] or 0))
+                floor = old.execute("SELECT v FROM kv WHERE k='row_floor:tasks'").fetchone()
+                top = max(top, int(floor[0]) if floor else 0)
+    return top
 
 
 ATTACH_LOG_READ = "attachment_log_read"     # kv: the last log id that settle_attachment_numbers read

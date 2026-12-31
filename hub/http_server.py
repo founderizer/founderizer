@@ -3778,6 +3778,7 @@ def main():
         pass_held_releases()    # the rows from before the state `passed`, or from a run that this start ended
     error_reports_started(restored)     # W15: this start in the error report's health, and an early one after a fault
     settle_task_numbers()
+    settle_lost_numbers()           # after a restore: above the numbers of the tasks that the copy does not hold
     settle_attachment_numbers()     # a number that an older hub set free (the log), before the hub answers
     settle_handles_gone()       # a WhatsApp account that an older hub removed (the log), before anything is sent
     settle_refused_until()      # the newest call of now: the sweep of the refused calls of before reads up to it
