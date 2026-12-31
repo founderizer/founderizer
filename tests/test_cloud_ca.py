@@ -148,10 +148,10 @@ class System:
     """The system's shell for the root steps: it records each script, answers the reads that they make, and runs only
     the gate's own user's commands for real (the gate's probe, the hub's GET /health), as the user that runs the test.
     `active`: what `systemctl is-active` of the gate says, one answer for each read (the last one stays), and
-    `restarts` its NRestarts the same way; `hub`: the same for the hub's user service; `held`: (interface, address) of
-    this server; `route`: the interface of the way to the hub; `ssh`: what `systemctl is-enabled` says of each unit of
-    sshd and `passwd -S root` of root (its "root"). `hooks`: a part of a script -> a function that gets the script
-    before its answer."""
+    `restarts` its NRestarts the same way (`is-enabled` of the gate says enabled); `hub`: the same for the hub's user
+    service; `held`: (interface, address) of this server; `route`: the interface of the way to the hub; `ssh`: what
+    `systemctl is-enabled` says of each unit of sshd and `passwd -S root` of root (its "root"). `hooks`: a part of a
+    script -> a function that gets the script before its answer."""
 
     SSH_OFF = {"ssh.socket": "masked", "ssh.service": "masked", "sshd.service": "masked", "root": "L"}
 
@@ -187,7 +187,7 @@ class System:
         if "passwd -S root" in script:
             return 0, "".join(f"{name}={said}\n" for name, said in self.ssh.items()), ""
         if "systemctl show -p NRestarts" in script:
-            return 0, f"active={self.take(self.active)}\nrestarts={self.take(self.restarts)}\n", ""
+            return 0, f"active={self.take(self.active)}\nrestarts={self.take(self.restarts)}\nenabled=enabled\n", ""
         if script.startswith("systemctl is-active"):
             return 0, self.take(self.active) + "\n", ""
         if f"systemctl --user is-active {hubsetup.HUB_SERVICE}" in script:
@@ -199,6 +199,15 @@ class System:
 
     def ran(self, part):
         return [script for script in self.scripts if part in script]
+
+    # What hubsetup.cloud_gate_reading may run, word for word: three reads, which change nothing.
+    READING = ("echo active=$(systemctl is-active founderizer-cloud-gate.service 2>/dev/null)\n"
+               "echo restarts=$(systemctl show -p NRestarts --value founderizer-cloud-gate.service 2>/dev/null)\n"
+               "echo enabled=$(systemctl is-enabled founderizer-cloud-gate.service 2>/dev/null)\n")
+
+    def orders(self):
+        """Each script but the reading of the gate's service: one with a word more or less than READING is an order."""
+        return [script for script in self.scripts if script != self.READING]
 
 
 class CloudCase(unittest.TestCase):
@@ -689,11 +698,12 @@ class Maintenance(CloudCase):
         self.ca = self.path(hubsetup.CLOUD_WORKER_CA)
         self.gates = self.path(hubsetup.CLOUD_GATE_WORKER_CA)
 
-    def maintain(self, root_ids=ME):
+    def maintain(self, root_ids=ME, active=("active",)):
         """`cloud-gate-update` whole, as root's maintenance runs it, with this case's folder for `/`. Returns the lines
-        it said; `at_gate` is what the gate's step found at the worker CA's copy, and `system` what it ran."""
+        it said; `at_gate` is what the gate's step found at the worker CA's copy, and `system`, whose gate is `active`,
+        what it ran."""
         (self.kit / "cloud_gate.py").write_bytes(self.release)
-        self.system, self.at_gate, self.said[:] = System(), [], []
+        self.system, self.at_gate, self.said[:] = System(active=active), [], []
         gate, worker = hubsetup.maintain_cloud_gate, getattr(hubsetup, "maintain_cloud_worker_ca", None)
 
         def gate_step():
@@ -727,10 +737,10 @@ class Maintenance(CloudCase):
         self.assertEqual(self.mode(hubsetup.CLOUD_WORKER_CA), 0o700)
         made = self.files()
         self.assertEqual([one[1] for one in made.values()], [0o600, 0o644, 0o644])
-        self.assertEqual(self.system.scripts, [], "the gate is not touched")
+        self.assertEqual(self.system.orders(), [], "the gate is not touched")
         self.assertEqual(self.maintain(), [], "a second pass has nothing to say")
         self.assertEqual(self.files(), made)
-        self.assertEqual(self.system.scripts, [])
+        self.assertEqual(self.system.orders(), [])
         self.gates.unlink()
         self.assertEqual(self.maintain(), ["the worker CA: copied"])
         self.assertEqual(self.gates.read_bytes(), made[str(self.gates)][0])
@@ -753,7 +763,10 @@ class Maintenance(CloudCase):
 
     def test_another_worker_ca_leaves_the_gate_as_it_is_until_a_person_chose_one(self):
         """Bug (B-587): a backup of another hub, or an old one, puts a whole and valid worker CA back, and root's next
-        pass gives it to the gate. The line names the two ways out, and each of them ends the stop."""
+        pass gives it to the gate. The line names the two ways out, and each of them ends the stop.
+
+        The owner's gate takes nothing of the worker CA (its unit names the Hub CA alone), so this stop never keeps the
+        owner out: a gate that runs is read and no more, and one that is down starts with the files that it had."""
         self.maintain()
         mine = {path: path.read_bytes() for path in (self.ca / "worker-ca.key", self.ca / "worker-ca.crt")}
         copy, before = self.gates.read_bytes(), (self.program.read_bytes(), self.unit.read_bytes())
@@ -765,14 +778,21 @@ class Maintenance(CloudCase):
             for path, data in files.items():
                 path.write_bytes(data)
         put(theirs)
-        for _pass in range(2):
-            said = self.maintain()
-            self.assertEqual(len(said), 1, said)
-            for part in ("the worker CA is not ready", "back from a backup",
-                         f"remove {hubsetup.CLOUD_GATE_WORKER_CA}"):
-                self.assertIn(part, said[0])
-            self.assertEqual((self.gates.read_bytes(), self.at_gate, self.system.scripts), (copy, [copy], []))
-            self.assertEqual((self.program.read_bytes(), self.unit.read_bytes()), before)
+        self.assertNotIn(b"worker-ca", before[1])
+        read, start = System.READING, hubsetup.cloud_gate_fresh() + f"systemctl start {hubsetup.CLOUD_GATE_SERVICE}"
+        for active, line, scripts in (
+                (("active",), [], [read]),
+                (("inactive", "inactive", "active"),
+                 ["the cloud gate was down, and root's maintenance started it again"], [read, read, start, read]),
+                (("active",), [], [read])):
+            with self.subTest(active=active):
+                said = self.maintain(active=active)
+                self.assertEqual(said[1:], line)
+                for part in ("the worker CA is not ready", "back from a backup",
+                             f"remove {hubsetup.CLOUD_GATE_WORKER_CA}"):
+                    self.assertIn(part, said[0])
+                self.assertEqual((self.gates.read_bytes(), self.at_gate, self.system.scripts), (copy, [copy], scripts))
+                self.assertEqual((self.program.read_bytes(), self.unit.read_bytes()), before)
         put(mine)                                               # the first way: the gate's CA comes back
         self.assertEqual(self.maintain(), [])
         put(theirs)                                             # the second: the gate's copy goes
@@ -799,7 +819,7 @@ class Maintenance(CloudCase):
                 self.assertEqual(len(said), 1, said)
                 self.assertIn("the worker CA is not ready", said[0])
                 self.assertEqual((self.program.read_bytes(), self.unit.read_bytes()), before)
-                self.assertEqual((self.at_gate, self.system.scripts), ([None], []))
+                self.assertEqual((self.at_gate, self.system.orders()), ([None], []))
         self.ca.unlink()
         self.release += b"\n# the next release\n"
         with patch.object(hubsetup, "cloud_worker_ca", side_effect=RuntimeError("a fault of its own")):

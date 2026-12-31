@@ -6349,6 +6349,7 @@ CLOUD_LOCK_WAIT = 30                # seconds that root waits for revoked.txt's 
 CLOUD_SETUP_WAIT = 120              # seconds that the first boot tries the root steps' lock again (C2c-S2)
 CLOUD_SETUP_PAUSE = 2               # seconds between two of those tries
 CLOUD_SETTLE = 2                    # seconds before the gate's service is read after its start
+CLOUD_LOOKS = 4                     # readings of a gate that no step just started, CLOUD_SETTLE apart
 CLOUD_FILE_MOST = 65536             # bytes of a JSON file or a PEM file that these steps read
 CLOUD_CSR_MOST = 16384              # characters of one CSR (cloud_hub.CSR_MAX_BYTES)
 # first-boot.json's keys: cloud_control.render_first_boot_userdata's, which C3's userdata.ts writes byte for byte
@@ -7840,14 +7841,58 @@ def cloud_gate_fresh(service=CLOUD_GATE_SERVICE):
     return f"systemctl reset-failed {service} >/dev/null 2>&1 || true\n"
 
 
+def cloud_gate_reading(run, service=CLOUD_GATE_SERVICE):
+    """What systemd says of the gate's service: `active` (is-active), `restarts` (its own starts of it, NRestarts) and
+    `enabled` (is-enabled)."""
+    return kv(run(f"echo active=$(systemctl is-active {service} 2>/dev/null)\n"
+                  f"echo restarts=$(systemctl show -p NRestarts --value {service} 2>/dev/null)\n"
+                  f"echo enabled=$(systemctl is-enabled {service} 2>/dev/null)\n", timeout=30)[1])
+
+
 def cloud_gate_up(run, sleep=time.sleep, service=CLOUD_GATE_SERVICE):
     """True when the gate's service runs CLOUD_SETTLE seconds after its start, and systemd did not start it again in
     that time (N3): RestartSec is CLOUD_SETTLE as well, so a gate that ends at its start can read active on its second
     start, and only NRestarts, zeroed before the start (cloud_gate_fresh), tells it, as central_install reads it."""
     sleep(CLOUD_SETTLE)
-    said = kv(run(f"echo active=$(systemctl is-active {service} 2>/dev/null)\n"
-                  f"echo restarts=$(systemctl show -p NRestarts --value {service} 2>/dev/null)\n", timeout=30)[1])
+    said = cloud_gate_reading(run, service)
     return said.get("active") == "active" and said.get("restarts") == "0"
+
+
+def cloud_gate_started(service, run, sleep):
+    """The gate that is down is started again by root's maintenance (B-1773), for a pass that leaves its program and
+    its unit as they are: systemd itself starts it only after a failure (Restart=on-failure) and with the server.
+
+    A gate that is starting, or that systemd or the certificate's renewal is starting again, is left alone: only a
+    service that two readings in a row, CLOUD_SETTLE seconds apart, find down gets `start`, which does nothing to one
+    that runs, and it gets it once in a pass. One that systemd starts again and again (it ends at each start) is said,
+    and systemd stays the only one that starts it. One that somebody switched off (`systemctl disable`) stays off, and
+    where systemd gives no word, nothing is started.
+    It cures no bad program or unit on the disk: a gate that such a one ends is said in each pass.
+
+    Returns the line to say, or None when the gate runs."""
+    before, log = None, f"read `journalctl -u {service} -n 30` on this server"
+    for look in range(CLOUD_LOOKS):
+        if look:
+            sleep(CLOUD_SETTLE)
+        now = cloud_gate_reading(run, service)
+        word = now.get("active")
+        if word == "active" and (now.get("restarts") == "0" or now == before):
+            return None
+        if word in ("inactive", "failed") and now == before:
+            break
+        before = now
+    else:
+        if not word:
+            return (f"systemd gave no word on the cloud gate, so root's maintenance leaves it alone: read "
+                    f"`systemctl status {service}` on this server")
+        return (f"the cloud gate does not stay up: systemd is at it by itself ({word}, "
+                f"{now.get('restarts') or 'no'} starts of its own), so root's maintenance leaves it alone: {log}")
+    if now.get("enabled") not in ("enabled", "enabled-runtime"):
+        return f"the cloud gate is switched off on this server ({now.get('enabled') or 'not enabled'}) and stays down"
+    run(cloud_gate_fresh(service) + f"systemctl start {service}", timeout=120)
+    if cloud_gate_up(run, sleep, service):
+        return "the cloud gate was down, and root's maintenance started it again"
+    return f"the cloud gate was down, and it does not stay up after root's maintenance started it: {log}"
 
 
 def cloud_gate_unit(hostname, listen):
@@ -7866,8 +7911,9 @@ def maintain_cloud_gate(kit=ROOT_KIT, *, installed_dir=CLOUD_GATE_LIB, service=C
     that changes a flag of the gate changes the unit with it. When either differs from the installed one, the program
     is compiled and probed (cloud_gate_put), both are put in place, and the gate starts again and is read; a gate that
     does not stay up gets the program and the unit from before back, starts again with them and is read again. A
-    candidate that failed is kept by its digest (CLOUD_GATE_FAILED), so each later pass leaves the gate alone until
-    the next release, and never restarts it twice for the same program. Nothing on a machine with no cloud hub.
+    candidate that failed is kept by its digest (CLOUD_GATE_FAILED), so each later pass leaves the gate's program
+    alone until the next release, and never restarts it twice for the same program. A pass that leaves the
+    program as it is starts a gate that is down (cloud_gate_started). Nothing on a machine with no cloud hub.
 
     Returns the line to say, or None when there is nothing to say. run, owned, sleep and python are for the tests."""
     run, owned = run or _shell, owned or root_owned
@@ -7887,18 +7933,19 @@ def maintain_cloud_gate(kit=ROOT_KIT, *, installed_dir=CLOUD_GATE_LIB, service=C
     lib, unit_path = root + installed_dir, root + CLOUD_UNITS + "/" + service
     program_path = os.path.join(lib, "cloud_gate.py")
     before, unit_before = (_cloud_bytes(path, 4 << 20) for path in (program_path, unit_path))
+    down = ("the cloud gate", cloud_gate_started, service, run, sleep)
     if before == source and unit_before == unit:
-        return None
+        return harden_part(*down)
     candidate = hashlib.sha256(hashlib.sha256(source).digest() + hashlib.sha256(unit).digest()).hexdigest()
     if _cloud_bytes(root + CLOUD_GATE_FAILED, 128) == f"{candidate}\n".encode("ascii"):
-        return (f"the cloud gate keeps its program: this release's gate ({candidate[:12]}) did not run on this hub "
-                f"before")
+        return "; ".join(filter(None, (f"the cloud gate keeps its program: this release's gate ({candidate[:12]}) "
+                                       f"did not run on this hub before", harden_part(*down))))
     try:
         if before != source:
             cloud_gate_put(source, run=run, lib=lib, cert=root + CLOUD_SERVER_CERT, python=python)
     except Stop as e:
         cloud_put(root + CLOUD_GATE_FAILED, f"{candidate}\n", 0o644)
-        return f"the cloud gate keeps its program: {e}"
+        return "; ".join(filter(None, ("the cloud gate keeps its program: " + str(e).rstrip("."), harden_part(*down))))
     if unit_before != unit:
         cloud_put(unit_path, unit, 0o644)
     run(("systemctl daemon-reload\n" if unit_before != unit else "") + cloud_gate_fresh(service)
