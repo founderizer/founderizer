@@ -1641,6 +1641,11 @@ class Texts(unittest.TestCase):
         # after systemd-sysctl, so that a file of sysctl.d at boot does not take the step ports out of the reserved
         # ports after the step put them in (egress_reserve)
         self.assertIn("\nAfter=local-fs.target systemd-sysctl.service\n", rules)
+        # and before the network, the users' sessions and cron. It waits for nothing else: not for sysinit.target (a
+        # default dependency), which waits for the network where cloud-init runs before it (Ubuntu 24.04)
+        self.assertIn("\nDefaultDependencies=no\n", rules)
+        self.assertIn("\nBefore=network-pre.target shutdown.target systemd-user-sessions.service cron.service\n", rules)
+        self.assertEqual(rules.count("After="), 1)
         # one path unit for each file that the step reads: one unit's event of a file that is not there sets all of
         # its watches up again and loses their waiting events (proved under systemd 255, 17 November 2026)
         # ports.py's ports.json too: its hub's port is a port that no step line may name (egress_kept_ports)
@@ -1651,6 +1656,13 @@ class Texts(unittest.TestCase):
             self.assertEqual([x for x in text.splitlines() if x.startswith("PathChanged=")],
                              [f"PathChanged={watched}"], name)
             self.assertIn("\nUnit=fleet-egress-rules.service\n", text)
+        # each unit that starts the step comes before it by systemd's own order, so none of them waits for
+        # sysinit.target either: systemd left out a job of that circle at each boot, by chance the step or its timer
+        starters = {name: text for name, (text, _) in files.items() if "\nUnit=fleet-egress-rules.service\n" in text}
+        self.assertEqual(len(starters), 5)
+        for name, text in starters.items():
+            self.assertIn("\nDefaultDependencies=no\nBefore=shutdown.target\nConflicts=shutdown.target\n\n", text, name)
+            self.assertNotIn("After=", text, name)
         # nftables.service flushes every table at its start, its reload and its stop: the gate's comes back after each
         nft = files["/etc/systemd/system/nftables.service.d/founderizer-egress.conf"][0]
         for key in ("ExecStartPost", "ExecReload", "ExecStopPost"):
@@ -1762,6 +1774,11 @@ class Texts(unittest.TestCase):
                              ["tipc"] if tries else ["rxrpc"]):
             answer = vault.egress_rules(self.CONF, run=run, write=lambda *a: False, agents=[])
             self.assertTrue(answer["ok"])
+            # a new D-Bus policy: the bus loads it, and the step does not wait: at a boot the bus can wait for it
+            self.assertFalse(any("systemctl" in c for c in ran))
+            self.assertTrue(vault.egress_rules(self.CONF, run=run, write=lambda *a: True, agents=[])["dbus"])
+            self.assertEqual([c.split(" >")[0] for c in ran if "systemctl" in c],
+                             ["systemctl --no-block reload dbus.service"])
             self.assertIn("the module rxrpc is out", answer["closed"])
             # the step ports join the reserved ports that are there (egress_reserve)
             self.assertIn("the step ports 9500-9599 are reserved: no connection gets one as its own port",

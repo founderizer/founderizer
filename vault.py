@@ -12224,7 +12224,9 @@ def egress_rules_once(conf, run, write, agents, families, table_only, never):
         dbus = False
         unclosed.append(f"dbus: {EGRESS_DBUS} ({e.strerror or type(e).__name__})")
     if dbus:
-        run("systemctl reload dbus.service >/dev/null 2>&1 || true")
+        # with no wait for its end: at a boot the bus can come after this step. dbus.service waits for sysinit.target,
+        # that target for cloud-init where it runs (EGRESS_PATH_UNIT), that for the network, and that for this step
+        run("systemctl --no-block reload dbus.service >/dev/null 2>&1 || true")
     reserved, words = egress_reserve()
     if words:
         unclosed.append(words)
@@ -14356,8 +14358,17 @@ WantedBy=sysinit.target
 # for /etc/fleet-browser/ports, before the browsers' parts come), at each new file there sets every watch of the same
 # path unit up again, and loses the events that its other watches had waiting: under systemd 255 a new agent user and
 # a change of the group docker then started no step at all (17 November 2026).
+# These units and the timer below keep of systemd's default dependencies only the two for a shutdown. They come before
+# the rules' step, because they start it (systemd's own order), and the step comes before the network. By default they
+# would come after sysinit.target, which waits for the network where cloud-init runs before it (Ubuntu 24.04): a circle,
+# which systemd opens at each boot by leaving out a job of it, by chance the step itself, or its timer and these units.
+# On Ubuntu 26.04 cloud-init can ask for the network itself, while it runs: systemd sees no circle there, leaves out
+# nothing, and the start stands still with no network (30 December 2026).
 EGRESS_PATH_UNIT = """[Unit]
 Description=Founderizer's outgoing gate: the kernel rules again at each change of {watched}
+DefaultDependencies=no
+Before=shutdown.target
+Conflicts=shutdown.target
 
 [Path]
 PathChanged={watched}
@@ -14411,6 +14422,9 @@ exit 1
 # or `nft -f /etc/nftables.conf` by hand), and tries again a load that failed, or a set whose change no path unit saw.
 EGRESS_TIMER_UNIT = """[Unit]
 Description=Founderizer's outgoing gate: the kernel rules again every 5 minutes
+DefaultDependencies=no
+Before=shutdown.target
+Conflicts=shutdown.target
 
 [Timer]
 OnBootSec=5min
