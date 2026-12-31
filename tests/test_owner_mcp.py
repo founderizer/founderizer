@@ -69,7 +69,7 @@ def load_tests(loader, _tests, _pattern):
                                                     NoSecret, Shape, Table,
                                                     Parity, Connect, SecretGive, ShareStanding, ShareStandingNoWorker,
                                                     VaultReading, GoogleConnect,
-                                                    FolderGrant, Cloud, CompanyLogoFile, CopyWithAccessKey, ReleaseA,
+                                                    FolderGrant, Cloud, OwnFirewallRules, CompanyLogoFile, CopyWithAccessKey, ReleaseA,
                                                     RosterGeneration)
                               for name in cls.__dict__ if name.startswith("test_"))
 
@@ -1695,6 +1695,16 @@ class Install(unittest.TestCase):
         self.assertIn("servers", listed["inputSchema"]["required"])
         self.assertEqual(listed["inputSchema"]["properties"]["servers"]["enum"], [1, 2])
         self.assertIn("Never choose for them", listed["description"])
+
+    def test_the_install_says_what_its_firewall_does_with_the_servers_own_rules(self):
+        """A firewall that was on before the install keeps its own rules. Bug: install_hub's answer said that SSH comes
+        in over the private network only, also where one of those rules lets it in from the internet."""
+        done = self.client().call("install_hub", host="203.0.113.9", ssh_user="root", servers=1,
+                                  source="https://example.invalid/f.git", authkey_file=str(self.key))
+        self.assertIn("The install turns on the server's firewall: SSH then comes in over the fleet's private network, "
+                      "and from elsewhere only where the server's own firewall rules let it in. Where SSH no longer "
+                      f"reaches 203.0.113.9, install_log reads the log at {done['address']}, the server's address on "
+                      "that network.", done["next"])
 
     def test_it_gives_hub_sh_the_owners_name_for_the_manager(self):
         """**The manager's name is the owner's choice at a hub's first install.** The Mac app's first run asks for it on
@@ -4016,7 +4026,8 @@ exec /bin/cat "$FILES/install.log"
             words = {name: str(answer) if isinstance(answer, owner_mcp.Refused) else None
                      for name, answer in answers.items()}
             if not words["install"] or any(part not in words["install"] for part in (
-                    "did not start", server.ADDRESS, "this Mac", "Operation timed out", "tailscale ip -4")):
+                    "did not start", server.ADDRESS, "this Mac", "Operation timed out", "tailscale ip -4",
+                    "that network can be the only way in for SSH")):
                 issues.append(f"{user}: install_hub said {words['install'] or answers['install']['next']}")
             if server.read("fleet-install.log") is not None or server.key_file() is not None:
                 issues.append(f"{user}: install_hub started the install, or left the key file on the server")
@@ -12608,6 +12619,224 @@ class Cloud(unittest.TestCase):
                          ("check", "198.51.100.30"))
         self.assertFalse([1 for one in self.sent() if self.starts(one["argv"], self.CHANGES + self.DELETES,
                                                                    self.NAME)])
+
+
+class OwnFirewallRules(unittest.TestCase):
+    """**A firewall that was on before the install keeps its own rules**, so the check before the install reads whether
+    they let SSH in from the internet, and says so. `SERVER_CHECK` runs under this machine's own shells and awk, on a
+    folder that stands for a server; its `ufw` prints a listing in the form of ufw 0.36, and nothing of this machine's
+    firewall is read."""
+
+    SSH, SSH6, WEB = "22/tcp", "22/tcp (v6)", "80,443/tcp"
+    ANY, ANY6 = "Anywhere", "Anywhere (v6)"
+    OURS = [("Anywhere on tailscale0", "ALLOW IN", ANY, "fleet tailscale"),
+            ("Anywhere (v6) on tailscale0", "ALLOW IN", ANY6, "fleet tailscale")]
+
+    def setUp(self):
+        self.folder = pathlib.Path(tempfile.mkdtemp(prefix="fleet-firewall-"))
+        self.addCleanup(shutil.rmtree, str(self.folder), True)
+        for path in ("bin", "root/etc/ufw"):
+            (self.folder / path).mkdir(parents=True)
+        (self.folder / "root/etc/ufw/ufw.conf").write_text("ENABLED=yes\nLOGLEVEL=low\n")
+        # no test of this class asks the internet or this machine's own programs for more than their words
+        for name, body in (("curl", "exit 7"), ("wget", "exit 4"), ("tailscale", "exit 1"), ("cloud-init", "exit 1"),
+                           ("ss", "echo 'tcp   LISTEN 0 4096   0.0.0.0:22   0.0.0.0:*'"),
+                           # ufw speaks the language of LANGUAGE first, as each program with gettext does
+                           ("ufw", 'echo "$(id -u) $LC_ALL $*" >>"$ASKED"\n[ -z "$LANGUAGE" ] || exec echo Estado: '
+                                   'activo\ncat "$LISTING"\nexit "${UFW_EXIT:-0}"')):
+            self.program(name, body)
+
+    def program(self, name, body):
+        path = self.folder / "bin" / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    def listing(self, rules, default="deny"):
+        """`ufw status verbose` of these rules: (to, action, from) and maybe a comment."""
+        return (f"Status: active\nLogging: on (low)\nDefault: {default} (incoming), allow (outgoing), disabled (routed)\n"
+                "New profiles: skip\n\n"
+                f"{'To':<26} {'Action':<12}From\n{'--':<26} {'------':<12}----\n"
+                + "".join(f"{to:<26} {does:<12}{source:<26}{' # ' + more[0] if more else ''}\n"
+                          for to, does, source, *more in rules) + "\n")
+
+    def check(self, listing, login="root", port=22, shell=SHELLS[-1], on="active", **env):
+        """The script's answer about the rules, and what it asked ufw, as root or as a user with sudo. `port`: the port
+        of the server that this SSH session came in on, None where the session names none."""
+        asked = self.folder / "asked"
+        asked.write_text("")
+        (self.folder / "listing").write_text(listing)
+        uid = 0 if login == "root" else 1000
+        self.program("id", f'case "$1" in -u) echo "${{AS_ROOT:-{uid}}}" ;; -un) echo {login} ;; '
+                           f'-nG) echo "{login} sudo" ;; esac')
+        self.program("sudo", {"nopasswd": '[ "$1" = -n ] || exit 9\nshift\nAS_ROOT=0 exec "$@"'}.get(
+            login, "echo 'sudo: a password is required' >&2\nexit 1"))
+        env = {"PATH": f"{self.folder / 'bin'}:/usr/bin:/bin", "FOUNDERIZER_CHECK_ROOT": str(self.folder / "root"),
+               "ASKED": str(asked), "LISTING": str(self.folder / "listing"), **env}
+        if port:
+            env["SSH_CONNECTION"] = f"198.51.100.7 50122 203.0.113.9 {port}"
+        done = subprocess.run([shell, "-s"], input=owner_mcp.SERVER_CHECK, env=env, capture_output=True, text=True,
+                              timeout=60)
+        self.assertEqual((done.returncode, done.stdout.splitlines()[-1]), (0, "end=yes"), done.stderr)
+        self.assertIn(f"ufw={on}", done.stdout.splitlines())
+        return re.findall(r"^ufw_ssh=(.*)$", done.stdout, re.M), asked.read_text().splitlines()
+
+    def test_the_check_reads_whether_the_own_rules_let_ssh_in(self):
+        """Each form of a rule that decides about SSH, as ufw prints it, on a server that has the install's own rules
+        already and on one before its first install, whose listing may hold no "(v6)" at all. Bugs: the check knew that
+        the firewall is on, said nothing of its rules, and the line under it promised that SSH leaves the internet; and
+        a rule that closes SSH over IPv4 alone counted as closed where the default lets IPv6 in."""
+        SSH, SSH6, WEB, ANY, ANY6 = self.SSH, self.SSH6, self.WEB, self.ANY, self.ANY6
+        for name, want, rules, more in (
+                ("the profile OpenSSH", "open", [("22/tcp (OpenSSH)", "ALLOW IN", ANY)], {}),
+                ("port 22 of both protocols", "open", [("22", "ALLOW IN", ANY)], {}),
+                ("a limit", "open", [(SSH, "LIMIT IN", ANY)], {}),
+                ("IPv6 only", "open", [(SSH6, "ALLOW IN", ANY6)], {}),
+                ("the profile over IPv6 only", "open", [("22/tcp (OpenSSH (v6))", "ALLOW IN", ANY6)], {}),
+                ("a list", "open", [("22,80/tcp", "ALLOW IN", ANY)], {}),
+                ("a range", "open", [("20:30/tcp", "ALLOW IN", ANY)], {}),
+                ("every port", "open", [("Anywhere", "ALLOW IN", ANY)], {}),
+                ("a rule that writes a log", "open", [(SSH, "ALLOW IN", ANY + "                   (log)")], {}),
+                ("a default that allows", "open", [], {"default": "allow"}),
+                ("a default that allows, closed over IPv4 only", "open", [(SSH, "DENY IN", ANY)],
+                 {"default": "allow", "first": "unknown"}),
+                ("closed over IPv4, open over IPv6", "open", [(SSH, "DENY IN", ANY), (SSH6, "ALLOW IN", ANY6)], {}),
+                ("the port of this session", "open", [("2222/tcp", "ALLOW IN", ANY)], {"port": 2222}),
+                ("a comment that names another rule", "open", [(SSH, "ALLOW IN", ANY, "x DENY IN 203.0.113.4")], {}),
+                ("a profile whose name holds the words of a rule", "open",
+                 [("22/tcp (My DENY IN App)", "ALLOW IN", ANY)], {}),
+                ("closed for some source ports first", "open",
+                 [("22/tcp", "DENY IN", "1:1023/tcp"), ("Anywhere", "DENY IN", "25"), (SSH, "ALLOW IN", ANY)], {}),
+                ("from one source port of TCP", "open", [("Anywhere", "ALLOW IN", "53/tcp")], {}),
+                ("a source range as wide as the internet", "open", [(SSH, "ALLOW IN", "2000::/3")], {}),
+                ("such a range with a protocol behind it", "open", [(ANY6, "ALLOW IN", "2000::/3/tcp")], {}),
+                ("half the internet with a protocol behind it", "open", [("Anywhere", "ALLOW IN", "0.0.0.0/1/tcp")], {}),
+                ("an IPv6 address with every bit free", "open", [(SSH, "ALLOW IN", "fe80::1/0")], {}),
+                ("a mask with holes", "open", [(SSH, "ALLOW IN", "0.0.0.0/0.0.0.1")], {}),
+                ("every source with a zero too many", "open", [(SSH, "ALLOW IN", "0.0.0.0/00")], {}),
+                ("a wide range with a zero before its size", "open", [(SSH6, "ALLOW IN", "2000::/03")], {}),
+                ("closed over IPv4 by a profile with the name v6, open over IPv6", "open",
+                 [("22/tcp (v6)", "DENY IN", ANY), (SSH6, "ALLOW IN", ANY6)], {}),
+                ("closed for half the internet first", "open", [("22", "DENY IN", "0.0.0.0/1"), (SSH, "ALLOW IN", ANY)],
+                 {}),
+                ("no rule but ours", "closed", [], {}),
+                ("another port", "closed", [(WEB, "ALLOW IN", ANY)], {}),
+                ("port 22 of UDP", "closed", [("22/udp", "ALLOW IN", ANY)], {}),
+                ("one source address", "closed", [(SSH, "ALLOW IN", "203.0.113.4")], {}),
+                ("one source range", "closed", [("Anywhere", "ALLOW IN", "203.0.113.0/24")], {}),
+                ("private and Tailscale's ranges", "closed",
+                 [(SSH, "ALLOW IN", one) for one in ("10.0.0.0/8", "100.64.0.0/10", "fc00::/7")], {}),
+                ("half the internet over UDP", "closed", [("Anywhere", "ALLOW IN", "0.0.0.0/1/udp")], {}),
+                ("one address with a protocol behind it", "closed", [("Anywhere", "ALLOW IN", "203.0.113.4/tcp")], {}),
+                ("closed over IPv4 by a profile with the name v6, open there later", "closed",
+                 [("22/tcp (v6)", "DENY IN", ANY), (SSH, "ALLOW IN", ANY)], {}),
+                ("from one source port of UDP", "closed", [("Anywhere", "ALLOW IN", "53/udp")], {}),
+                ("a rule that closes it first", "closed", [(SSH, "DENY IN", ANY), ("Anywhere", "ALLOW IN", ANY)], {}),
+                ("a refusal first", "closed", [(SSH, "REJECT IN", ANY), (SSH, "ALLOW IN", ANY)], {}),
+                ("port 22 where SSH is on 2222", "closed", [(SSH, "ALLOW IN", ANY)], {"port": 2222}),
+                ("a default that allows, closed over both", "closed",
+                 [(SSH, "DENY IN", ANY), (SSH6, "DENY IN", ANY6)], {"default": "allow"}),
+                ("an older install's own rule, which the install removes", "closed",
+                 [(SSH, "ALLOW IN", ANY, "fleet ssh"), (SSH6, "ALLOW IN", ANY6, "fleet ssh")], {}),
+                ("a rule on loopback", "closed", [("Anywhere on lo", "ALLOW IN", ANY)], {}),
+                ("SSH out and through this server", "closed",
+                 [(SSH, "ALLOW OUT", ANY), ("22 on eth1", "ALLOW FWD", "Anywhere on eth0")], {}),
+                ("one network card", "unknown", [("22/tcp on eth0", "ALLOW IN", ANY)], {}),
+                ("one address of the server", "unknown", [("203.0.113.9 22/tcp", "ALLOW IN", ANY)], {})):
+            for ours, says in ((self.OURS, want), ([], more.get("first", want))):
+                with self.subTest(name, first_install=not ours):
+                    text = self.listing(ours + rules, more.get("default", "deny"))
+                    self.assertEqual(self.check(text, port=more.get("port", 22)),
+                                     ([says], ["0 C.UTF-8 status verbose"]))
+
+    def test_rules_that_nobody_could_read_are_no_closed_door(self):
+        """A user whose sudo asks for a password, a ufw that fails, also after a whole listing, an answer that is no
+        listing, and a session that does not name the port of SSH: the check says that it does not know. Bugs: silence
+        reads as "closed", and the line under it promises too much; a ufw that ended with an error counted; and port 22
+        stood for a port that nobody named."""
+        text = self.listing(self.OURS + [(self.SSH, "ALLOW IN", self.ANY)])
+        for shell in SHELLS:
+            with self.subTest(shell):
+                self.assertEqual(self.check(text, "nopasswd", shell=shell),
+                                 (["open"], ["0 C.UTF-8 status verbose"]))       # sudo -n, and only to read
+                self.assertEqual(self.check(text, "deploy", shell=shell), (["unknown"], []))
+        for bad in ("", "Status: inactive\n", "ERROR: problem running iptables\n",
+                    self.listing(self.OURS).replace("Default: deny (incoming)", "Default: other (incoming)")):
+            with self.subTest(bad[:20]):
+                self.assertEqual(self.check(bad, UFW_EXIT="1")[0], ["unknown"])
+        for shell in SHELLS:
+            with self.subTest(shell):
+                for login in ("root", "nopasswd"):
+                    self.assertEqual(self.check(text, login, shell=shell, UFW_EXIT="1")[0], ["unknown"])
+                self.assertEqual(self.check(self.listing(self.OURS), shell=shell, UFW_EXIT="1")[0], ["unknown"])
+                self.assertEqual(self.check(self.listing(self.OURS), shell=shell, port=None)[0], ["unknown"])
+
+    def test_the_check_reads_the_rules_whatever_language_the_login_asks_for(self):
+        """Bug: LANGUAGE wins over LC_ALL, so a login with a language of its own got a listing in that language, and
+        the check did not know what it read."""
+        text = self.listing(self.OURS + [(self.SSH, "ALLOW IN", self.ANY)])
+        for login in ("root", "nopasswd"):
+            self.assertEqual(self.check(text, login, LANGUAGE="es:en"), (["open"], ["0 C.UTF-8 status verbose"]))
+
+    def test_each_spelling_that_turns_ufw_on_counts_as_on(self):
+        """ufw drops quotes and case of ENABLED. Bug: "yes" in quotes read as a firewall that is off, so the check asked
+        nothing of its rules and promised that SSH leaves the internet."""
+        text = self.listing(self.OURS + [(self.SSH, "ALLOW IN", self.ANY)])
+        for shell in SHELLS:
+            for spelling in ('"yes"', "'yes'", "YES", "yes"):
+                with self.subTest(shell, spelling=spelling):
+                    (self.folder / "root/etc/ufw/ufw.conf").write_text(f"# ENABLED=no\nENABLED={spelling}\n")
+                    self.assertEqual(self.check(text, shell=shell)[0], ["open"])
+            for spelling in ('"no"', "no", ""):
+                with self.subTest(shell, spelling=spelling):
+                    (self.folder / "root/etc/ufw/ufw.conf").write_text(f"# ENABLED=yes\nENABLED={spelling}\n")
+                    self.assertEqual(self.check(text, shell=shell, on="inactive"), ([], []))
+
+    def test_the_line_of_what_changes_says_when_the_own_rules_let_ssh_in(self):
+        """SSH comes in "over the fleet's private network only" on a server whose firewall the join turns on, and
+        nowhere else; and the sentence about the login is the same for every server. Bugs: that promise for a server
+        whose own rules let SSH in, from everywhere or from an address that they name, and "SSH takes keys only" with
+        no condition, although `hubsetup.harden_ssh` can leave password login on, whatever the firewall says."""
+        def says(*lines, existing=False):
+            text = Cloud.READING.replace("ufw=inactive\n", "".join(one + "\n" for one in lines))
+            return owner_mcp.check_changes(owner_mcp.server_reading(text), existing)
+        ports = " Ports 80 and 443 stay open as they are."
+        ways = " with it: EC2 Instance Connect, Azure Bastion, gcloud compute ssh."
+        # The three ways in which `hubsetup.harden_ssh` leaves the login as it is: "as it is now", because it can take
+        # keys only already.
+        keys = (" SSH takes keys only, unless no account here has an SSH key, the join runs over a password login, or "
+                "this server's own SSH settings prevent it: then password login stays as it is now.")
+        only = "After the join, SSH reaches this server over the fleet's private network only." + keys + ports
+        opens = ("After the join, SSH reaches this server over the fleet's private network. This server's own firewall "
+                 "rules stay, and they let SSH in from the internet too." + keys + ports)
+        maybe = opens.replace("they let SSH in", "they may let SSH in")
+        named = ("After the join, SSH reaches this server over the fleet's private network. This server's own firewall "
+                 "rules stay: from the internet, they let SSH in only from the addresses that they name, if they name "
+                 "any." + keys + ports)
+        stops = " Each way into this server that needs SSH from outside stops" + ways
+        for lines, want, more in ((["ufw=absent"], only, stops), (["ufw=inactive"], only, stops),
+                                  (["ufw=inactive", "ufw_ssh=open"], only, stops),
+                                  (["ufw=active", "ufw_ssh=closed"], named, stops.replace("stops", "can stop")),
+                                  (["ufw=active", "ufw_ssh=open"], opens, ""),
+                                  (["ufw=active", "ufw_ssh=unknown"], maybe, stops.replace("stops", "can stop")),
+                                  (["ufw=active", "ufw_ssh=else"], maybe, stops.replace("stops", "can stop")),
+                                  (["ufw=active"], maybe, stops.replace("stops", "can stop"))):
+            with self.subTest(lines):
+                self.assertEqual(says(*lines), want)
+                self.assertEqual(says(*lines, existing=True), want + more)
+        # What the script itself answers: with a rule for one named address, and with no rule for SSH at all
+        for rules in ([(self.SSH, "ALLOW IN", "203.0.113.4")], []):
+            with self.subTest(rules):
+                [ssh], _asked = self.check(self.listing(self.OURS + rules))
+                self.assertEqual(says("ufw=active", f"ufw_ssh={ssh}", existing=True),
+                                 named + stops.replace("stops", "can stop"))
+
+    def test_the_words_after_a_lost_connection_do_not_promise_a_closed_ssh(self):
+        """What install_hub and install_log say where SSH gets no connection holds for a server whose own rules let SSH
+        in from the internet too. Bug: "SSH comes in over the fleet's private network only"."""
+        said = {"exit": 255, "out": "", "error": "ssh: connect to host 203.0.113.9 port 22: Connection refused"}
+        words = str(owner_mcp.ssh_failed("203.0.113.9", "root", said, ""))
+        self.assertIn("If an install turned on the firewall of 203.0.113.9, the fleet's private network can be the "
+                      "only way in for SSH, and this server knows no address of 203.0.113.9 there.", words)
 
 
 class ReleaseA(unittest.TestCase):

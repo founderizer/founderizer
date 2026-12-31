@@ -213,7 +213,8 @@ and `use_hub` only, so with this Mac's Tailscale off later, an owner call to the
 the owner key, can reach a host of the local or the carrier's network over http (the Vault area's
 read of 28 November 2026).
 
-The install's firewall lets SSH in over the fleet's private network only. So `install_hub` puts the
+The install's firewall lets SSH in over the fleet's private network, and from elsewhere only where
+rules that the server had before let it in. So `install_hub` puts the
 server on that network itself, before the install starts, and keeps the public keys of the server's
 SSH, and the port of its SSH, in `~/.founderizer/known_hosts`, for its address on that network. It
 reads them over the owner's own SSH to the address that the owner gave. The owner's own
@@ -2493,9 +2494,13 @@ hub; the join is the owner's.
   that its first SSH was shown, in a new file of its own with no other known_hosts, so no old line
   and no pattern line of the owner's own known_hosts counts); the join
   (`add_machine`, or `install_hub` for a hub; or the app's Add server, VPS, Other VPS); `close_ssh`.
-  After the join, the server's own firewall lets SSH in over the fleet's private network only. The
-  Tailscale key never goes to the cloud: it travels as today, in `add_machine`'s `authkey_file`, and
-  only to a server whose keys a `check` by `name` kept.
+  After the join, the server's own firewall lets SSH in over the fleet's private network, and from
+  elsewhere only where rules that it had before let it in: `check` reads them (`ufw status verbose`,
+  as root or with a sudo that asks for no password) and says whether they do, and where it cannot
+  read them it says that they may. Its words also say when password login stays as it is after the
+  join (the cases of `hubsetup.harden_ssh`). The Tailscale
+  key never goes to the cloud: it travels as today, in `add_machine`'s `authkey_file`, and only to a
+  server whose keys a `check` by `name` kept.
 - **The one public key is this computer's own**: `ssh_public_key_file` passes only when its key is a
   key that the SSH agent holds (`ssh-add -L`) or the public half of a private key file of `~/.ssh`
   (`ssh-keygen -y -P ''`), in both programs, before any program of the cloud runs. ssh-keygen and
