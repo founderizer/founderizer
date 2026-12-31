@@ -138,6 +138,7 @@ def load_tests(loader, _tests, _pattern):
                                                     HubLine, HubRights, HubStart, GitHubFacts, SyncRuns, CommitChecks, PruneParts, Prunes, Vault, AuditReplay, AWSRole,
                                                     OwnerYes, CallHash, ScriptsAndRuns, FullAccess, Routes, MadeDeletes,
                                                     HostPath, AppSettingsPath, ScriptPath, HostUpdates, KeyCardAccount,
+                                                    ReviewPosterKeyPath, ReviewPosterKeyFindings,
                                                     WorkKeys, RunFiles,
                                                     Workflows, RunnerNew, Probe, CallerGone, Rendered, RenderPath,
                                                     GeneratedFiles, GeneratedPath, OwnerFiles, OwnerPath,
@@ -147,7 +148,7 @@ def load_tests(loader, _tests, _pattern):
                                                     ErrorLines, YamlTags, RenderBoxUnit, RenderBoxLive, FolderWrites,
                                                     GitHubTree, WorkflowForm, WorkflowFormRun, Sources,
                                                     RetiredFiles, PowerOffOn, KustomizeFolders)
-                              for name in cls.__dict__ if name.startswith("test_"))
+                              for name in cls.__dict__ if name.startswith("test_") and cls.__dict__[name] is not None)
 
 
 class ThisFile(unittest.TestCase):
@@ -7694,6 +7695,369 @@ class ScriptPath(Signed, HostPath):
         self.assertEqual([r["op"] for r in self.requests()], ["run", "timer"])
         self.assertEqual(self.call(ONE, "web-1", "run", content=SCRIPT)["kind"], "refused")
         self.assertEqual(len(self.services), 1)
+
+
+class ReviewPosterKeyPath(HostPath):
+    """The one fixed form that gives the review poster its App key (plan T-12848, D4): `review-poster-key
+    app:<app>:<NAME> <App id>`, on the hub's server only, which is rule-only. The door sends the key that the owner
+    saved under that name on the host's stdin, ops-root runs root's own `hubsetup.py review-poster on --key-stdin
+    --app-id <id>` with it and nothing else, and only that command's last JSON line comes back. Here the host is this
+    test's folder, in rule-only mode, and hubsetup.py is a stand-in that writes down what it was given."""
+    NAME = "app:review-poster:GITHUB_APP_KEY"
+    BODY = [base64.b64encode(bytes(range(n, n + 48))).decode() for n in (0, 48, 96)]
+    PEM = "-----BEGIN RSA PRIVATE KEY-----\n" + "\n".join(BODY) + "\n-----END RSA PRIVATE KEY-----\n"
+    DONE = {"ok": True, "state": "made", "key": True, "service": "on", "why": "", "fingerprint": "SHA256:abc+/=",
+            "hub": "restart the hub"}
+    KIT = "/usr/local/lib/founderizer-kit"
+    STAND_IN = ("import json, os, sys, time\n"
+                "here = os.path.dirname(os.path.abspath(__file__))\n"
+                "key = sys.stdin.buffer.read().decode()\n"
+                "with open(os.path.join(here, 'seen.json'), 'w') as f:\n"
+                "    json.dump({'argv': sys.argv[1:], 'key': key}, f)\n"
+                "with open(os.path.join(here, 'plan.json')) as f:\n"
+                "    plan = json.load(f)\n"
+                "time.sleep(plan.get('sleep', 0))\n"
+                "sys.stdout.write(plan['out'].replace('<KEY>', key))\n"
+                "sys.stdout.flush()\n"
+                "sys.stderr.write(plan.get('err', '').replace('<KEY>', key))\n"
+                "sys.exit(plan.get('status', 0))\n")
+    names, hold = AppSettingsPath.names, AppSettingsPath.hold       # the door's file and its held values, as there
+    test_a_file_install_reaches_ops_root_with_the_sha256_of_its_bytes = None        # HostPath's own, on a fix host
+
+    def setUp(self):
+        super().setUp()
+        self.sent = []
+        sshd = self.sshd
+        patcher = patch.object(door, "run_program", lambda argv, stdin, env, timeout=600, limit=None: (
+            self.sent.append(stdin), sshd(argv, stdin, env, timeout))[1])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        data = json.loads(json.dumps(door.read_json(door.ACCESS_FILE, {})))
+        data["hosts"]["hub-1"] = {"address": HUB, "host_key": KEY, "business": "one", "mode": "rule-only",
+                                  "kind": "fleet"}
+        data["agents"]["ops-one"]["servers"]["hub-1"] = "fix"
+        self.write_access(data)
+        self.names({self.NAME: ref(60)})
+        self.hold(ref(60), "pem:" + base64.b64encode(self.PEM.encode()).decode())
+        with open(self.host + door_targets.OPS_ROOT.MODE_FILE, "w") as f:
+            f.write("rule-only\n")
+        os.makedirs(self.host + self.KIT)
+        with open(self.host + self.KIT + "/hubsetup.py", "w") as f:
+            f.write(self.STAND_IN)
+        self.plan(out="read the parts\nwrote the key\n" + json.dumps(self.DONE) + "\n")
+        self.ran = []
+        real, programs = door_targets.OPS_ROOT.review_spawn, subprocess.run
+
+        def spawn(argv, key, timeout):
+            """ops-root's own start of the command, with this test's python3 in the place of the host's, and with the
+            real subprocess.run where the rig has its sudo: the rest is as the form gave it."""
+            self.ran.append((list(argv), key, timeout))
+            self.assertEqual(argv[0], "/usr/bin/python3")
+            with patch.object(subprocess, "run", programs):
+                return real([sys.executable] + list(argv[1:]), key, timeout)
+        patcher = patch.object(door_targets.OPS_ROOT, "review_spawn", spawn)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def plan(self, **plan):
+        with open(self.host + self.KIT + "/plan.json", "w") as f:
+            json.dump(plan, f)
+
+    def seen(self):
+        return json.loads(slurp(self.host + self.KIT + "/seen.json", "r"))
+
+    def key(self, *args, target="hub-1", content=None):
+        return self.call(ONE, target, "review-poster-key", *(args or (self.NAME, "4242")), content=content)
+
+    def no_key_in(self, *answers):
+        """Neither an answer nor the door's record nor a command's line holds a line of the key, or its base64."""
+        said = json.dumps(answers) + slurp(self.root + door.RECORD_FILE, "r") + json.dumps(self.commands) + \
+            "".join(base64.b64decode(argv[-1]).decode() for argv in self.commands) + \
+            json.dumps([argv for argv, _stdin, _timeout in self.ran])
+        for part in self.BODY + ["PRIVATE KEY", base64.b64encode(self.PEM.encode()).decode()]:
+            self.assertNotIn(part, said)
+
+    def test_the_key_goes_on_stdin_to_the_one_command_and_only_its_json_line_comes_back(self):
+        for held in ("pem:" + base64.b64encode(self.PEM.encode()).decode(), self.PEM, self.PEM.strip(),
+                     self.PEM.replace("\n", "\r\n"), self.PEM.strip().replace("\n", " "),
+                     self.PEM.replace("\n", "\n\n", 1), "pem:" + base64.b64encode(
+                         self.PEM.replace("\n", "\r\n").encode()).decode()):
+            with self.subTest(held=held[:40]):
+                self.ran.clear()
+                self.hold(ref(60), held)
+                got = self.key()
+                self.assertEqual((got["ok"], got["kind"]), (True, "rule"), got)
+                self.assertEqual(json.loads(got["out"]), self.DONE)
+                self.assertEqual(got["out"].count("\n"), 1)                 # no line of progress
+                self.assertEqual(self.sent[-1], self.PEM.encode())
+                self.assertEqual(self.seen(), {"argv": ["review-poster", "on", "--key-stdin", "--app-id", "4242"],
+                                               "key": self.PEM})
+                self.assertEqual(self.ran, [(["/usr/bin/python3", self.host + self.KIT + "/hubsetup.py",
+                                              "review-poster", "on", "--key-stdin", "--app-id", "4242"],
+                                             self.PEM.encode(), door_targets.OPS_ROOT.REVIEW_WAIT)])
+                self.assertEqual(json.loads(base64.b64decode(self.commands[-1][-1])),
+                                 {"v": 1, "op": "review-poster-key", "args": [self.NAME, "4242"]})
+                self.no_key_in(got)
+        self.assertLessEqual(door_targets.OPS_ROOT.REVIEW_WAIT, 600)
+
+    def test_the_real_program_is_root_s_own_kit_and_no_other_path(self):
+        with patch.object(door_targets.OPS_ROOT, "ROOT", ""):
+            self.assertEqual(door_targets.OPS_ROOT.P(door_targets.OPS_ROOT.REVIEW_KIT),
+                             "/usr/local/lib/founderizer-kit/hubsetup.py")
+        form = door_targets.OPS_ROOT.FORMS["review-poster-key"]
+        self.assertEqual((form["kind"], form["write"], form["window"], form["reboot"]), ("rule", True, None, False))
+        self.assertNotIn("review-poster-key", door_targets.OPS_ROOT.PLAN_WRITES)
+
+    def test_anything_but_a_key_s_name_and_digits_is_refused_before_a_key_is_opened(self):
+        for args in ((self.NAME,), ("4242",), (self.NAME, "4242", "x"), (self.NAME, "4242", "--hub-user=root"),
+                     ("/etc/key.pem", "4242"), ("../key.pem", "4242"), (ref(60), "4242"), ("--key-stdin", "4242"),
+                     (self.NAME + " x", "4242"), (self.NAME.upper(), "4242"), ("hetzner:one", "4242"),
+                     (self.NAME, "--app-id=42"), (self.NAME, "42a"), (self.NAME, "0"), (self.NAME, "042"),
+                     (self.NAME, "-1"), (self.NAME, " 42"), (self.NAME, "42 "), (self.NAME, "4.2"),
+                     (self.NAME, "\uff14\uff12"), (self.NAME, "\u0664\u0662"), (self.NAME, "1" * 13), (self.NAME, ""),
+                     (self.NAME, "42;id"), (self.NAME, "$(id)")):
+            with self.subTest(args=args):
+                got = self.key(*args)
+                self.assertFalse(got["ok"], got)
+                self.assertIn("review-poster-key takes the name of the key at the door, app:<app>:<NAME>, and the "
+                              "review App's id, a number", got["why"])
+        got = self.call(ONE, "hub-1", "review-poster-key")
+        self.assertIn("review-poster-key takes the name of the key", got["why"])
+        got = self.key(content=self.PEM.encode())
+        self.assertIn("review-poster-key takes no content: the door sends the key that the owner saved", got["why"])
+        self.assertEqual((self.sent, self.ran), ([], []))
+        self.assertFalse(os.path.exists(self.host + self.KIT + "/seen.json"))
+
+    def test_only_the_hub_s_server_and_only_a_key_of_the_caller_s_that_is_an_app_key(self):
+        for target in ("web-1", "fleet-1", "ci-1"):
+            got = self.key(target=target)
+            self.assertIn(f"review-poster-key runs on the hub's own server only, and {target} is not it", got["why"])
+        got = self.key("app:review-poster:OTHER_KEY", "4242")
+        self.assertIn("no key of yours is saved for the door as app:review-poster:OTHER_KEY", got["why"])
+        got = self.call(TWO, "hub-1", "review-poster-key", self.NAME, "4242")
+        self.assertIn("ops-two holds no grant on hub-1", got["why"])
+        for held in ("sk_test_no_pem", "pem:not base64!", "pem:" + base64.b64encode(b"sk_test_no_pem").decode(),
+                     self.PEM + self.PEM, self.PEM.replace("RSA PRIVATE", "OPENSSH PRIVATE"),
+                     "x" + self.PEM, self.PEM.replace("\n", ""), self.PEM.replace("\n", "\n!", 1), "pem:",
+                     "-----BEGIN RSA PRIVATE KEY-----\n" + "A" * 17000 + "\n-----END RSA PRIVATE KEY-----\n"):
+            with self.subTest(held=held[:12]):
+                self.hold(ref(60), held)
+                got = self.key()
+                self.assertIn(f"{self.NAME} does not hold the private key of a GitHub App, a .pem file", got["why"])
+        self.hold(ref(60), "pem:" + base64.b64encode(self.PEM.encode()).decode())
+        data = json.loads(json.dumps(door.read_json(door.ACCESS_FILE, {})))
+        data["credentials"][self.NAME] = {"secret": ref(6)}         # the door's own App key of github:one-org
+        self.write_access(data)
+        self.assertIn("a key that the door uses for something else", self.key()["why"])
+        self.assertEqual((self.sent, self.ran), ([], []))
+
+    def test_env_new_and_this_form_each_take_only_their_own_kind_of_key(self):
+        self.names({"app:shop:STRIPE_SECRET_KEY": ref(60)})
+        self.names({self.NAME: None})
+        got = self.call(ONE, "web-1", "env-new", "shop", "STRIPE_SECRET_KEY", "key")
+        self.assertIn("names the key of a GitHub App: it goes in no app", got["why"])
+        self.assertEqual(self.sent, [])
+
+    def test_a_stop_of_the_command_gives_its_error_line_and_nothing_else(self):
+        stop = {"ok": False, "error": "the user founderizer-review is not the one that this command makes."}
+        self.plan(out="read the parts\n" + json.dumps(stop) + "\n",       # hubsetup.main says a stop once more, there
+                  err="Founderizer install stopped: " + stop["error"] + "\n", status=1)
+        got = self.key()
+        self.assertFalse(got["ok"], got)
+        self.assertEqual(json.loads(got["why"].removeprefix("failed: ")), stop)
+        self.assertNotIn("read the parts", json.dumps(got))
+        # a last line that is no JSON object of the command's, with the key in what it printed: none of it comes back
+        for out, status in (("Traceback (most recent call last):\n<KEY>\nValueError: <KEY>\n", 1),
+                            ("<KEY>", 0), ("", 0), ("[1, 2]\n", 0), ('"made"\n', 0),
+                            (json.dumps(self.DONE) + "\n", 1), (json.dumps(stop) + "\n", 0),
+                            (json.dumps(dict(self.DONE, state=7)) + "\n", 0),
+                            (json.dumps(dict(self.DONE, fingerprint="x" * 300)) + "\n", 0),
+                            (json.dumps(dict(self.DONE, why=7)) + "\n", 0),
+                            (json.dumps(dict(self.DONE, hub="two\nlines")) + "\n", 0),
+                            (json.dumps({"ok": False, "error": 7}) + "\n", 1)):
+            with self.subTest(out=out, status=status):
+                self.plan(out=out, err="<KEY>", status=status)
+                got = self.key()
+                self.assertFalse(got["ok"], got)
+                self.assertIn(f"the command ended with status {status} and no JSON line of its own", got["why"])
+                self.no_key_in(got)
+        # and a JSON line that holds a line of the key is not passed on either, in a failure or in a success
+        for line, status in (({"ok": False, "error": "bad key: " + self.BODY[1]}, 1),
+                             (dict(self.DONE, fingerprint=self.BODY[2]), 0)):
+            with self.subTest(line=line):
+                self.plan(out=json.dumps(line) + "\n", status=status)
+                got = self.key()
+                self.assertFalse(got["ok"], got)
+                self.assertIn("the command's JSON line held a part of the key: it is not passed on", got["why"])
+                self.no_key_in(got)
+
+    def test_only_the_seven_fields_of_the_line_come_back(self):
+        self.plan(out=json.dumps(dict(self.DONE, state="there", extra="more", path="/root/x")) + "\n")
+        got = self.key()
+        self.assertEqual(json.loads(got["out"]), dict(self.DONE, state="there"))
+
+    def test_a_command_that_hangs_is_stopped(self):
+        self.plan(out=json.dumps(self.DONE) + "\n", sleep=20)
+        with patch.object(door_targets.OPS_ROOT, "REVIEW_WAIT", 1):
+            got = self.key()
+        self.assertFalse(got["ok"], got)
+        self.assertIn("hubsetup.py review-poster on took longer than 1 seconds and was stopped", got["why"])
+        self.no_key_in(got)
+
+    def test_the_host_runs_it_only_with_a_key_on_stdin_and_only_where_root_s_kit_is(self):
+        ops = door_targets.OPS_ROOT
+        req = {"v": 1, "op": "review-poster-key", "args": [self.NAME, "4242"]}
+        for data in (None, b"", b"sk_test", self.PEM.encode() + b"more", self.PEM.encode()[:-1],
+                     b"-----BEGIN RSA PRIVATE KEY-----\n" + b"A" * 64 + b"\n" * 300 +
+                     b"-----END RSA PRIVATE KEY-----\n",
+                     b"-----BEGIN RSA PRIVATE KEY-----\n" + (b"A" * 64 + b"\n") * 300 +
+                     b"-----END RSA PRIVATE KEY-----\n"):
+            with self.subTest(data=(data or b"")[:8]), self.assertRaisesRegex(
+                    ops.Refused, "review-poster-key needs the review App's key on stdin"):
+                ops.call(dict(req), data)
+        for args in ([self.NAME], [self.NAME, "42", "x"], ["/etc/key", "42"], [self.NAME, "4 2"]):
+            with self.subTest(args=args), self.assertRaisesRegex(ops.Refused, "review-poster-key takes the name"):
+                ops.call(dict(req, args=args), self.PEM.encode())
+        os.rename(self.host + self.KIT + "/hubsetup.py", self.host + self.KIT + "/gone.py")
+        with self.assertRaisesRegex(ops.Refused, "this host has no /usr/local/lib/founderizer-kit/hubsetup.py: the "
+                                                 "review poster is set up on the hub's own server"):
+            ops.call(dict(req), self.PEM.encode())
+        os.symlink(self.host + self.KIT + "/gone.py", self.host + self.KIT + "/hubsetup.py")
+        with self.assertRaisesRegex(ops.Refused, "this host has no /usr/local/lib/founderizer-kit/hubsetup.py"):
+            ops.call(dict(req), self.PEM.encode())
+        self.assertEqual(self.ran, [])
+
+
+class ReviewPosterKeyFindings(ReviewPosterKeyPath):
+    """The four findings of the form's security read (T-14401): a saved value of white space that pinned a CPU of
+    the door (F1), a part of the key shorter than a line in the answer (F2), a hub with no address (F3), and the
+    door's own App key saved in another text form (F4)."""
+    def test_a_long_saved_value_of_white_space_is_refused_in_linear_time(self):
+        most = 4 * door_targets.OPS_ROOT.REVIEW_KEY_MAX
+        code = ("import sys, door\n"
+                "head, end = '-----BEGIN PRIVATE KEY-----', '-----END PRIVATE KEY-----'\n"
+                f"for value in (head + ' ' * 8000 + '!', head + ' \\n' * 30000 + '!', head + '\\n' * 60000 + end,\n"
+                f"              head + ' A' * 30000 + '!', ' ' * {most}, 'pem:' + 'A' * {most}):\n"
+                "    if door.review_pem(value) is not None:\n"
+                "        sys.exit(3)\n")
+        done = subprocess.run([sys.executable, "-B", "-c", code], cwd=os.path.dirname(os.path.abspath(door.__file__)),
+                              timeout=30, capture_output=True)          # 8000 spaces alone took 179 s
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+
+    def test_a_saved_value_longer_than_four_keys_is_not_read_at_all(self):
+        pad = most = 4 * door_targets.OPS_ROOT.REVIEW_KEY_MAX
+        self.assertEqual(door.review_pem(self.PEM + "\n" * (most - len(self.PEM))), self.PEM.encode())
+        self.assertIsNone(door.review_pem(self.PEM + "\n" * (most - len(self.PEM) + 1)))
+        for value in (None, 7, self.PEM.encode(), [self.PEM]):
+            self.assertIsNone(door.review_pem(value))
+        self.hold(ref(60), self.PEM.replace("\n", "\n" * pad, 1))       # blank lines alone are no fault in a key
+        self.assertIn(f"{self.NAME} does not hold the private key of a GitHub App, a .pem file", self.key()["why"])
+        self.assertEqual((self.sent, self.ran), ([], []))
+
+    def test_a_key_with_no_white_space_after_its_first_line_or_before_its_last_stays_refused(self):
+        for value in (self.PEM.replace("-----\n", "-----", 1), self.PEM.strip().replace("\n-----END", "-----END"),
+                      self.PEM.replace("\n", "")):
+            with self.subTest(value=value[-40:]):
+                self.assertIsNone(door.review_pem(value))
+
+    def test_a_part_of_the_key_shorter_than_a_line_or_across_two_lines_is_not_passed_on(self):
+        one, two, three = self.BODY
+        stop = {"ok": False, "error": "plain stop"}
+        for part in (two[:63], two[1:], two[20:44], one[40:] + two[:40], two[52:] + three[:12],
+                     one[44:] + " " + two[:20], one[44:] + "\\n" + two[:20], one[44:] + "\\r\\n" + two[:20],
+                     three[-24:]):
+            for line, status in ((dict(stop, error="bad key: " + part + " end"), 1),
+                                 (dict(self.DONE, fingerprint=part), 0)):
+                with self.subTest(part=part, status=status):
+                    self.plan(out=json.dumps(line) + "\n", status=status)
+                    got = self.key()
+                    self.assertFalse(got["ok"], got)
+                    self.assertIn("the command's JSON line held a part of the key: it is not passed on", got["why"])
+                    self.assertNotIn(part[:24], json.dumps(got))
+        # 23 characters of the key are no part that the check knows, and a line without any still comes back
+        self.plan(out=json.dumps(dict(stop, error="bad key: " + two[:23])) + "\n", status=1)
+        self.assertEqual(json.loads(self.key()["why"].removeprefix("failed: ")),
+                         dict(stop, error="bad key: " + two[:23]))
+        self.plan(out=json.dumps(self.DONE) + "\n")
+        self.assertEqual(json.loads(self.key()["out"]), self.DONE)
+
+    def test_a_key_shorter_than_one_window_is_compared_whole(self):
+        ops = door_targets.OPS_ROOT
+        short = b"-----BEGIN PRIVATE KEY-----\nQUJDREVGRw==\n-----END PRIVATE KEY-----\n"
+        req = {"v": 1, "op": "review-poster-key", "args": [self.NAME, "4242"]}
+        self.plan(out=json.dumps({"ok": False, "error": "bad key QUJDREVGRw== here"}) + "\n", status=1)
+        with self.assertRaisesRegex(ops.Failed, "held a part of the key"):
+            ops.call(dict(req), short)
+        self.plan(out=json.dumps({"ok": False, "error": "plain stop"}) + "\n", status=1)
+        with self.assertRaisesRegex(ops.Failed, "plain stop"):
+            ops.call(dict(req), short)
+
+    def test_without_the_door_s_own_lookup_a_host_with_no_address_is_not_the_hub(self):
+        me = {"servers": {"h": "fix"}, "providers": [self.NAME]}
+        args = [self.NAME, "77"]
+
+        def decided(host, hub, lookups=None):
+            access = {"hosts": {"h": dict({"business": "b"}, **host)}, "credentials": {self.NAME: {"secret": ref(60)}}}
+            if hub is not None:
+                access["hub"] = hub
+            return door_targets.decide_host(access, "theo", me, "h", "review-poster-key", list(args), {}, None,
+                                            lookups if lookups is not None else {})
+        for host, hub in (({}, None), ({}, {}), ({"address": None}, {"address": None}),
+                          ({"address": ""}, {"address": ""}),
+                          ({"address": 7}, {"address": 7}), ({"address": ["100.64.0.1"]}, {"address": ["100.64.0.1"]}),
+                          ({"address": "100.64.0.9"}, {"address": "100.64.0.1"}), ({"address": "100.64.0.9"}, None)):
+            with self.subTest(host=host, hub=hub):
+                got = decided(host, hub)
+                self.assertEqual(got.kind, "refused", got)
+                self.assertIn("review-poster-key runs on the hub's own server only, and h is not it", got.why)
+        got = decided({"address": "100.64.0.1"}, {"address": "100.64.0.1"})
+        self.assertEqual((got.kind, got.value), ("rule", ("review-key", self.NAME)))
+        # the door's own lookup decides where there is one, whatever the addresses say
+        got = decided({}, None, {"own_server": lambda h: "hub"})
+        self.assertEqual((got.kind, got.value), ("rule", ("review-key", self.NAME)))
+        got = decided({"address": "100.64.0.1"}, {"address": "100.64.0.1"}, {"own_server": lambda h: None})
+        self.assertEqual(got.kind, "refused", got)
+
+    def test_the_door_s_own_app_key_in_another_text_form_goes_to_no_review_poster(self):
+        own = self.PEM.replace("RSA PRIVATE", "PRIVATE")                # the key of github:one-org, the agents' App
+        packed = "pem:" + base64.b64encode(own.encode()).decode()
+        crlf = own.replace("\n", "\r\n")
+        forms = (own, own.strip(), crlf, own.strip().replace("\n", " "),
+                 "pem:" + base64.b64encode(crlf.encode()).decode(), packed)
+        for kept, marked in ((packed, (packed,)), (crlf, (packed, crlf))):
+            self.hold(ref(6), kept)
+            for held in forms:
+                if held in marked:          # the same text as the door held: the marks of its keys refuse that one
+                    continue
+                with self.subTest(kept=kept[:8], held=held[:40]):
+                    self.hold(ref(60), held)
+                    got = self.key()
+                    self.assertFalse(got["ok"], got)
+                    self.assertIn(f"{self.NAME} holds the key of the door's own GitHub App, github:one-org: it goes "
+                                  f"to no review poster", got["why"])
+                    self.no_key_in(got)
+        self.assertEqual((self.sent, self.ran), ([], []))
+        # a second App of the door's is compared too
+        data = json.loads(json.dumps(door.read_json(door.ACCESS_FILE, {})))
+        data["credentials"]["github:two-org"] = {"secret": ref(61), "app_id": "777"}
+        self.write_access(data)
+        self.hold(ref(6), "value-of-0006")
+        self.hold(ref(61), packed)
+        self.hold(ref(60), own)
+        self.assertIn("holds the key of the door's own GitHub App, github:two-org", self.key()["why"])
+        # an own App key that the door holds and cannot read: nothing can be compared, so no key goes
+        with open(door.value_file(ref(61)), "wb") as f:
+            f.write(door.SEALED_MAGIC + b"broken")
+        self.assertIn("the door could not write its record of the first names of its keys", self.key()["why"])
+        with patch.object(door.Door, "keep_names", lambda door_, access: door.kept_names()):    # and past that record
+            got = self.key()
+        self.assertIn("the door cannot read its own key of github:two-org", got["why"])
+        self.assertEqual((self.sent, self.ran), ([], []))
+        # one that the door does not hold yet has no value to compare, and another key than the door's own goes on
+        os.remove(door.value_file(ref(61)))
+        self.hold(ref(60), self.PEM)
+        got = self.key()
+        self.assertEqual((got["ok"], self.sent), (True, [self.PEM.encode()]), got)
 
 
 class HostUpdates(HostPath):

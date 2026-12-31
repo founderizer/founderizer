@@ -309,6 +309,26 @@ CONNECT_UNIT = "/etc/systemd/system/founderizer-connect.service"
 CONNECT_TARGET = "http://127.0.0.1:8767"            # gate.LISTEN and gate.PORT: the one target that Funnel publishes
 CONNECT_HTTPS = 443                                 # the public port of the address
 CONNECT_SETTLE = 2                                  # seconds before the gate's service is read after its start
+# The review poster of founderizer-source (plan T-12848, D4; `review-poster on|off`): review_poster.py and the review
+# App's key under a user of their own, which neither the hub's user nor an agent's can read or become. Not a fleet-*
+# name, for the reason of CENTRAL_USER. The hub's half holds the user's name and the folder of its verdict socket
+# (hub/tasks.py), and this program takes both from there, so that the two halves never name two.
+REVIEW_USER = hub.REVIEW_USER
+REVIEW_VERDICTS = hub.REVIEW_SOCKET_DIR             # hub.sock: the hub's user, group founderizer-review, 2750
+REVIEW_STATE = "/var/lib/founderizer-review"        # the poster's own folder, 700: the key, the App's id, its clone
+REVIEW_KEY = REVIEW_STATE + "/github-review-app.pem"    # the review App's private key: the poster's user, 400
+REVIEW_APP = REVIEW_STATE + "/app-id"               # the App's id, a number and no secret: the poster's user, 400
+REVIEW_LIB = "/usr/local/lib/founderizer-review"    # the poster's program, root-owned 644, outside every checkout
+REVIEW_PROGRAMS = ("review_poster.py", "shiprebuild.py")    # the program and the one neighbour that it imports
+REVIEW_SERVICE = "founderizer-review-poster"
+REVIEW_UNIT = "/etc/systemd/system/founderizer-review-poster.service"
+REVIEW_MADE = "/etc/founderizer-review-made"        # root's record that `review-poster on` made the parts: `off` asks it
+REVIEW_MADE_AS = ("root:root:644:regular empty file", "root:root:644:regular file")     # as `stat` names it
+REVIEW_LOCK = "/run/founderizer-review-poster.lock"  # one `review-poster on` or `off` at a time (one_run)
+REVIEW_BUSY = "review-poster on or off runs on this machine already: try again when it has ended. Nothing was changed."
+REVIEW_SETTLE = 2                                   # seconds before the poster's service is read after its start
+REVIEW_KEY_MOST = 16384                             # bytes of a key on standard input at most
+REVIEW_PEM = re.compile(rb"-----BEGIN (RSA |)PRIVATE KEY-----\n(?:[A-Za-z0-9+/=]{1,76}\n)+-----END \1PRIVATE KEY-----\n")
 # The names of the hub's own checkout in its user's home, as hub.sh gives them: founderizer on a new hub, fleet-pilot
 # on each hub made before that name. hub.sh holds the same two, and test_hub_install holds them equal.
 HUB_CHECKOUTS = ("founderizer", "fleet-pilot")
@@ -5591,6 +5611,633 @@ def connect_off(run=None):
     return {"state": "off"}
 
 
+# ---------------------------------------------------------------- the review poster's own user (plan T-12848, D4)
+#
+# `review-poster on|off`, as root on the hub's Linux machine, from root's own clone (ROOT_KIT), as `connect on`. It is
+# the one root step of the review poster, and the owner runs it: no install and no release runs it, so a hub where
+# nobody ran it has no such user, and its hub opens no verdict socket (hub.review_socket_open). The key of the review
+# App comes on standard input alone (--key-stdin): never in an argument, a path or a line that this program prints.
+def review_unit_text():
+    """The poster's service: its own user, its own folder the only one that it writes, and no start on a machine that
+    holds no key (ConditionPathExists). `-E -s` and not `-I`: the program imports its neighbour from its own folder,
+    which is root's alone, and the user has no home whose site could load anything.
+
+    RestartSec=60: what the program knows of fetches that failed is in its memory alone, and a new start forgets it.
+    So a program that ends with a fault again and again starts at most once a minute.
+
+    OOMPolicy=continue: by systemd's default (stop) the whole service ends when the system ends one of its processes
+    for lack of memory. Here that is a git most of all, and the program takes a git that ended so as a fetch that
+    failed. An end of the program itself is a fault as before, and Restart= starts it again."""
+    return f"""[Unit]
+Description=Founderizer review poster (the review check of founderizer-source, as its own user)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists={REVIEW_KEY}
+
+[Service]
+User={REVIEW_USER}
+Group={REVIEW_USER}
+SupplementaryGroups=
+ExecStart=/usr/bin/python3 -E -s -B {REVIEW_LIB}/{REVIEW_PROGRAMS[0]}
+WorkingDirectory={REVIEW_STATE}
+Environment=HOME={REVIEW_STATE}
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+LimitCORE=0
+ProtectProc=invisible
+ReadWritePaths={REVIEW_STATE}
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+Restart=on-failure
+RestartSec=60
+OOMPolicy=continue
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def review_reading():
+    """The shell that reads the poster's parts, so that a second run changes nothing. user= is the user's primary
+    group and groups= every group of it, or empty without the user; members= the other users of its group; each
+    folder and file is owner:group:mode. It reads no file's content but the programs' and the start mark's. Then the
+    user's own fields (uid, home, shell, and lock: the state of its password, L when locked), the machine's first
+    uid of a person (uid_min), the group's id and the other users whose first group it is (others), what kind of file
+    each folder's own path is, read without following a link, root's record (made), the program's folder (lib) and
+    the verdict socket that the hub made in its folder (socket).
+    The last line, read=whole, says that the shell came to its end: review_read takes no reading without it."""
+    return ("echo user=$(id -u %(u)s >/dev/null 2>&1 && id -gn %(u)s)\n"
+            "echo groups=$(id -u %(u)s >/dev/null 2>&1 && id -Gn %(u)s)\n"
+            "echo members=$(getent group %(u)s 2>/dev/null | cut -d: -f4)\n"
+            "echo verdicts=$(stat -c '%%U:%%G:%%a' %(verdicts)s 2>/dev/null)\n"
+            "echo folder=$(stat -c '%%U:%%G:%%a' %(state)s 2>/dev/null)\n"
+            "echo key=$(stat -c '%%U:%%G:%%a' %(key)s 2>/dev/null)\n"
+            "echo programs=$(cat %(programs)s 2>/dev/null | sha256sum | cut -d' ' -f1)\n"
+            "echo unit=$(sha256sum %(unit)s 2>/dev/null | cut -d' ' -f1)\n"
+            "echo started=$(cat %(lib)s/started 2>/dev/null)\n"
+            "echo active=$(systemctl is-active %(svc)s 2>/dev/null || true)\n"
+            "echo enabled=$(systemctl is-enabled %(svc)s 2>/dev/null || true)\n"
+            "echo uid=$(id -u %(u)s 2>/dev/null)\n"
+            "echo home=$(getent passwd %(u)s 2>/dev/null | cut -d: -f6)\n"
+            "echo shell=$(getent passwd %(u)s 2>/dev/null | cut -d: -f7)\n"
+            "echo lock=$(passwd -S %(u)s 2>/dev/null | cut -d' ' -f2)\n"
+            "echo uid_min=$(awk '$1 == \"UID_MIN\" {print $2}' /etc/login.defs 2>/dev/null)\n"
+            "echo group=$(getent group %(u)s 2>/dev/null | cut -d: -f3)\n"
+            "echo others=$(getent passwd 2>/dev/null | awk -F: -v g=\"$(getent group %(u)s 2>/dev/null | cut -d: -f3)\" "
+            "-v u=%(u)s 'g != \"\" && $4 == g && $1 != u {print $1}')\n"
+            "echo verdicts_kind=$(LC_ALL=C stat -c %%F %(verdicts)s 2>/dev/null)\n"
+            "echo folder_kind=$(LC_ALL=C stat -c %%F %(state)s 2>/dev/null)\n"
+            "echo made=$(LC_ALL=C stat -c '%%U:%%G:%%a:%%F' %(made)s 2>/dev/null)\n"
+            "echo lib=$(LC_ALL=C stat -c '%%U:%%G:%%a:%%F' %(lib)s 2>/dev/null)\n"
+            "echo socket=$(LC_ALL=C stat -c '%%U:%%G:%%a:%%F' %(verdicts)s/%(socket)s 2>/dev/null)\n"
+            "echo read=whole\n") % {
+                "made": REVIEW_MADE, "u": REVIEW_USER, "verdicts": REVIEW_VERDICTS, "state": REVIEW_STATE, "key": REVIEW_KEY,
+                "programs": " ".join(f"{REVIEW_LIB}/{name}" for name in REVIEW_PROGRAMS), "unit": REVIEW_UNIT,
+                "lib": REVIEW_LIB, "svc": REVIEW_SERVICE, "socket": hub.REVIEW_SOCKET_NAME}
+
+
+def review_timed(run):
+    """`run`, where a command that takes longer than its limit is a failed one (exit 124, as `timeout` has it) and no
+    exception: each reader of an exit code then says it as it says every other failure, and a stop after the
+    service's start still takes the service down."""
+    def timed(script, timeout=120):
+        try:
+            return run(script, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 124, "", f"it took longer than {timeout} seconds"
+    return timed
+
+
+def review_read(run, changed="Nothing was changed."):
+    """The reading of this machine as a dict. A reading whose shell failed, or that did not come to its last line,
+    is a stop and never "nothing is there": `on` would make what is there already, and `off` would leave it.
+    changed: the stop's last words, which say what the command did before this reading: only a command's first
+    reading comes before every change."""
+    code, out, err = run(review_reading())
+    got = kv(out)
+    if code != 0 or got.get("read") != "whole" or "user" not in got:
+        raise Stop(f"this machine could not be read (exit {code}: {(err or 'no words').strip()[-200:]}), so it is not "
+                   f"known what of the review poster is there. {changed}")
+    return got
+
+
+def review_account():
+    """The machine's own reading again, for review_held: the fields of the poster's user."""
+    return review_read(review_timed(_shell), changed="This reading changed nothing.")
+
+
+def review_unrecorded(a):
+    """What the reading `a` holds of the poster's parts, as words: what `review-poster on` may not take over, and
+    `off` not remove, on a machine without root's record. The program's folder and a service of the poster's name
+    count as the user and the folders do: `off` removes that folder whole and stops that service."""
+    found = [word for name, word in (("user", f"a user {REVIEW_USER}"), ("group", f"a group {REVIEW_USER}"),
+                                     ("verdicts", REVIEW_VERDICTS), ("folder", REVIEW_STATE), ("key", REVIEW_KEY),
+                                     ("unit", REVIEW_UNIT), ("lib", REVIEW_LIB),
+                                     ("started", f"{REVIEW_LIB}/started")) if a.get(name)]
+    if a.get("programs") not in (None, "", hashlib.sha256(b"").hexdigest()) and REVIEW_LIB not in found:
+        found.append(f"a program in {REVIEW_LIB}")
+    if a.get("enabled") == "enabled" or a.get("active") in ("active", "activating"):
+        found.append(f"a service {REVIEW_SERVICE} that is enabled or runs")
+    return found
+
+
+def review_user_faults(a):
+    """What makes the user of the reading `a` another one than `review-poster on` makes (review_user_script), as a
+    list of words: a system user (its uid below the machine's first uid of a person, 1000 where login.defs names
+    none), with no login shell, no home and a locked password."""
+    faults = []
+    low = int(a["uid_min"]) if (a.get("uid_min") or "").isdigit() else 1000
+    if not (a.get("uid") or "").isdigit() or not 0 < int(a["uid"]) < low:
+        faults.append(f"its uid is {a.get('uid') or 'not known'}, and no system user's (1 to {low - 1})")
+    if a.get("shell") != "/usr/sbin/nologin":
+        faults.append(f"its shell is {a.get('shell') or 'not known'}, and not /usr/sbin/nologin")
+    if a.get("home") != "/nonexistent":
+        faults.append(f"its home is {a.get('home') or 'not known'}, and not /nonexistent")
+    if a.get("lock") not in ("L", "LK"):
+        faults.append("its password is not locked")
+    return faults
+
+
+def review_acl(path):
+    """True when `path` itself (a link is not followed) has an access list beside its mode, or a folder one for the
+    files made in it: the mode then does not say who reaches it. A file system that keeps no such lists has none;
+    every other failure of the read is the caller's fault to name."""
+    import errno
+    try:
+        names = os.listxattr(path, follow_symlinks=False)
+    except OSError as e:
+        if e.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            return False
+        raise
+    return bool({"system.posix_acl_access", "system.posix_acl_default"} & set(names))
+
+
+def review_user_script():
+    """The poster's group and user: a system user with no login, no shell, no home and no other group, each line safe
+    to run again."""
+    return ("getent group %(u)s >/dev/null 2>&1 || groupadd --system %(u)s\n"
+            "id -u %(u)s >/dev/null 2>&1 || useradd --system --gid %(u)s --no-create-home "
+            "--home-dir /nonexistent --shell /usr/sbin/nologin %(u)s\n") % {"u": REVIEW_USER}
+
+
+def review_folders_script(hub_user):
+    """The two folders. The verdict socket's: the hub's user makes hub.sock in it and the poster's group may only
+    reach it; the setgid bit gives the socket that group, which the hub's own mode of the socket (660) then lets in.
+    The poster's own: its user alone. A folder that is there is set right, and nothing in it is touched."""
+    return ("install -d -o %(h)s -g %(u)s -m 2750 %(verdicts)s\n"
+            "chown %(h)s:%(u)s %(verdicts)s\n"
+            "chmod 2750 %(verdicts)s\n"
+            "install -d -o %(u)s -g %(u)s -m 700 %(state)s\n"
+            "chown %(u)s:%(u)s %(state)s\n"
+            "chmod 700 %(state)s\n") % {"h": shlex.quote(hub_user), "u": REVIEW_USER, "verdicts": REVIEW_VERDICTS,
+                                         "state": REVIEW_STATE}
+
+
+def review_key_bytes(key):
+    """The bytes of the key file to keep, from what standard input gave: one PEM private key and nothing else. Stop
+    names what is wrong and never a byte of it."""
+    if not isinstance(key, bytes) or not key.strip():
+        raise Stop("no key came on standard input: give the review App's .pem file as the command's input. Nothing "
+                   "was changed.")
+    if len(key) > REVIEW_KEY_MOST:
+        raise Stop(f"what came on standard input is longer than a key file ({REVIEW_KEY_MOST} bytes at most). "
+                   f"Nothing was changed.")
+    key = key.replace(b"\r\n", b"\n").strip() + b"\n"
+    if not REVIEW_PEM.fullmatch(key):
+        raise Stop("what came on standard input is not one PEM private key, as GitHub's \"Generate a private key\" "
+                   "saves it. Nothing was changed.")
+    return key
+
+
+def _review_kept(folder, name, data, uid, gid):
+    """True when the file `name` of the open folder is a plain file of uid:gid with mode 400 that holds `data`."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (uid, gid, 0o400):
+            return False
+        return st.st_size == len(data) and os.read(fd, len(data) + 1) == data
+    finally:
+        os.close(fd)
+
+
+def review_key_write(key, app_id, uid, gid, state=REVIEW_STATE, first=None):
+    """Put the key and the App's id into the poster's folder, each as a file of uid:gid with mode 400, and say
+    whether a file changed. Root writes here into a folder of another user, so it holds the folder open and never
+    follows a name in it: each file is made under a new name, with its owner and mode before its first byte, and
+    then takes its place whole. A run that was killed between the two leaves such a new name, which can hold a whole
+    key: those are removed first. `first` is called once before the first file is written, and not at all when both
+    are kept already. Stop names the step that failed and no byte of the key."""
+    try:
+        folder = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise Stop(f"the poster's folder {state} could not be opened ({errno.errorcode.get(e.errno, e.errno)}), so "
+                   f"the key was not kept.") from None
+    try:
+        st = os.fstat(folder)
+        if st.st_uid != uid or stat.S_IMODE(st.st_mode) != 0o700:
+            raise Stop(f"the poster's folder {state} is not its user's alone, so the key was not kept.")
+        changed = False
+        names = "|".join(re.escape(os.path.basename(path)) for path in (REVIEW_KEY, REVIEW_APP))
+        for old in sorted(os.listdir(folder)):
+            if not re.fullmatch(rf"\.(?:{names})\.[0-9a-f]{{16}}", old):
+                continue
+            try:
+                os.unlink(old, dir_fd=folder)
+            except OSError as e:
+                raise Stop(f"{old}, which a run that was cut off left in {state}, could not be removed "
+                           f"({errno.errorcode.get(e.errno, e.errno)}), so the key was not kept.") from None
+            say(f"removed {old}, which a run that was cut off left in {state}")
+        for path, data in ((REVIEW_KEY, key), (REVIEW_APP, f"{app_id}\n".encode())):
+            name = os.path.basename(path)
+            if _review_kept(folder, name, data, uid, gid):
+                continue
+            if first and not changed:
+                first()
+            new = f".{name}.{secrets.token_hex(8)}"
+            try:
+                fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400, dir_fd=folder)
+                try:
+                    os.fchown(fd, uid, gid)
+                    os.fchmod(fd, 0o400)
+                    left = memoryview(data)
+                    while left:
+                        left = left[os.write(fd, left):]
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                os.rename(new, name, src_dir_fd=folder, dst_dir_fd=folder)
+            except OSError as e:
+                with contextlib.suppress(OSError):
+                    os.unlink(new, dir_fd=folder)
+                raise Stop(f"{name} could not be written into {state} "
+                           f"({errno.errorcode.get(e.errno, e.errno)}).") from None
+            changed = True
+        return changed
+    finally:
+        os.close(folder)
+
+
+def _review_reach(st, uid, gids):
+    """True when a process of `uid` with the groups `gids` gets any of read, write or search on what `st` is of, by
+    the mode alone, as the kernel reads it for a user that is not root."""
+    if uid == st.st_uid:
+        return bool(st.st_mode & 0o700)
+    if st.st_gid in gids:
+        return bool(st.st_mode & 0o070)
+    return bool(st.st_mode & 0o007)
+
+
+def review_held(hub_uid, lstat=os.lstat, users=None, groups=None):
+    """What is wrong with the poster's user, folders and key on this machine, as a list of sentences: empty when all
+    holds. Read from the machine itself after the step, never from what the step ran. The user: there, not fleet-*,
+    in its own group alone, and that group nobody else's. The verdict folder: the hub's user's, the poster's group,
+    2750 exactly. The poster's folder 700 and each file kept in it 400, its user's. And then every other user of the
+    machine but root, an agent's first: none reaches the poster's folder or a file kept in it, and none but the
+    hub's user reaches the verdict folder. The user is the one that `on` makes (review_user_faults, from the
+    machine's reading), and no folder or file has an access list beside its mode (review_acl), because the reach
+    above is read from the mode. users: (name, uid, gid) of each; groups: (name, gid, members) of each."""
+    import grp
+    if users is None:
+        users = [(p.pw_name, p.pw_uid, p.pw_gid) for p in pwd.getpwall()]
+    if groups is None:
+        groups = [(g.gr_name, g.gr_gid, tuple(g.gr_mem)) for g in grp.getgrall()]
+    mine = [u for u in users if u[0] == REVIEW_USER]
+    if len(mine) != 1:
+        return [f"this machine has no one user {REVIEW_USER}"]
+    uid, gid = mine[0][1], mine[0][2]
+    faults = []
+    if REVIEW_USER.startswith("fleet-") or REVIEW_USER in RESERVED_USERS:
+        faults.append(f"{REVIEW_USER} is a name that the hub's user can move into the agents' group")
+    if uid == 0 or uid == hub_uid:
+        faults.append(f"{REVIEW_USER} is root or the hub's own user")
+    if [g for g in groups if g[1] == gid and g[0] != REVIEW_USER] or not [g for g in groups if g[1] == gid]:
+        faults.append(f"the group of {REVIEW_USER} is not its own group {REVIEW_USER}")
+
+    def gids(name, first):
+        return {first} | {g[1] for g in groups if name in g[2]}
+
+    more = sorted(g[0] for g in groups if g[1] in gids(REVIEW_USER, gid) - {gid})
+    if more:
+        faults.append(f"{REVIEW_USER} is in the group {more[0]} too")
+    try:
+        faults.extend(f"the user {REVIEW_USER} is not the one that `review-poster on` makes: {one}"
+                      for one in review_user_faults(review_account()))
+    except Stop:
+        faults.append(f"the user {REVIEW_USER} could not be read")
+    found = {}
+    for path, kind, want, must in ((REVIEW_VERDICTS, stat.S_ISDIR, (hub_uid, gid, 0o2750), True),
+                                   (REVIEW_STATE, stat.S_ISDIR, (uid, gid, 0o700), True),
+                                   (REVIEW_KEY, stat.S_ISREG, (uid, gid, 0o400), False),
+                                   (REVIEW_APP, stat.S_ISREG, (uid, gid, 0o400), False)):
+        try:
+            st = lstat(path)
+        except OSError:
+            if must:
+                faults.append(f"{path} is not there")
+            continue
+        found[path] = st
+        if not kind(st.st_mode) or (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != want:
+            faults.append(f"{path} is not {want[0]}:{want[1]} with mode {want[2]:o}")
+        try:
+            if review_acl(path):
+                faults.append(f"{path} has an access list beside its mode (getfacl shows it, setfacl -b removes it)")
+        except OSError:
+            faults.append(f"the access list of {path} could not be read")
+    for name, one, first in sorted(users):
+        if one == 0 or name == REVIEW_USER:
+            continue
+        for path, st in found.items():
+            if path == REVIEW_VERDICTS and one == hub_uid:
+                continue
+            if _review_reach(st, one, gids(name, first)):
+                faults.append(f"the user {name} can reach {path}")
+    return faults
+
+
+def review_ids():
+    """(uid, gid) of the poster's user on this machine."""
+    try:
+        info = pwd.getpwnam(REVIEW_USER)
+    except KeyError:
+        raise Stop(f"the user {REVIEW_USER} is not there after its own step.") from None
+    return info.pw_uid, info.pw_gid
+
+
+def review_fingerprint(run):
+    """The fingerprint of the kept key as GitHub shows it beside the key (SHA256:<base64>), or "" where this machine
+    cannot read it (no openssl). The key's path goes to openssl, and nothing of the key comes back but this."""
+    code, out, _ = run(f"openssl pkey -in {REVIEW_KEY} -pubout -outform DER 2>/dev/null | openssl dgst -sha256 "
+                       f"-binary 2>/dev/null | openssl base64 2>/dev/null", timeout=60)
+    out = (out or "").strip()
+    empty = base64.b64encode(hashlib.sha256(b"").digest()).decode()
+    return "SHA256:" + out if code == 0 and re.fullmatch(r"[A-Za-z0-9+/]{43}=", out) and out != empty else ""
+
+
+def review_on(hub_user="fleet", kit=None, key=None, app_id=None, run=None, account=None, held=None, write=None,
+              ids=None):
+    """`review-poster on`, as root on the hub's Linux machine. Each part is read first, so a second run with the same
+    input changes nothing: the user and group founderizer-review, the folder of the hub's verdict socket, the
+    poster's own folder, with `key` (bytes from standard input) and `app_id` the key and the App's id in it, and,
+    where this kit holds the poster's program, the program in /usr/local/lib/founderizer-review/ and its unit. The
+    service is enabled and started only when the program and a key are both there; without one of them nothing is
+    started, and a service that runs is stopped. A key with a kit that does not hold the whole program is a stop
+    before any change: no machine keeps a key that it cannot use. A new key is written only after the mark of the
+    last start is gone, so that a run that is cut off before the restart leaves the restart to the next one. It takes
+    over nothing: a user, group, folder, key, unit, program folder or running service that is there without root's
+    record (REVIEW_MADE) is a stop before any change, and so are a user that is not the one it makes, another user in
+    its group, a link at a folder's path and a key file that is not its user's alone with
+    mode 400, with or without a new key. The machine itself is read (review_held) before the service is enabled or
+    started and again at the end: anything wrong is a stop that leaves the service stopped and disabled and says so,
+    as every stop from the service's start on does. Returns {"state": "made"|"there", "key", "service": "on"|"off",
+    "why", "fingerprint", "hub"}: why is the reason of a service that is off, and hub says that the hub must start
+    again, because it opens the verdict socket only at its own start and has not made it; each is "" where there is
+    nothing to say, and one short line of ASCII, which the door's form passes on (ops-root, REVIEW_SAID)."""
+    run = review_timed(run or _shell)
+    kit = kit or KIT
+    who = (account or hub_account)(hub_user)
+    if hub_user == REVIEW_USER:
+        raise Stop(f"the hub never runs as {REVIEW_USER}: the poster's user is apart from the hub's. Nothing was "
+                   f"changed.")
+    if (key is None) != (app_id is None):
+        raise Stop("a key and the App's id come together (--key-stdin with --app-id). Nothing was changed.")
+    if key is not None:
+        key = review_key_bytes(key)
+        if type(app_id) is not int or not 0 < app_id < 10 ** 12:
+            raise Stop("--app-id is the review App's number, as its page on GitHub shows it. Nothing was changed.")
+    sources, missing = [], []
+    for name in REVIEW_PROGRAMS:
+        try:
+            sources.append(pathlib.Path(kit, name).read_bytes())
+        except OSError:
+            missing.append(name)
+    no_program = f"this kit holds no {' and no '.join(missing)}" if missing else ""
+    if no_program and key is not None:
+        raise Stop(f"{no_program}, so the review poster cannot run on this machine and the key was not kept. Nothing "
+                   f"was changed.")
+    before = review_read(run)
+    made = False
+    if before.get("key") and before["key"] != f"{REVIEW_USER}:{REVIEW_USER}:400":
+        raise Stop(f"{REVIEW_KEY} is there as {before['key']}, and not as {REVIEW_USER}'s alone with mode 400, so "
+                   f"another user could read it: run `review-poster off`, make a new key for the review App on GitHub "
+                   f"and remove this one there, and give the new key with --key-stdin. Nothing was changed.")
+    if before.get("made") and before["made"] not in REVIEW_MADE_AS:
+        raise Stop(f"{REVIEW_MADE} is there as {before['made']}, and not as root's own record ({REVIEW_MADE_AS[0]}). "
+                   f"Nothing was changed.")
+    if not before.get("made"):
+        found = review_unrecorded(before)
+        if found:
+            raise Stop(f"this machine has {', '.join(found)}, and no record ({REVIEW_MADE}) that `review-poster on` "
+                       f"made it: this command takes over nothing that it did not make. Remove it by hand if it is "
+                       f"not needed, and run this again. Nothing was changed.")
+    for name, path in (("verdicts", REVIEW_VERDICTS), ("folder", REVIEW_STATE)):
+        if (before.get(name) or before.get(name + "_kind")) and before.get(name + "_kind") != "directory":
+            raise Stop(f"{path} is there as {before.get(name + '_kind') or 'something that could not be read'}, and "
+                       f"not as a folder: a link is never followed. Nothing was changed.")
+
+    def step(script, what, timeout=120):
+        code, out, err = run(script, timeout=timeout)
+        if code != 0:
+            raise Stop(f"{what} could not be put in place: {(err or out or 'no output').strip()[-300:]}")
+
+    def record():
+        if not before.get("made"):
+            step(f"install -o root -g root -m 644 /dev/null {REVIEW_MADE}", f"root's record {REVIEW_MADE}")
+            before["made"] = REVIEW_MADE_AS[0]
+
+    def hold():
+        """The machine's own read. Anything wrong stops the service, so that no poster runs on a machine that does
+        not hold its parts, and is a stop."""
+        faults = (held or review_held)(who["uid"])
+        if not faults:
+            return
+        raise Stop(f"the review poster's user, folders or key are not held as they must be: {'; '.join(faults[:5])}. "
+                   f"{down()} `review-poster off` removes them.")
+
+    def down():
+        """The service stopped and disabled, and the machine read again: the words that say which it is. A unit
+        that failed counts as up while it is enabled, because the next boot would start it, and so does one whose
+        stop took too long (124): it is disabled then, and its process can still be there."""
+        code, _, _ = run(f"systemctl disable --now {REVIEW_SERVICE}", timeout=120)
+        try:
+            now = review_read(run, changed="")
+            up = code == 124 or now.get("active") in ("active", "activating") or now.get("enabled") == "enabled"
+        except Stop:
+            up = True
+        return (f"Its service {REVIEW_SERVICE} could NOT be stopped: stop it by hand "
+                f"(systemctl disable --now {REVIEW_SERVICE})." if up else
+                f"Its service {REVIEW_SERVICE} is stopped and disabled.")
+
+    if before.get("user") == REVIEW_USER:
+        others = " ".join(x for x in (before.get("members"), before.get("others")) if x)
+        if before.get("groups") != REVIEW_USER or others:
+            raise Stop(f"the user {REVIEW_USER} shares a group with another user (its groups: "
+                       f"{before.get('groups') or 'none'}; its group's other users: {others or 'none'}"
+                       f"). Nothing was changed.")
+        wrong = review_user_faults(before)
+        if wrong:
+            raise Stop(f"the user {REVIEW_USER} is there, and it is not the one that this command makes: "
+                       f"{'; '.join(wrong)}. Nothing was changed.")
+        say(f"the user {REVIEW_USER} is there")
+    elif before.get("user"):
+        raise Stop(f"the user {REVIEW_USER} is there with another group ({before['user']}). Nothing was changed.")
+    elif before.get("members") or before.get("others"):
+        raise Stop(f"the group {REVIEW_USER} has another user already ("
+                   f"{' '.join(x for x in (before.get('members'), before.get('others')) if x)}), who would reach the "
+                   f"hub's verdict socket. Nothing was changed.")
+    else:
+        record()
+        step(review_user_script(), f"the user {REVIEW_USER}")
+        made = True
+        say(f"made the system user {REVIEW_USER}, with no login, no home and no other group")
+    want = (f"{hub_user}:{REVIEW_USER}:2750", f"{REVIEW_USER}:{REVIEW_USER}:700")
+    if (before.get("verdicts"), before.get("folder")) == want:
+        say(f"the folders {REVIEW_VERDICTS} and {REVIEW_STATE} are there")
+    else:
+        record()
+        step(review_folders_script(hub_user), f"the folders {REVIEW_VERDICTS} and {REVIEW_STATE}")
+        made = True
+        say(f"made the folder {REVIEW_VERDICTS} ({want[0]}: {hub_user} makes the verdict socket in it, "
+            f"{REVIEW_USER} may only reach it) and the folder {REVIEW_STATE} ({want[1]})")
+
+    def forget():
+        if before.get("started"):
+            step(f"rm -f {REVIEW_LIB}/started", "the removal of the mark of the poster's last start")
+            before["started"] = ""
+
+    new_key = False
+    if key is not None:
+        new_key = (write or review_key_write)(key, app_id, *(ids or review_ids)(), first=forget)
+        made = made or new_key
+        say(("kept the review App's key" if new_key else "the review App's key is the one kept already")
+            + f" in {REVIEW_STATE}, which {REVIEW_USER} alone reads")
+    hold()
+    has_key = key is not None or bool(before.get("key"))
+    runs = before.get("active") in ("active", "activating") or before.get("enabled") == "enabled"
+    service, why = "off", []
+    if missing or not has_key:
+        if missing:
+            why.append(f"{no_program}, so no program and no service is written")
+        if not has_key:
+            why.append(f"{REVIEW_STATE} holds no key of the review App, so nothing is started")
+        for one in why:
+            say(one)
+        if runs:
+            step(f"systemctl disable --now {REVIEW_SERVICE}", f"the stop of the service {REVIEW_SERVICE}")
+            made = True
+            say(f"stopped and disabled the service {REVIEW_SERVICE}")
+    if not missing:
+        unit = review_unit_text()
+        programs = hashlib.sha256(b"".join(sources)).hexdigest()
+        mark = hashlib.sha256((programs + "\n" + unit).encode()).hexdigest()
+        changed = False
+        if before.get("programs") == programs:
+            say(f"the poster's program in {REVIEW_LIB} is this kit's")
+        else:
+            step(f"set -e\ninstall -d -o root -g root -m 755 {REVIEW_LIB}\n" + "".join(
+                f"install -o root -g root -m 644 {shlex.quote(os.path.join(kit, name))} {REVIEW_LIB}/{name}\n"
+                for name in REVIEW_PROGRAMS), "the poster's program")
+            changed = True
+            say(f"installed the poster's program in {REVIEW_LIB}, owned by root")
+        if before.get("unit") == hashlib.sha256(unit.encode()).hexdigest():
+            say(f"the service {REVIEW_SERVICE} is written as it should be")
+        else:
+            folder = tempfile.mkdtemp(prefix="founderizer-review-")
+            try:
+                one = os.path.join(folder, REVIEW_SERVICE + ".service")
+                with open(one, "w", encoding="utf-8") as f:
+                    f.write(unit)
+                step(f"set -e\ninstall -o root -g root -m 644 {shlex.quote(one)} {REVIEW_UNIT}\n"
+                     f"systemctl daemon-reload\n", f"the service {REVIEW_SERVICE}")
+            finally:
+                shutil.rmtree(folder, ignore_errors=True)
+            changed = True
+            say(f"wrote the service {REVIEW_SERVICE}")
+        made = made or changed
+        if has_key:
+            service = "on"
+            if not (changed or new_key) and before.get("started") == mark and before.get("enabled") == "enabled" \
+                    and before.get("active") == "active":    # "activating" (a crash loop) or "inactive" starts again
+                say(f"the service {REVIEW_SERVICE} is enabled, as {REVIEW_USER}")
+            else:
+                made = True
+                try:                # from the enable on, each stop leaves the service stopped and disabled, and says so
+                    step("set -e\nsystemctl enable %(s)s >/dev/null 2>&1\n"
+                         "systemctl reset-failed %(s)s >/dev/null 2>&1 || true\n"
+                         "systemctl restart %(s)s\nsleep %(t)d\n" % {"s": REVIEW_SERVICE, "t": REVIEW_SETTLE},
+                         f"the start of the service {REVIEW_SERVICE}", timeout=120)
+                    if review_read(run, changed=f"The service {REVIEW_SERVICE} was enabled and started just before."
+                                   ).get("active") != "active":   # a crash loop reads "activating" (Restart=)
+                        raise Stop(f"the poster does not run {REVIEW_SETTLE} seconds after its start. Read `journalctl "
+                                   f"-u {REVIEW_SERVICE} -n 30` on this machine.")
+                    step(f"set -e\nprintf '%s\\n' {mark} > {REVIEW_LIB}/started\n"
+                         f"chown root:root {REVIEW_LIB}/started\nchmod 644 {REVIEW_LIB}/started\n",
+                         "the mark of the poster's start")
+                except Stop as stop:
+                    raise Stop(f"{stop} {down()}") from None
+                say(f"started the service {REVIEW_SERVICE} as {REVIEW_USER}")
+    hold()
+    restart = ""
+    if before.get("socket") != f"{hub_user}:{REVIEW_USER}:660:socket":      # as the hub makes it in that folder
+        restart = ("restart the hub: it opens the socket of the review verdicts only when it starts, and until then "
+                   "the review check gets no verdict")
+        say(restart)
+    return {"state": "made" if made else "there", "key": has_key, "service": service, "why": "; ".join(why),
+            "fingerprint": review_fingerprint(run) if has_key else "", "hub": restart}
+
+
+def review_off_script():
+    """Everything of `review-poster on` away, each line safe to run again: the service first, so that no process of
+    the user is left, then the unit, the key with the poster's folder, the program, the verdict folder, and the user
+    and its group, and root's record of them last, so that an `off` that was cut short can run again."""
+    return ("set -e\n"
+            "systemctl disable --now %(s)s >/dev/null 2>&1 || true\n"
+            "rm -f %(unit)s\n"
+            "systemctl daemon-reload\n"
+            "rm -rf -- %(state)s %(lib)s %(verdicts)s\n"
+            "if id -u %(u)s >/dev/null 2>&1; then userdel %(u)s; fi\n"
+            "if getent group %(u)s >/dev/null 2>&1; then groupdel %(u)s; fi\n"
+            "rm -f %(made)s\n") % {
+                "made": REVIEW_MADE, "s": REVIEW_SERVICE, "unit": REVIEW_UNIT, "state": REVIEW_STATE, "lib": REVIEW_LIB,
+                "verdicts": REVIEW_VERDICTS, "u": REVIEW_USER}
+
+
+def review_off(run=None):
+    """`review-poster off`, as root on the hub's machine: the service stopped and disabled, and its unit, the key,
+    both folders, the program, the user and its group removed. A machine that has none of them is left as it is.
+    The hub's verdict socket goes with its folder: the hub then answers no poster, and opens none at its next start.
+    It removes only what `on` made: where root's record (REVIEW_MADE) is not there, a user, group, folder, unit,
+    program folder or service of these names is somebody else's, and a stop before any change. A machine that cannot be read is a stop too.
+    Returns {"state": "off"|"there"}: "there" when nothing was there to remove."""
+    run = review_timed(run or _shell)
+    before = review_read(run)
+    parts = ("user", "group", "verdicts", "folder", "key", "unit", "started", "lib", "made")
+    if not before.get("made") and not review_unrecorded(before):
+        say(f"this machine has no review poster: no user {REVIEW_USER}, no folder, no key and no service")
+        return {"state": "there"}
+    if before.get("made") not in REVIEW_MADE_AS:
+        found = ", ".join(review_unrecorded(before)) or "a record that is not root's"
+        raise Stop(f"this machine has parts with the review poster's names ({found}), and no record of root's "
+                   f"({REVIEW_MADE}, {REVIEW_MADE_AS[0]}) that `review-poster on` made them: this command removes only "
+                   f"what that one made. Nothing was changed.")
+    code, out, err = run(review_off_script(), timeout=300)
+    after = review_read(run, changed=f"The removal ran just before (exit {code}), so parts of the review poster can "
+                        f"be gone and others left: run `review-poster off` again.")
+    left = [k for k in parts if after.get(k)]
+    if code != 0 or left:
+        raise Stop(f"the review poster could not be removed whole (left: {', '.join(left) or 'not known'}): "
+                   f"{(err or out or 'no output').strip()[-300:]}")
+    say(f"stopped the service {REVIEW_SERVICE} and removed the key, the folders {REVIEW_STATE} and {REVIEW_VERDICTS}, "
+        f"the program and the user {REVIEW_USER}")
+    return {"state": "off"}
+
+
 # ---------------------------------------------------------------- Founderizer Cloud: the hub's root steps (C2a)
 #
 # A cloud hub has no SSH and no Tailscale (founderizer-plans, founderizer-cloud-release-2026-12-06/PLAN-v2.md, and its
@@ -9951,6 +10598,40 @@ def cmd_central_vault(args):
                       "fleet": done["fleet"]}), flush=True)
 
 
+def cmd_review_poster(args):
+    """review-poster on|off, as root on the hub's Linux machine, from root's own clone. Its last line on standard
+    output is always one JSON object: {"ok": true, "state", ...}, or {"ok": false, "error": "<one sentence>"} with a
+    non-zero exit. Every line before it is progress. With --key-stdin the review App's key is read from standard
+    input, at most REVIEW_KEY_MOST bytes, and no line of this command holds a byte of it. One `on` or `off` runs at a
+    time (REVIEW_LOCK): a second one changes nothing and says why."""
+    try:
+        if platform.system() != "Linux":
+            raise Stop("the review poster runs on the hub's Linux server, and this machine is not one.")
+        if os.geteuid() != 0:
+            raise Stop(f"run it as root on the hub's machine: sudo python3 {ROOT_KIT}/hubsetup.py review-poster "
+                       f"{args.turn}")
+        if os.path.realpath(KIT) != ROOT_KIT or not root_owned(ROOT_KIT):
+            raise Stop(f"the review poster is set up only from root's own clone, {ROOT_KIT}, which kit-clone makes: "
+                       f"never from a folder that the hub's user can change")
+        if args.turn == "off":
+            if args.key_stdin or args.app_id is not None:
+                raise Stop("review-poster off takes no key. Nothing was changed.")
+            with one_run(REVIEW_LOCK, REVIEW_BUSY):
+                done = review_off()
+        else:
+            key = sys.stdin.buffer.read(REVIEW_KEY_MOST + 1) if args.key_stdin else None
+            with one_run(REVIEW_LOCK, REVIEW_BUSY):
+                done = review_on(hub_user=args.hub_user, key=key, app_id=args.app_id)
+    except Stop as e:
+        print(json.dumps({"ok": False, "error": str(e)}), flush=True)
+        raise
+    except Exception as e:          # never a trace on the last line, and never a value of the failing frame
+        print(json.dumps({"ok": False, "error": f"review-poster {args.turn} stopped ({type(e).__name__})."}),
+              flush=True)
+        raise Stop(f"review-poster {args.turn} stopped ({type(e).__name__}).") from None
+    print(json.dumps(dict({"ok": True}, **done)), flush=True)
+
+
 def cmd_connect(args):
     """connect on|off, as root on the hub's Linux machine, from root's own clone. The owner's app reads its last line
     on standard output, which is always one JSON object: {"ok": true, "state", ...}, or {"ok": false, "error": "<one
@@ -10849,6 +11530,14 @@ def main(argv=None):
                                                         "service")
     cn.add_argument("--hub-user", default="fleet", help="the user the hub runs as: it makes the hub's socket")
     cn.set_defaults(fn=cmd_connect)
+    rp = sub.add_parser("review-poster", help="as root on the hub's host, from root's own clone: the review poster's "
+                                              "own user, its folders, the review App's key and its service")
+    rp.add_argument("turn", choices=("on", "off"), help="on: the user, the folders, the key that comes with "
+                                                        "--key-stdin, and the service; off: all of them removed")
+    rp.add_argument("--hub-user", default="fleet", help="the user the hub runs as: it makes the verdict socket")
+    rp.add_argument("--key-stdin", action="store_true", help="read the review App's .pem key from standard input")
+    rp.add_argument("--app-id", type=int, help="with --key-stdin: the review App's id, a number")
+    rp.set_defaults(fn=cmd_review_poster)
     one = sub.add_parser("repository")
     for what, why in (("tree", "the copy of Founderizer that this installer runs from"),
                       ("bare", "the bare repository that every machine of this fleet fetches from"),

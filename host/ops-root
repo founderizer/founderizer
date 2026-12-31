@@ -1233,6 +1233,7 @@ CHECKS = {
     "app-new": lambda a: check_app_new(a),
     "app-check": lambda a: [check_app_name(one(a, "app-check", "the app's name"))],
     "unit-new": lambda a: [check_new_app_name(one(a, "unit-new", "the app's name"))],
+    "review-poster-key": lambda a: check_review_key(a),
     "env-new": lambda a: check_env(a, "env-new"),
     "env-add": lambda a: check_env(a, "env-add"),
     "runner-new": lambda a: [check_app_name(one(a, "runner-new", "the app's name"))],
@@ -2195,6 +2196,96 @@ def do_pro(req, data):
         f.flush()
         status, out = run(["pro", "attach", "--attach-config", f.name])
     return checked((status, out.replace(token, "<token>")), "Ubuntu Pro attached")
+
+
+# The review poster's App key (plan T-12848, D4), on the hub's own server, which is rule-only: the one command of
+# root's own kit that takes it, with the key on its stdin and the App's id as its only word of the caller's. The key is
+# in no argument, no file of this program and no line that goes back: only the command's last line does, when it is
+# the JSON object that the command ends with, and then only its known fields.
+REVIEW_KIT = "/usr/local/lib/founderizer-kit/hubsetup.py"      # hubsetup.ROOT_KIT: root's own clone (kit-clone)
+REVIEW_WAIT = 300               # seconds for the command: its longest step, the start of the service, has 120
+REVIEW_KEY_MAX = 16384          # bytes of a key, as hubsetup.REVIEW_KEY_MOST
+REVIEW_KEY_PART = 24            # characters of the key's body in a row that no answer of the form holds
+REVIEW_PEM = re.compile(rb"-----BEGIN (RSA |)PRIVATE KEY-----\n(?:[A-Za-z0-9+/=]{1,76}\n)+"
+                        rb"-----END \1PRIVATE KEY-----\n")
+REVIEW_APP_ID = re.compile(r"[1-9][0-9]{0,11}", re.ASCII)       # as the command takes it: a number below 10 ** 12
+REVIEW_SAID = re.compile(r"[ -~]{0,200}")                       # a value of the line: one short line of ASCII
+REVIEW_WORDS = ("why", "fingerprint", "hub")    # those values: why the service is off, the key's fingerprint, and that
+                                                # the hub must start again; each "" where there is nothing to say
+REVIEW_ERROR = 1000             # characters of the command's own sentence of a stop
+
+
+def check_review_key(args):
+    if len(args) != 2 or not re.fullmatch("app:" + APP_NAME.pattern + ":" + ENV_NAME.pattern, args[0]) or \
+            not REVIEW_APP_ID.fullmatch(args[1]):
+        raise Refused("review-poster-key takes the name of the key at the door, app:<app>:<NAME>, and the review "
+                      "App's id, a number: no path, no option and no other word")
+    return [args[0], args[1]]
+
+
+def review_line(status, out):
+    """The command's last line as its JSON object, cut to the fields that it has: (True, the line of a success) or
+    (False, the line of a stop); None when the last line is no such object for this status."""
+    lines = out.strip().splitlines()
+    try:
+        line = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        return None
+    if not isinstance(line, dict):
+        return None
+    if status == 0 and line.get("ok") is True and line.get("state") in ("made", "there") and \
+            type(line.get("key")) is bool and line.get("service") in ("on", "off") and \
+            all(isinstance(line.get(k), str) and REVIEW_SAID.fullmatch(line[k]) for k in REVIEW_WORDS):
+        return True, json.dumps({k: line[k] for k in ("ok", "state", "key", "service", *REVIEW_WORDS)})
+    if status != 0 and line.get("ok") is False and isinstance(line.get("error"), str):
+        return False, json.dumps({"ok": False, "error": line["error"][:REVIEW_ERROR]})
+    return None
+
+
+def review_spawn(argv, key, timeout):
+    """(status, standard output) of the command, with the key on its stdin. Its standard error is read by nobody: the
+    command says a stop there once more, after its JSON line, and a trace of Python would be there. 124 with no
+    output after `timeout` seconds, 127 with none where the host has no python3."""
+    try:
+        r = subprocess.run(argv, input=key, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
+                           env=dict(ENV))
+    except FileNotFoundError:
+        return 127, ""
+    except subprocess.TimeoutExpired:
+        return 124, ""
+    return r.returncode, r.stdout[-OUT_MAX:].decode("utf-8", "replace")
+
+
+@form("review-poster-key", help="the review App's key to the review poster, on the hub's own server: "
+                                "<app:<app>:<NAME>, the key's name at the door> <the App's id>, the key on stdin "
+                                "(the door's); the answer is the JSON line of hubsetup.py review-poster on")
+def do_review_key(req, data):
+    key = data or b""
+    if len(key) > REVIEW_KEY_MAX or not REVIEW_PEM.fullmatch(key):
+        raise Refused("review-poster-key needs the review App's key on stdin, one .pem file (the door's)")
+    kit = P(REVIEW_KIT)
+    if os.path.islink(kit) or not os.path.isfile(kit):
+        raise Refused(f"this host has no {REVIEW_KIT}: the review poster is set up on the hub's own server, from "
+                      f"root's own clone")
+    status, out = review_spawn(["/usr/bin/python3", kit, "review-poster", "on", "--key-stdin", "--app-id",
+                                req["args"][1]], key, REVIEW_WAIT)
+    if status == 124:
+        raise Failed(f"hubsetup.py review-poster on took longer than {REVIEW_WAIT} seconds and was stopped: read "
+                     f"`systemctl status founderizer-review-poster` on the host before the same call again")
+    found = review_line(status, out)
+    if found is None:
+        raise Failed(f"the command ended with status {status} and no JSON line of its own, so none of what it "
+                     f"printed is passed on: read `journalctl -u founderizer-review-poster -n 30` on the host")
+    # Any REVIEW_KEY_PART characters of the key's body in a row, also across the end of a line, and also where the
+    # line has white space or a written line end between them: whole lines alone let a part of one pass (T-14401, F2).
+    body = "".join(key.decode("ascii").split("\n")[1:-2])
+    said = (found[1], re.sub(r"\\+[nrt]|\s+", "", found[1]))
+    if any(body[at:at + REVIEW_KEY_PART] in text for at in range(max(1, len(body) - REVIEW_KEY_PART + 1))
+           for text in said):
+        raise Failed("the command's JSON line held a part of the key: it is not passed on")
+    if not found[0]:
+        raise Failed(found[1])
+    return found[1]
 
 
 @form("place", help="a new value of a key where the old one is: <file> <NAME> <sha256 of the old value>, the new "
@@ -9078,8 +9169,8 @@ def call(req, data=None):
         raise Refused(f"this host is a machine of the fleet, where agents run and their keys are: {op} "
                       f"{FLEET_REFUSED[op]} here")
     if data is not None and op not in ("file", "self-update", "pro-attach", "runner-register", "place", "unit-new",
-                                       "env-new", "env-add", "runner-new", "vhost-new", "script", "run", "look",
-                                       "backup-script-install"):
+                                       "review-poster-key", "env-new", "env-add", "runner-new", "vhost-new", "script",
+                                       "run", "look", "backup-script-install"):
         raise Refused(f"{op} takes nothing on stdin")
     if not f["write"]:
         return f["run"](req, data)

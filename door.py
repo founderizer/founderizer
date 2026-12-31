@@ -308,6 +308,34 @@ def same_ref(a, b):
     return isinstance(a, str) and isinstance(b, str) and a.lower() == b.lower()
 
 
+# The review App's key as its saved value has it (review-poster-key): "pem:" and base64, as the app saves an App key,
+# or the .pem file's own text, whose line ends a key card may have turned into other white space. One run of the body's
+# characters between the two lines, so that no value makes the match go back over it: three runs of white space
+# around the body took the cube of a long value's length, 179 seconds of the door for 8000 spaces (T-14401, F1).
+REVIEW_KEY_TEXT = re.compile(r"-----BEGIN (RSA |)PRIVATE KEY-----([A-Za-z0-9+/=\s]+)-----END \1PRIVATE KEY-----",
+                             re.ASCII)
+
+
+def review_pem(value):
+    """The bytes of the one PEM that `value` holds, as hubsetup.py review-poster takes a key on its stdin: its lines
+    of 64 characters, each ended by a line feed. None for any other value, and for one longer than four keys, which
+    is not read. Only white space changes."""
+    if not isinstance(value, str) or len(value) > 4 * door_targets.OPS_ROOT.REVIEW_KEY_MAX:
+        return None
+    try:
+        found = REVIEW_KEY_TEXT.fullmatch(door_providers.app_pem(value).strip())
+    except (door_providers.Stop, ValueError):
+        return None
+    if not found or not (found.group(2)[0].isspace() and found.group(2)[-1].isspace()):
+        return None             # as a .pem file has it: white space after its first line and before its last
+    body = "".join(found.group(2).split())
+    lines = [body[at:at + 64] for at in range(0, len(body), 64)]
+    pem = "\n".join([f"-----BEGIN {found.group(1)}PRIVATE KEY-----", *lines,
+                     f"-----END {found.group(1)}PRIVATE KEY-----", ""]).encode("ascii")
+    ops_root = door_targets.OPS_ROOT
+    return pem if len(pem) <= ops_root.REVIEW_KEY_MAX and ops_root.REVIEW_PEM.fullmatch(pem) else None
+
+
 # The GitHub App of one repository (the order of `main` on GitHub, M2, row 6: the developer agents' App of the
 # product's source): GitHub makes it from the owner's press on its manifest page, and the door makes its key from the
 # one-time code, so that the key passes neither the owner's Mac nor the hub. It holds exactly these permissions, as
@@ -1908,7 +1936,7 @@ class Door:
         if not app:
             raise Refused(f"{name} holds a login, or a key that the central vault keeps as a database's or a "
                           f"provider's: it goes in no app")
-        if given.startswith("pem:"):
+        if given.startswith("pem:") and source != "review-key":
             raise Refused(f"{name} names the key of a GitHub App: it goes in no app")
         try:
             held = self.keep_names(access)
@@ -1941,6 +1969,28 @@ class Door:
             whose = "database's" if str(known).startswith("db:") else "provider's"
             raise Refused(f"{name} holds the value of a key that the door knows as {known}: a {whose} key goes in "
                           f"no app, so tell the owner, who makes another key for {name}")
+        if source == "review-key":      # review-poster-key: one PEM, as the app saves an App key or as the file is
+            pem = review_pem(given)
+            if pem is None:
+                raise Refused(f"{name} does not hold the private key of a GitHub App, a .pem file: it goes to no "
+                              f"review poster")
+            # The marks know the door's own App key by the text that the door holds, "pem:" and base64. The same key
+            # saved as its .pem text has another mark, so each key of an App of the door's is compared as the one
+            # PEM that review_pem makes of it (T-14401, F4).
+            for own, c in sorted(credentials.items()):
+                held_ref = c.get("secret") if isinstance(c, dict) else None
+                if not own.lower().startswith("github:") or not isinstance(held_ref, str) or \
+                        not REF.fullmatch(held_ref) or not os.path.exists(value_file(held_ref)):
+                    continue        # no App of the door's, or a key that the door does not hold: no value to compare
+                try:
+                    theirs = read_secret_record(value_file(held_ref))[0]
+                except (OSError, ValueError):
+                    raise Refused(f"the door cannot read its own key of {own}, so it cannot tell that {name} is "
+                                  f"another key: it goes to no review poster now") from None
+                if hmac.compare_digest(review_pem(theirs) or b"", pem):
+                    raise Refused(f"{name} holds the key of the door's own GitHub App, {own}: it goes to no review "
+                                  f"poster, so tell the owner, who saves the review App's own key as {name}")
+            return pem
         return given.encode()
 
     def runner_input(self, access, value):

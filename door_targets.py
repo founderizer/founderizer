@@ -76,6 +76,9 @@ DOOR_ONLY = {"self-update", "place", "pro-attach", "runner-register"}
 # there (new-projects plan N4): never the caller's.
 HOST_CONTENT = ("file", "unit-new", "vhost-new", "script", "run", "look")
 DOOR_VALUE = ("env-new", "env-add")
+# The one host form that takes the review App's key (plan T-12848, D4): the door sends the key that the owner saved for
+# it, and only to the hub's own server, where the review poster runs.
+REVIEW_KEY_FORM = "review-poster-key"
 # Host forms that arm the rollback timer before they run, whatever they do: a host that answers the door after one of
 # them did not lock the door out, so the door ends the countdown then (door.py, Door.timer_off).
 TIMED_FORMS = ("script", "run")
@@ -561,6 +564,19 @@ def decide_host(access, agent, me, host, op, args, never, content=None, lookups=
                 return refused(f"no key of yours is saved for the door as {name}: ask the owner for it with "
                                f"request_secret, with door {name}", **common)
             value = ("key", name)
+    elif op == REVIEW_KEY_FORM:     # the caller's own saved key, and only to the hub's own server
+        if content:
+            return refused(f"{op} takes no content: the door sends the key that the owner saved as {checked[0]}",
+                           **common)
+        own = (lookups or {}).get("own_server")       # by address, however it is written (door.own_server)
+        at_hub = isinstance(h.get("address"), str) and bool(h.get("address")) and \
+            h.get("address") == (access.get("hub") or {}).get("address")       # no address on both sides is no hub
+        if (own(h) if own else "hub" if at_hub else None) != "hub":
+            return refused(f"{op} runs on the hub's own server only, and {host} is not it", **common)
+        if checked[0] not in (me.get("providers") or []) or checked[0] not in (access.get("credentials") or {}):
+            return refused(f"no key of yours is saved for the door as {checked[0]}: ask the owner for it with "
+                           f"request_secret, with door {checked[0]}", **common)
+        value = ("review-key", checked[0])
     elif op == "runner-new":        # N6: only the repository that the door made for this app, by its own record
         if content:
             return refused("runner-new takes no content: the door sends its tokens", **common)
