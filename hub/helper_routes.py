@@ -3076,12 +3076,11 @@ class HelperRoutes:
             if stored and attempt == t["attempt"] and t["state"] not in TERMINAL:
                 with area("activity"):
                     activity(tid)
-            for data, ts in limits:
-                start_limit(agent, data["resets_at"], tid, ts)
+            left = [start_limit(agent, data["resets_at"], tid, ts, attempt, session) for data, ts in limits]
             if attempt == t["attempt"] and t["state"] not in TERMINAL:
-                sign_in_refusal_note(tid, attempt, taken, now(), agents()[agent].get("runtime"))
+                sign_in_refusal_note(tid, attempt, taken, now(), agents()[agent].get("runtime"), left=any(left))
             if own_runtime_task(agents()[agent], t["needs"]):
-                account_refusal_note(agent, taken, now())
+                account_refusal_note(agent, left_records(agent, taken, session, tid, attempt), now())
             if signed_out:
                 # A turn that its provider refused for want of a sign-in: the machine's reading says so on its own
                 # clock, up to five minutes later, and the hold and the line's word wait for that reading
@@ -3114,19 +3113,22 @@ class HelperRoutes:
     def helper_limit(self, agent):
         """A usage limit that the helper read in a session with no task, such as the manager's. A limit of a runtime
         that the agent no longer runs is not held (owner feature runtime_switch): until its update, the helper of a
-        switched agent still reads the previous runtime's session, whose account is not the new runtime's."""
+        switched agent still reads the previous runtime's session, whose account is not the new runtime's. `account`:
+        the one that the session started on (account_left); an earlier helper sends none."""
         if agent not in agents():
             return self.json(404, {"error": "unknown agent"})
         if not self.allowed(agent):
             return
         f = self.form()
-        reset, runtime, at = f.get("resets_at"), f.get("runtime"), f.get("at")
+        reset, runtime, at, account = f.get("resets_at"), f.get("runtime"), f.get("at"), f.get("account")
         for name, value in (("resets_at", reset), ("at", at)):
             if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool)
                                       or not math.isfinite(value)):
                 return self.json(400, {"error": f"{name} must be a number or null"})
         if runtime is not None and not isinstance(runtime, str):
             return self.json(400, {"error": "runtime must be a runtime name or null"})
+        if account is not None and not isinstance(account, str):
+            return self.json(400, {"error": "account must be an account key or null"})
         with LOCK:
             # The helper reads the manager's whole transcript again after a restart, so a report can be of an episode
             # that the hub held or ended already: with a reset time, that one starts nothing (plan C1, in place of the
@@ -3143,7 +3145,7 @@ class HelperRoutes:
                                             f"AND {LIMIT_ROUTE_SQL}='primary' AND (ended IS NULL OR ? IS NULL OR "
                                             "ended>=?)", (agent, reset, at, at))        # its own route
             if (runtime is None or runtime == agents()[agent].get("runtime")) and not seen:
-                start_limit(agent, reset, at=at)
+                start_limit(agent, reset, at=at, account=account)
             lim = active_limit(agent)
         return self.json(200, {"ok": True, "until": lim["until"] if lim else None})
 

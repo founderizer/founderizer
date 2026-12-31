@@ -725,7 +725,8 @@ def migrate(schema_stepped=False):
                         # a renewal of the same account while its agents work (start_renewal; db.py)
                         "renew": "INTEGER", "phase": "TEXT", "check_at": "INTEGER", "expected_org": "TEXT",
                         "account_org": "TEXT", "ends_before": "INTEGER", "ends_after": "INTEGER", "reason": "TEXT",
-                        "signed_in": "INTEGER", "held": "INTEGER", "checked": "REAL", "check_only": "INTEGER"},
+                        "signed_in": "INTEGER", "held": "INTEGER", "checked": "REAL", "check_only": "INTEGER",
+                        "keeps": "INTEGER"},    # a switch that keeps the old account until the new one is in
         # the first agent of a Mac (mac_setups), and whether its sitting has ChatGPT: null is an app from before the choice
         "join_codes": {"agent": "TEXT", "runtime": "TEXT", "chatgpt": "INTEGER",
                        "cloud": "INTEGER"},     # 1: a cloud code for one name and one private address (C-M3)

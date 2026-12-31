@@ -1417,16 +1417,22 @@ def liveness(t0):
             # loop. fresh_refusal keeps a running turn, a prompt, a job and a background command.
             runtime = runtime_label((agents().get(owner) or {}).get("runtime"))
             # its provider refused the account that it was signed in with (its entry's account_refusals)
-            account = (sign_in_refusal(t) or {}).get("code") in \
+            refused = sign_in_refusal(t) or {}
+            account = refused.get("code") in \
                 runtime_fact((agents().get(owner) or {}).get("runtime"), "account_refusals", ())
-            new_attempt(t, SIGNED_IN, (f"{runtime} refused the account that you were signed in with, and you are "
-                                       f"signed in again" if account else f"You were not signed in to {runtime}, and "
-                                       f"you are signed in again") + f". Continue {tref(tid)}: your last session "
-                        f"stopped at " + ("that refusal" if account else "\"Not logged in\"") + ", at the start of a "
-                        "turn or part-way through one, so its last turn may have done some of its steps. First check "
-                        "what was already done (rule 9): never repeat an outside action that already happened.")
+            why, stop = (("You use another provider account now, and your last session still ran on the one before",
+                          "the usage limit of that account") if refused.get("left") else
+                         (f"{runtime} refused the account that you were signed in with, and you are signed in again",
+                          "that refusal") if account else
+                         (f"You were not signed in to {runtime}, and you are signed in again", "\"Not logged in\""))
+            new_attempt(t, SIGNED_IN, f"{why}. Continue {tref(tid)}: your last session stopped at {stop}, at the "
+                        "start of a turn or part-way through one, so its last turn may have done some of its steps. "
+                        "First check what was already done (rule 9): never repeat an outside action that already "
+                        "happened.")
             kv_set(SIGN_IN_REFUSED + str(tid), None)
-            log("hub", f"{tref(tid)} starts again in a new session on {owner}: its turns ended at the sign-in")
+            log("hub", f"{tref(tid)} starts again in a new session on {owner}: " +
+                ("its session was on the account that the agent left" if refused.get("left") else
+                 "its turns ended at the sign-in"))
             continue
         if is_conversation_task(t):
             # AUTONOMY.md P2: its live path is its conversation, whose next message or reply ends it; a session of

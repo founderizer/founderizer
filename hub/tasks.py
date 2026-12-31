@@ -2692,7 +2692,7 @@ def hold_task(agent, task_id, account, t0):
     log("hub", f"{tref(task_id)} on {agent} alone waits until {clock(until)}: its usage limit came back")
 
 
-def spread_limit(agent, route, cause, until, known, t0):
+def spread_limit(agent, route, cause, until, known, t0, group=None):
     """One account, one allowance: hold the other routes that spend it, with the same reset and this report as their
     cause. Returns (the rows that it wrote, the words for why it wrote none).
 
@@ -2706,8 +2706,10 @@ def spread_limit(agent, route, cause, until, known, t0):
     The manager is never held this way. A wrong spread onto a worker delays that worker until a reset; a wrong one
     onto the manager stops the fleet, and the hub would be deriving it from a report it cannot attribute to a window
     (one_allowance). The manager reads its own account in see_capacity and in allowance_sweep's message, and its own
-    session reports its own limit when it reaches it."""
-    g = account_group(agent, route)
+    session reports its own limit when it reaches it.
+
+    `group`: the account (account_groups) of a limit that is not of the one that the route spends now (left_limit)."""
+    g = group or account_group(agent, route)
     if not g:
         return [], "its runtime names no provider account, so the hub knows of no other agent on that allowance"
     others = [(name, r) for name, r in g["routes"] if (name, r) != (agent, route) and name != manager_name()]
@@ -2770,7 +2772,7 @@ def held_sentence(rows):
             f"allowance, so the hub holds {what} until then too.")
 
 
-def start_limit(agent, resets_at, task_id=None, at=None):
+def start_limit(agent, resets_at, task_id=None, at=None, attempt=None, session=None, account=None):
     """A session reported a usage limit. Hold the work of the route that it ran on until the reset, or without one
     for the hub's own time (limit_floor), and with it the other routes that spend the same provider allowance
     (spread_limit). In the hour after readings ended a hold of this account before its reset, a limit of the agent's
@@ -2795,16 +2797,35 @@ def start_limit(agent, resets_at, task_id=None, at=None):
     compared as they are, though a helper's can be a minute off. One that is some seconds slow drops each refusal of
     that many seconds after the end, and the first one after them holds the account again; time added for it would drop
     those refusals for a clock that is right too.
-    The manager's own limit is shown to the owner by the manager flag, because the manager cannot act on it."""
+    The manager's own limit is shown to the owner by the manager flag, because the manager cannot act on it.
+
+    `attempt`, `session`: the task's attempt and the session whose record it is. `account`: the account that a session
+    with no task started on, when its helper says it. True for the limit of an account that the agent left, which that
+    session still spends (account_left): it holds nothing of the account that the agent uses now (left_limit)."""
     t0 = now()
     route = task_route(task_id)
+    left = account_left(agent, at or t0, session, task_id, attempt, account, resets_at=resets_at) \
+        if route == "primary" else None
+    if left:
+        left_limit(agent, left, resets_at, task_id, at or t0, t0)
+        return True
     account = route_account(agent, route)
+    if account is None and task_id is None and (agents().get(agent) or {}).get("runtime") in RENEW_RUNTIMES:
+        # a reading that failed names the account of before a sign-in (account_unread). No task says later when this
+        # session began (left_limits), so the hold is of that account, and a reading that names another one ends it
+        account = (route_reading(agent, route) or {}).get("account_key")
     freed = limit_freed(account)
     if limit_late(freed, resets_at, at):
         return late_limit(agent, task_id, at, t0)
     if resets_at is not None and resets_at <= t0:
         return
     lim = active_limit(agent, route)
+    # its account can be a new one that the hub has not read, and a reset can be of an account that the agent left: only
+    # this agent waits, until that reading (limit_account)
+    unread = route == "primary" and not has_reset(route_reading(agent, route), resets_at) and (
+        account_unread(agent) or any(has_reset(e, resets_at) for e in accounts_left(agent) if e["key"] != account))
+    if lim and unread:
+        return
     if lim:
         if lim["reset_known"] == 2:
             # the reset that was brought back, also when a reading has moved the hold to a nearer one since
@@ -2843,7 +2864,8 @@ def start_limit(agent, resets_at, task_id=None, at=None):
                                             limit_span(route_reading(agent, route), until) if known else None))
     if task_id:
         limit_said(agent, task_id, until, known, t0)
-    also, why_not = spread_limit(agent, route, cause, until, known, t0) if not alone else \
+    also, why_not = ([], "no usage reading says yet that the limit is of the account that it uses now") if unread else \
+        spread_limit(agent, route, cause, until, known, t0) if not alone else \
         ([], "the last limit with no reset time on this account came from the same session, which has no task")
     # its desktop tasks spend the account of its own route: the spread held its own route, and so all of its work
     screen = route == "screen" and not any(r["agent"] == agent for r in also)
@@ -2882,7 +2904,7 @@ def start_limit(agent, resets_at, task_id=None, at=None):
         (f"; so are {', '.join(names)}, on the same account" if also else ""))
 
 
-def late_limit(agent, task_id, at, t0):
+def late_limit(agent, task_id, at, t0, text=None):
     """A refusal of `at` that is late (limit_late) starts no hold (start_limit), so no reset resumes what it cut. The
     turn-end check lets a task's session go on. A conversation has no such check, so the message that the refusal cut
     goes on here as at a reset. One that a hold holds now waits for its end, and one whose turn still runs for the end
@@ -2893,19 +2915,257 @@ def late_limit(agent, task_id, at, t0):
     if is_conversation_task(t) and q1("SELECT 1 FROM conversation_messages WHERE id=? AND read_at<=?",
                                       (conversation_left(t)["message"], at + READING_AHEAD)):
         with transaction():
-            resume_held({"agent": agent, "route": "task", "task": task_id}, t0)
+            resume_held({"agent": agent, "route": "task", "task": task_id}, t0, text=text)
 
 
 def late_limit_end(agent, task_id, session, t0):
     """A turn of this conversation task ended, and its refusal came in an earlier request, while the turn still ran. If
     that refusal is late now, no hold's end resumes the message that it cut: a hold that stood then ended while the
-    turn ran. So the message goes on here (late_limit)."""
+    turn ran. So the message goes on here (late_limit). So does one that met the limit of an account that the agent
+    left, which held nothing (left_limit)."""
     refused = q1("SELECT ts, json_extract(data, '$.resets_at') resets_at FROM thread_events WHERE task=? AND session=? "
                  "AND type='error' AND json_extract(data, '$.code')='usage_limit' ORDER BY seq DESC LIMIT 1",
                  (task_id, session))
     if refused and limit_late(limit_freed(route_account(agent, task_route(task_id))),
                               refused["resets_at"], refused["ts"]):
         late_limit(agent, task_id, refused["ts"], t0)
+    elif refused and account_left(agent, refused["ts"] or t0, session, task_id, resets_at=refused["resets_at"]):
+        late_limit(agent, task_id, refused["ts"] or t0, t0, text=limit_left_text)
+
+
+# A session that runs while its agent's account is changed ("Switch account" with the helper feature signin_switch ends
+# none) can go on on the account that the agent left. On a Mac a task's session got its access at its start and keeps
+# it, up to some 8 hours (fleet.mac_sign_in). On Linux a running process takes the new sign-in by itself (16 seconds
+# after it was written, measured on 23 November 2026). What such a session says of its account -- a usage limit with its
+# reset, the tokens that it spends, a refusal of the account -- is of the account that the agent left. Kept for the one
+# that the agent uses now, it would hold every agent of that one until a reset of the other.
+ACCOUNTS_LEFT = "accounts_left:"    # kv, with an agent's name after it: account_change's list
+LEFT_FOR = 86400                    # seconds: how long the hub knows an account that an agent left
+LEFT_ROOM = 300                     # seconds after the change in which a session can still be on the account before it
+
+
+def accounts_left(agent):
+    """The accounts of its runtime that this agent left in the last LEFT_FOR seconds, oldest first (account_change)."""
+    raw, t0 = kv_get(ACCOUNTS_LEFT + agent), now()
+    runtime = (agents().get(agent) or {}).get("runtime")
+    return [e for e in json.loads(raw) if e["runtime"] == runtime and t0 - e["until"] < LEFT_FOR] if raw else []
+
+
+def account_change(agent, prior, reading, t0):
+    """The agent's own usage reading, before it is stored in the place of `prior`: when it names another account, the
+    hub keeps the one that the agent left: {"key", "runtime", "from" and "until": when the agent left it, at the
+    earliest and at the latest, "windows": the last ones that it read of it, "went": account_went}. The change was at
+    the end of the sign-in that made it, or up to LEFT_ROOM before the hub knew that end. One that the hub did not
+    start was between the last reading of the earlier account and this one."""
+    runtime = (agents().get(agent) or {}).get("runtime")
+    key, old, read = reading_account(reading), (prior or {}).get("account_key"), (prior or {}).get("collected_at") or 0
+    if runtime not in RENEW_RUNTIMES or model_group(agent) or not key or not old or key == old or \
+            key.split(":")[0] != old.split(":")[0] or (reading.get("collected_at") or 0) < read:
+        return
+    signed = max(finished_sign_in(name, runtime, renewals=False) or 0 for name in sign_in_agents(agent))
+    by_hub = read < signed <= t0
+    until = signed if by_hub else min(reading["collected_at"], t0)
+    first = max(read, signed - LEFT_ROOM) if by_hub else min(read, until)
+    # a stop of the hub before the reading was stored gives the same change again
+    left = [e for e in accounts_left(agent) if e["key"] != old or e["until"] <= read]
+    left.append({"key": old, "runtime": runtime, "from": first, "until": until,
+                 "windows": prior.get("windows") or [], "went": {}})
+    kv_set(ACCOUNTS_LEFT + agent, json.dumps(left[-20:]))
+    log("hub", f"{agent} uses another account now; what its sessions from before say of a limit is of the earlier one")
+
+
+def account_unread(agent):
+    """True while the newest usage reading of this agent can still name the account of before its last sign-in: a limit
+    that a session reports then can be of the new one, and the hub would keep it for the agents of the earlier one."""
+    runtime, reading = (agents().get(agent) or {}).get("runtime"), route_reading(agent, "primary")
+    if runtime not in RENEW_RUNTIMES or model_group(agent) or not reading:
+        return False
+    signed = max(finished_sign_in(name, runtime, renewals=False) or 0 for name in sign_in_agents(agent))
+    return reading.get("error") == IDENTITY_CHANGED or (reading.get("collected_at") or 0) <= signed
+
+
+def has_reset(reading, resets_at):
+    """True when a window of this usage reading has this reset, up to READING_AHEAD seconds off."""
+    return resets_at is not None and any(abs((w.get("resets_at") or 0) - resets_at) <= READING_AHEAD
+                                         for w in (reading or {}).get("windows") or [])
+
+
+def can_have(reading, resets_at, at):
+    """False when a limit met at `at` with this reset is of no window of this usage reading: each one still ran then,
+    and none has it. One that had ended by then has a new reset, which the reading does not know."""
+    windows = (reading or {}).get("windows") or []
+    return resets_at is None or not windows or has_reset(reading, resets_at) or \
+        any((w.get("resets_at") or 0) <= at for w in windows)
+
+
+def account_left(agent, at, session=None, task_id=None, attempt=None, account=None, current=None, resets_at=None):
+    """The account that this agent left and that a session of it still spent at the time `at` (one of accounts_left), or
+    None: it spent the one that the agent uses now (`current`, by default by the newest reading).
+
+    An attempt that the hub started after the change is on the new account: its session began after it. So is a session
+    whose first record is more than LEFT_ROOM after it. One from before it spends the earlier account to its end on a
+    Mac, and on Linux only up to LEFT_ROOM after the change. A mistake here costs one start: the hub starts the task
+    again (left_limit), and that attempt is from after the change.
+
+    The times come first: a session never spent an account that its agent began to use later, and that was at the
+    "from" of the account before it, at the earliest. For a task's own session on a Mac its first record counts here,
+    because it keeps the access of its start, and for each other one `at`, which can be long ago in a batch that comes
+    late.
+
+    After two changes that lead back to the first account (A, B, A) that one is in the list and is the current one too.
+    A session from before the first change is on it. In the minutes of a change a session can be on either, and is taken
+    for the one that the agent left.
+
+    `resets_at`: the reset of the limit that the session met. It decides between the accounts that the times leave. For
+    a task's own session on a Mac that is one, but for the minutes of a change, and there it is the earliest one that
+    can have this reset (can_have): an earlier account can have a new window since the change, which the hub does not
+    know, with the reset of a later one. The account that the agent uses again is it only with a window of its own
+    reading, because a mistake there holds every agent of it. For each other session, when the reset is one of the
+    windows of the account that the agent uses now, or of one that it left, and not of both, it says which account that
+    was, better than `account`: a window that began between a sign-in and the first reading after it has the name of
+    the earlier one.
+
+    A session with no records at the hub is judged by `account`, the account that it is known to have started on or to
+    have spent. A conversation and a standing session go on in a new window after the change, so what one says after the
+    hub had it go on (account_went) is of the new account."""
+    left = accounts_left(agent)
+    if not left:
+        return None
+    current = current or route_account(agent)
+    seen = read_rows("SELECT task, attempt, MIN(COALESCE(ts, created), created) began FROM thread_events WHERE "
+                     "type='session' AND json_extract(data, '$.session_id')=? ORDER BY id", (session,)) \
+        if session else []
+    began = min((r["began"] for r in seen), default=None)
+    if task_id is None and seen:
+        task_id, attempt = seen[-1]["task"], seen[-1]["attempt"]
+    if began is None and session and task_id:       # its first record gave no session id
+        row = read_row("SELECT MIN(COALESCE(ts, created), created) began FROM thread_events WHERE task=? AND attempt=? "
+                       "AND session=? ORDER BY seq LIMIT 1", (task_id, attempt, session))
+        began = row["began"] if row else None
+    t = read_row("SELECT * FROM tasks WHERE id=?", (task_id,)) if task_id else None
+    who = went_key(t)
+    started = None if t is None or is_conversation_task(t) else read_row(
+        "SELECT created FROM attempts WHERE task=? AND attempt=?", (task_id, attempt or t["attempt"]))
+    named = t is None and account in [e["key"] for e in left]
+    if t is None and account is not None and account == current and not named:
+        return None
+    row = read_row("SELECT data FROM machine_status WHERE agent=?", (agent,))
+    stays = bool(row) and server_kind(json.loads(row["data"])) == "mac" and (
+        began is not None or started is not None or named)
+    first = began if stays and began is not None else at        # it was on the account of this time
+    of_task = stays and started is not None                     # and stays on it to its end
+    last = max(first, started["created"]) if of_task else at    # it took its account at this time at the latest
+    since = [0] + [e["from"] for e in left]     # when the agent can have begun to use each of them, and then `current`
+    reading = route_reading(agent, "primary")
+    of_current = last >= since[-1] and has_reset(reading, resets_at)
+    left = [e for e, use in zip(left, since) if last >= use and not (
+        started is not None and started["created"] >= e["until"] or
+        began is not None and began > e["until"] + LEFT_ROOM or at > e["went"].get(who, at))]
+    if of_task:
+        others = [e for e in left if e["key"] != current]
+        for e in left:
+            if e["key"] != current and can_have(e, resets_at, at):
+                return e
+            if e["key"] == current and (resets_at is None or has_reset(reading, resets_at)):
+                return None
+        return others[0] if others else None
+    of_reset = [e for e in left if e["key"] != current and has_reset(e, resets_at)]
+    if of_reset and not of_current:
+        return of_reset[-1]
+    if of_current and not of_reset:
+        return None
+    for e in left:
+        if stays and named and e["key"] != account or not stays and at > e["until"] + LEFT_ROOM:
+            continue
+        if e["key"] != current:
+            return e
+        if first < e["until"]:
+            return None             # the agent uses it again, and the session is on it since before it was left
+    return None
+
+
+def went_key(t):
+    """The name in account_change's "went" of a session that goes on with no new attempt: the conversation of its task
+    row `t`, or the agent's standing one, with no task. A task's own session has none, because its attempt says it."""
+    return "standing" if t is None else f"C-{t['source_conversation']}" if is_conversation_task(t) else ""
+
+
+def account_went(agent, left, who, t0):
+    """The hub had the session `who` (went_key) go on after the limit of the account that the agent left. True the first
+    time (account_left)."""
+    rows = accounts_left(agent)
+    first = [e["went"].setdefault(who, t0) for e in rows if e["until"] == left["until"]] == [t0]
+    kv_set(ACCOUNTS_LEFT + agent, json.dumps(rows))
+    return first
+
+
+def left_limit(agent, left, resets_at, task_id, at, t0):
+    """A session from before a change of the agent's account reached the usage limit of the account that the agent left
+    (`left`, account_left). Nothing of it is written to the account that the agent uses now: no hold, no reset, and no
+    word that its work waits. A task starts again, one time, in a new session, which is on the new account
+    (sign_in_refusal_note, liveness); while that one is at its own limit the task waits for it, as every task. A
+    conversation goes on in its next window, and a standing session reads one line.
+
+    The account that reached the limit keeps it: one row with that account, which ends at once for this agent, as
+    leave_limit ends it, and a hold of each other agent that still uses that account (spread_limit). That one only when
+    the reset is of a window of that account, and of none of the new one's: a wrong word here would hold an agent that
+    has room."""
+    t = q1("SELECT * FROM tasks WHERE id=?", (task_id,)) if task_id else None
+    also = []
+    if resets_at is not None and resets_at > t0 and not q1(
+            "SELECT 1 FROM agent_limits WHERE agent=? AND account=? AND reset_known=1 AND abs(until-?)<=?",
+            (agent, left["key"], resets_at, READING_AHEAD)):
+        cause = ins("INSERT INTO agent_limits(agent,since,until,reset_known,task,route,account,span,ended,resumed) "
+                    "VALUES(?,?,?,1,?,'primary',?,?,?,?)", (agent, t0, resets_at, task_id, left["key"],
+                                                            limit_span(left, resets_at), t0, t0))
+        group = account_groups().get(left["key"])
+        if group and (has_reset(left, resets_at) or has_reset(group["reading"], resets_at)) and \
+                not has_reset(route_reading(agent, "primary"), resets_at):
+            also, _ = spread_limit(agent, "primary", cause, resets_at, 1, t0, group=group)
+    if also:
+        many, names = len(also) > 1, " and ".join(limit_words(r) for r in also)
+        emit(manager_name(), "say", f"[hub] {agent} uses another provider account now, and a session of it from before "
+             f"that change reached the usage limit of the earlier account. {agent} goes on. {names} still "
+             f"{'use' if many else 'uses'} that account, so the hub holds {'their' if many else 'its'} work until "
+             f"{clock(resets_at)}.", extra=LATER_SAY)
+    log("hub", f"a session of {agent}{f' ({tref(task_id)})' if task_id else ''} reached the usage limit of the account "
+        f"that {agent} left; its new account is not held" +
+        (f"; {', '.join(limit_words(r) for r in also)} on the earlier one until {clock(resets_at)}" if also else ""))
+    if t is None:
+        if account_went(agent, left, went_key(t), t0):
+            emit(agent, "say", "[hub] Your last turn stopped at the usage limit of the provider account that you used "
+                 "before. You use another account now, and nothing holds your work: go on. First check what was "
+                 "already done (rule 9): never repeat an outside action that already happened.")
+    elif is_conversation_task(t):
+        account_went(agent, left, went_key(t), t0)
+        late_limit(agent, task_id, at, t0, text=limit_left_text)
+
+
+def left_records(agent, records, session, task_id=None, attempt=None):
+    """`records` (seq, time, type, data) of a session without those that speak of an account that the agent left
+    (account_left): its refusals, and its turns that worked."""
+    if not accounts_left(agent):
+        return records
+    return [r for r in records if r[2] not in ("error", "result") or
+            not account_left(agent, r[1] or now(), session, task_id, attempt)]
+
+
+def left_reading(agent, prior, reading, t0):
+    """The agent's own usage reading, or, when its numbers are those of an account that the agent left, the last one of
+    its account (`prior`), else its account with no windows. Claude Code keeps the usage in one file of the home, under
+    the account that the home is signed in to (usage.claude_cache), and a session that still runs on the earlier account
+    can write its numbers there after the change. They show by the reset of the longest window, which two accounts
+    seldom share, with a use that is not below the last one of the account that the agent left."""
+    key = reading_account(reading)
+    whole = lambda windows: main_window({"windows": windows, "collected_at": t0}, t0)
+    window = whole(reading.get("windows") or []) if key else None
+    for e in accounts_left(agent) if window else []:
+        old = whole(e["windows"]) if e["key"] != key else None
+        if old and abs(old["resets_at"] - window["resets_at"]) <= READING_AHEAD and \
+                window["used_percent"] >= old["used_percent"] and (reading.get("collected_at") or 0) >= e["until"]:
+            return kept_reading("limits", prior) if reading_account(prior) == key else \
+                dict(reading, windows=[], error="Account limits could not be refreshed.")
+    return reading
 
 
 def limit_freed(account):
@@ -3092,6 +3352,23 @@ def limit_account(agent, t0):
             limit_reset_said([r], done)
 
 
+def left_reset(agent, lim, signed):
+    """True when the open hold `lim`, whose reset is in no window of the account that the agent uses now, is of an
+    account that it left, and so ends. Its reset is of a window of that one, or it began up to LEFT_ROOM after the last
+    sign-in (`signed`, its time or 0): the account before that one can be one that no reading ever named.
+
+    The reading that says so has windows and is from after the hold began, because the helper sends its last reading
+    again every 30 seconds and reads a new one every 300. And it ends one hold with this reset, not the next one: two
+    accounts can have the same reset, and the one in use can be the full one, or the agent can be on the earlier one
+    again with no reading that says so. Then each end would start the held task again for one more refusal."""
+    reading = route_reading(agent, "primary") or {}
+    return bool(reading.get("windows")) and (reading.get("collected_at") or 0) > lim["since"] and (
+        lim["since"] <= signed + LEFT_ROOM or
+        any(has_reset(e, lim["until"]) for e in accounts_left(agent) if e["key"] != lim["account"])) and not q1(
+            "SELECT 1 FROM agent_limits WHERE agent=? AND account=? AND id<>? AND ended IS NOT NULL AND reset_known=1 "
+            "AND abs(until-?)<=?", (agent, lim["account"], lim["id"], lim["until"], READING_AHEAD))
+
+
 def left_limits(agent):
     """The open holds of this agent whose account it no longer uses, by the newest reading of each route
     (limit_account)."""
@@ -3101,13 +3378,26 @@ def left_limits(agent):
         if not lim:
             continue
         key = route_account(agent, route)
-        if key is None or key == lim["account"]:
+        if key is None:
             continue
-        if lim["account"] is None:
-            runtime = next((r[1] for r in usage_routes(agent) if r[0] == route), None)
-            # a renewal keeps the account, so its limit goes on
-            if not any((finished_sign_in(n, runtime, renewals=False) or 0) > lim["since"]
-                       for n in sign_in_agents(agent)):
+        runtime = next((r[1] for r in usage_routes(agent) if r[0] == route), None)
+        # a renewal keeps the account, so its limit goes on
+        last = max((finished_sign_in(n, runtime, renewals=False) or 0 for n in sign_in_agents(agent)), default=0)
+        signed = last > lim["since"]
+        if key == lim["account"]:
+            # A limit that the agent met before a reading named its account (account_unread) can be of one that it left
+            # again since then: no window of the account that it uses has its reset, and there was a sign-in since, or
+            # left_reset says so. A mistake costs one refused start.
+            if route != "primary" or runtime not in RENEW_RUNTIMES or lim["cause"] or lim["reset_known"] != 1 or \
+                    account_unread(agent) or has_reset(route_reading(agent, route), lim["until"]) or \
+                    not signed and not left_reset(agent, lim, last):
+                continue
+        elif lim["account"] is None:
+            # a session from before the change met the limit of the other one
+            if not signed and not (
+                    route == "primary" and lim["task"] and account_left(
+                        agent, lim["since"], task_id=lim["task"],
+                        resets_at=lim["until"] if lim["reset_known"] == 1 else None)):
                 q("UPDATE agent_limits SET account=? WHERE id=?", (key, lim["id"]))
                 continue
         left.append(lim)

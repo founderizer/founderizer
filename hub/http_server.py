@@ -2157,9 +2157,14 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             except (ValueError, TypeError, KeyError):
                 return self.json(400, {"error": "invalid usage report"})
             with LOCK:
+                old = q1("SELECT data FROM agent_usage WHERE name=?", (agent,))
+                old = json.loads(old["data"]) if old else {}
+                own = local_model(agents()[agent], team_read().get("accounts"))
+                if data.get("limits") and not own:      # first: what follows asks which account a session spends
+                    account_change(agent, old.get("limits"), data["limits"], now())
+                    data["limits"] = left_reading(agent, old.get("limits"), data["limits"], now())
                 record_session_tokens(agent, (data.get("tokens") or {}).pop("by_session", None) or [],
-                                      agents()[agent]["runtime"], data.get("limits"),
-                                      own=local_model(agents()[agent], team_read().get("accounts")))
+                                      agents()[agent]["runtime"], data.get("limits"), own=own)
                 for screen in [data.get("screen") or {}]:
                     # the lane "Tokens by day and model": each thread of the agent's screen tasks is a session of the
                     # screen runtime, on the screen's own account (usage.screen_tokens)
@@ -2172,8 +2177,6 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                     prev = None
                 if prev and prev["tokens"]:
                     record_session_tokens(agent, prev["tokens"].pop("by_session", None) or [], prev["runtime"])
-                old = q1("SELECT data FROM agent_usage WHERE name=?", (agent,))
-                old = json.loads(old["data"]) if old else {}
                 if not screen_capable(agents()[agent]):     # the last reading of a screen that it no longer has
                     data.pop("screen", None)
                     old.pop("screen", None)
@@ -2187,7 +2190,7 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                         prior, new = old["screen"].get(key), data["screen"][key]
                         if prior and (new is None or (new.get("collected_at") or 0) < (prior.get("collected_at") or 0)):
                             data["screen"][key] = kept_reading(key, prior)
-                if local_model(agents()[agent], team_read().get("accounts")):
+                if own:
                     data["limits"] = None       # a local model has no vendor account windows; never keep old ones
                 for prior, reading in ((old.get("limits"), data["limits"]),
                                        ((old.get("screen") or {}).get("limits"), (data.get("screen") or {}).get("limits"))):

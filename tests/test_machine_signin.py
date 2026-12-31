@@ -146,7 +146,8 @@ def setUpModule():
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (Signin, AnotherAccount, NoCredentialKept, SignInUnit, HubRestart, HelperSide, NoTokenPath):
+    for cls in (Signin, AnotherAccount, KeepsTheOldAccount, NoCredentialKept, SignInUnit, HubRestart, HelperSide,
+                NoTokenPath):
         suite.addTests(cls(name) for name in cls.__dict__ if name.startswith("test_"))
     return suite
 
@@ -785,6 +786,9 @@ class AnotherAccount(Machines):
         self.assertIn("has 1 task running", answer["error"])
         self.assertNotIn("T-7", answer["error"])
         self.assertIn("has 1 task running. Signing out will stop it.", answer["error"])
+        self.assertEqual(hub.busy_words({"open_tasks": [7, 8], "chats_waiting": 2, "checks": [1, 2], "jobs": [3, 4]}),
+                         "2 tasks running, 2 chats waiting, 2 checks running, 2 credential jobs open")
+        self.assertEqual(hub.busy_words({"checks": [1], "jobs": [3]}), "1 check running, 1 credential job open")
         self.working("ivy")
         code, answer = self.start(replace=True)
         self.assertEqual(code, 409, answer)
@@ -890,6 +894,162 @@ class AnotherAccount(Machines):
         self.assertEqual(hub.LIVE_LOGINS, {})
         self.assertNotIn("logout", json.loads(hub.q1(
             "SELECT extra FROM events WHERE kind='login' ORDER BY id DESC")["extra"]).get("runtime", ""))
+
+
+class KeepsTheOldAccount(Machines):
+    """**A switch of Claude on a helper with `signin_switch` signs nobody out**: the old account stays until the new one
+    is in, so an attempt that was given up, refused or not saved changes nothing, and running work refuses none."""
+
+    beside, working = AnotherAccount.beside, AnotherAccount.working
+
+    def setUp(self):
+        super().setUp()
+        self.reports("solo", claude=True, codex=True)
+        self.can("solo")
+
+    def can(self, *agents, features=("signin_relink", "signin_switch")):
+        for agent in agents:
+            data = json.loads(hub.q1("SELECT data FROM machine_status WHERE agent=?", (agent,))["data"])
+            hub.q("UPDATE machine_status SET data=? WHERE agent=?", (json.dumps(dict(data, features=features)), agent))
+
+    keyed = None        # the headers of solo's helper once it has a key, which a machine of several agents asks (beside)
+
+    def key(self):
+        hub.q("INSERT INTO agent_keys(agent,sha256,created,source) VALUES('solo',?,?,'owner')",
+              (hashlib.sha256(b"a made-up key").hexdigest(), hub.now()))
+        self.keyed = {"Content-Type": "application/json", "Authorization": "Bearer a made-up key"}
+
+    def machine_report(self, lid, **fields):
+        return self.request(f"/helper/login/solo/{lid}", fields, headers=self.keyed, source="127.0.0.3")
+
+    def sent(self):
+        return json.loads(hub.q1("SELECT extra FROM events WHERE agent='solo' AND kind='login' ORDER BY id DESC")["extra"])
+
+    def begun(self, *states):
+        """A switch as far as the last of `states`."""
+        code, answer = self.start(replace=True)
+        self.assertEqual(code, 200, answer)
+        lid, fields = answer["login"]["id"], {"needs_owner": {"url": CLAUDE_URL, "wants_code": True, "shows_code": None},
+                                              "signing_in": {"phase": "saving"}}
+        for state in states:
+            code, said = self.machine_report(lid, state=state, **fields[state])
+            self.assertEqual(code, 200, said)
+        return lid
+
+    def test_a_switch_starts_while_the_agents_of_that_sign_in_work(self):
+        self.beside()
+        self.can("solo")
+        self.working("solo", "ivy")
+        code, answer = self.start(replace=True)
+        self.assertEqual((code, answer["login"]["state"]), (200, "starting"), answer)
+        self.assertEqual({name: self.sent()[name] for name in ("replace", "another", "switch")},
+                         {"replace": False, "another": True, "switch": True})
+
+    def test_without_the_feature_and_with_codex_the_sign_out_comes_first_as_before(self):
+        for runtime, features in (("claude", ["signin_relink"]), ("codex", ["signin_switch"])):
+            with self.subTest(runtime):
+                hub.q("DELETE FROM signin_jobs")
+                self.can("solo", features=features)
+                self.working("solo")
+                code, answer = self.start(runtime=runtime, replace=True)
+                self.assertEqual(code, 409, answer)
+                self.assertIn("Signing out will stop it", answer["error"])
+                self.working()
+                code, answer = self.start(runtime=runtime, replace=True)
+                self.assertEqual((code, answer["login"]["state"]), (200, "signing_out"), answer)
+                self.assertEqual((self.sent()["replace"], "switch" in self.sent()), (True, False))
+                self.assertIsNone(self.row(answer["login"]["id"])["keeps"])
+
+    def test_the_refusal_names_a_sign_out_only_where_one_comes(self):
+        for features, more in ((["signin_switch"], False), ([], True)):
+            self.can("solo", features=features)
+            code, answer = self.start()
+            self.assertEqual(code, 409, answer)
+            self.assertIn("is signed in on this server.", answer["error"])
+            self.assertEqual("will sign out the current account first" in answer["error"], more)
+
+    def test_the_machine_s_word_signed_in_ends_no_switch(self):
+        """It is about the old account at each step, and only the helper's own report names the new one."""
+        lid = self.begun()
+        for state in ("starting", "needs_owner", "signing_in"):
+            with self.subTest(state):
+                if state != "starting":
+                    self.assertEqual(self.machine_report(lid, state=state, **(
+                        {"url": CLAUDE_URL, "wants_code": True, "shows_code": None} if state == "needs_owner" else
+                        {"phase": "saving"}))[0], 200)
+                hub.q("UPDATE signin_jobs SET updated=updated-60")
+                self.assertEqual(self.machine_says(claude=True, features=["signin_switch"])[0], 200)
+                self.assertEqual(self.row(lid)["state"], state)
+        code, said = self.machine_report(lid, state="done", detail="Claude Code is signed in on this machine.",
+                                         account={"email": "2@example.com", "verified": True})
+        self.assertEqual(code, 200, said)
+        self.assertEqual((self.view()["state"], self.view()["account"]["email"]), ("done", "2@example.com"))
+        self.assertIsNone(self.row(lid)["phase"])
+
+    def test_a_switch_that_failed_says_so_and_the_agent_is_still_signed_in(self):
+        lid = self.begun("needs_owner", "signing_in")
+        code, said = self.machine_report(lid, state="failed", signed_in=True, timed_out=False,
+                                         detail="Claude did not take the approval, so nothing changed. Try again.")
+        self.assertEqual(code, 200, said)
+        self.assertEqual((self.view()["state"], self.row(lid)["phase"]), ("failed", None))
+        self.assertIn("nothing changed", self.view()["detail"])
+        self.assertIs(hub.signed_in_now("solo", "claude"), True)
+        self.assertEqual(self.start(replace=True)[0], 200)
+
+    def test_a_cancel_wins_until_the_machine_has_the_approval(self):
+        """Then the hub's no comes back to the machine, which has not used the code yet; after its `saving` a cancel says
+        that it comes too late, and nothing sends the switch back."""
+        cancel = lambda: self.request("/ui/machines/solo/signin/cancel", self.command())
+        lid = self.begun("needs_owner")
+        self.assertEqual(cancel()[1]["login"]["state"], "canceled")
+        self.assertEqual(self.machine_report(lid, state="signing_in", phase="saving")[0], 409)
+        lid = self.begun("needs_owner", "signing_in")
+        code, answer = cancel()
+        self.assertEqual((code, answer["changed"], answer["detail"]), (200, False, hub.SWITCH_NO_CANCEL))
+        for state, fields in (("starting", {}), ("needs_owner", {"url": CLAUDE_URL, "wants_code": True})):
+            self.assertEqual(self.machine_report(lid, state=state, **fields)[0], 409)
+        self.assertEqual((self.row(lid)["state"], self.row(lid)["phase"]), ("signing_in", "saving"))
+
+    def test_no_session_starts_while_the_new_account_is_saved(self):
+        """The helper keeps the sessions of that server account still for this moment (renewal_waits)."""
+        self.beside()
+        self.can("solo")
+        self.key()
+        lid = self.begun("needs_owner")
+        waits = lambda: [agent for agent in ("solo", "ivy", "nova", "far") if hub.renewal_waits(agent)]
+        self.assertEqual(waits(), [])
+        self.assertEqual(self.machine_report(lid, state="signing_in", phase="saving")[0], 200)
+        self.assertEqual(waits(), ["solo", "ivy"])
+        self.assertEqual(self.machine_report(lid, state="done", detail="Signed in.")[0], 200)
+        self.assertEqual(waits(), [])
+
+    def test_a_machine_that_went_silent_after_the_approval_ends_it_in_the_ordinary_words(self):
+        for states, late in ((("needs_owner",), 1), (("needs_owner", "signing_in"), None)):
+            with self.subTest(states=states):
+                lid = self.begun(*states)
+                hub.expire_logins(hub.now() + hub.LOGIN_LIFE + 1)
+                row = self.row(lid)
+                self.assertEqual((row["state"], row["phase"], row["timed_out"], row["reason"]), ("failed", None, late, None))
+                self.assertIn("was not finished in", row["detail"])
+
+    def test_only_a_switch_has_the_word_saving_and_no_other_word_of_a_renewal(self):
+        self.reports("solo", claude=False)
+        lid = self.open_one()                                       # an ordinary sign-in
+        self.assertEqual(self.machine_report(lid, state="signing_in", phase="saving")[0], 400)
+        hub.q("DELETE FROM signin_jobs")
+        self.reports("solo", claude=True)
+        self.can("solo")
+        lid = self.begun("needs_owner")
+        for more in ({"phase": "checking"}, {"phase": "saving", "held": True}):
+            self.assertEqual(self.machine_report(lid, state="signing_in", **more)[0], 400, more)
+
+    def test_with_no_reading_of_the_sign_in_the_helper_looks_for_itself(self):
+        """A helper that was silent for a while: the switch goes to it, and running work refuses it no more."""
+        self.beside(stale=("solo",))
+        self.can("solo")
+        self.working("ivy")
+        code, answer = self.start(replace=True)
+        self.assertEqual((code, self.sent()["switch"]), (200, True), answer)
 
 
 class NoCredentialKept(Machines):

@@ -398,6 +398,7 @@ AGENT_ROWS = {"agents": "name", "agent_usage": "name", "machine_status": "agent"
 # The hub's own notes about one agent in kv, each kept under a prefix and the agent's name. test_rename reads every
 # kv key the code builds from a value, so a new prefix is placed here or named there with what it holds.
 AGENT_KV = ("account_refused:",     # account_refused, 23 November 2026
+            "accounts_left:",       # the accounts that it left in the last day (ACCOUNTS_LEFT)
             "tools:", "offline_told:", "signed_out_told:", "signed_out_last:", "runtime_since:", "switched:", "switching:",
             "open_reads:", "history_agent:", "default_vault:",
             "default_desktop:", "checks_brief:", "chat_team:", "duty_review:", "presence:", "turn_ended:",
@@ -1046,9 +1047,9 @@ def move_agent(agent, body, by="owner"):
             DB.execute("DELETE FROM agent_usage WHERE name=?", (agent,))
             DB.execute("UPDATE agents SET last_seen=NULL WHERE name=?", (agent,))
             # SIGNIN_ENDS_TOLD: its sign-in on the new server is another one, and the manager heard nothing of its date
-            DB.execute("DELETE FROM kv WHERE k IN (?,?,?,?,?)", (f"default_vault:{agent}", SERVICE_USER + agent,
-                                                                  CALLER_USER + agent, ACCOUNT_REFUSED + agent,
-                                                                  SIGNIN_ENDS_TOLD + agent))
+            DB.execute("DELETE FROM kv WHERE k IN (?,?,?,?,?,?)", (f"default_vault:{agent}", SERVICE_USER + agent,
+                                                                    CALLER_USER + agent, ACCOUNT_REFUSED + agent,
+                                                                    ACCOUNTS_LEFT + agent, SIGNIN_ENDS_TOLD + agent))
             # build plan 04 (S3b): its new server's defaults are read again, as at a runtime switch; his removal stays
             DB.execute("DELETE FROM kv WHERE k=? AND v<>'2'", (f"default_desktop:{agent}",))
             if not linux:                       # only the Mac's own default applies there

@@ -5,14 +5,16 @@ request, and sessions that work and ask a stand-in of Claude's servers on 127.0.
 are the class Hub), no other address, no account and no AI call. What the stand-in does at a sign-in is what Claude Code
 2.1.352 did in a probe with made-up accounts on 28 December 2026: the old sign-in stays until the code is answered, the
 new one is there 0.1 s later, an answer for another organization is saved like any other, a write that fails is tried
-again for 15 s and ends with exit code 1, and a program that was held still for a while goes on as before.
+again for 15 s and ends with exit code 1, and a program that was held still for a while goes on as before. With no
+organization in its settings its window shows a short link without a state (30 December 2026, no account).
 
 **These tests stop and end processes on a machine where real agents work.** The helper finds the sessions to pause in
 the list of the user's processes, so each test gives it a list with the processes of its own tmux server only, and no
 signal leaves this process for another one (Machine.own, Machine.setUp; class NothingElse shows both).
 
-The second half of these tests is test_signin_renew_stops.py, which uses the classes of this file: one file with all of
-them runs longer than CI gives a file.
+The second half of these tests is test_signin_renew_stops.py, and a switch to another account has test_signin_switch.py
+and test_signin_switch_wrong_account.py: they use the classes of this file, because one file with all of them runs longer
+than CI gives a file.
 """
 import contextlib
 import errno
@@ -126,10 +128,16 @@ if args[:2] == ["auth", "login"]:
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def link(to):
+        org, more = settings.get("forceLoginOrgUUID"), plan.get("link_more", "")
+        if not org and "localhost" not in to:       # the window's own link is a short one then
+            return "https://claude.ai/oauth/authorize?z-MARKEDchallenge" + more
         asked = {"code": "true", "client_id": "example", "response_type": "code", "redirect_uri": to, "scope": "a b",
-                 "code_challenge": "MARKEDchallenge", "code_challenge_method": "S256", "state": state,
-                 "login_hint": args[args.index("--email") + 1], "orgUUID": settings.get("forceLoginOrgUUID", "")}
-        return "https://claude.com/cai/oauth/authorize?" + urllib.parse.urlencode(asked) + plan.get("link_more", "")
+                 "code_challenge": "MARKEDchallenge", "code_challenge_method": "S256", "state": state}
+        if "--email" in args:
+            asked["login_hint"] = args[args.index("--email") + 1]
+        if org:
+            asked["orgUUID"] = org
+        return "https://claude.com/cai/oauth/authorize?" + urllib.parse.urlencode(asked) + more
 
     log("login", words=args, method=settings.get("forceLoginMethod"),
         env={n: os.environ.get(n) for n in ("BROWSER", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OF_THE_SESSION")})
@@ -184,20 +192,30 @@ if args[:1] == ["work"]:                # a session: each request is numbered, a
     session, kind, mine = args[1], args[2], kept
 
     def ask(what, n, wait):
-        with urllib.request.urlopen("http://127.0.0.1:%d/%s/%s/%d/%s/%s" % (
-                plan["port"], what, session, n, wait, mine["email"]), timeout=60) as r:
-            return int(r.read())
+        for tries in range(40):
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:%d/%s/%s/%d/%s/%s" % (
+                        plan["port"], what, session, n, wait, mine["email"]), timeout=60) as r:
+                    return int(r.read())
+            except OSError:
+                # On an agent's machine the outgoing gate resets each new connection above a rate, also on 127.0.0.1
+                # (vault.py, EGRESS_NEW_RATE), when another test of that user makes many. So it is asked again. One
+                # that the server had taken would be there twice, which Machine.results sees.
+                if tries == 39:
+                    raise
+                time.sleep(0.05)
 
     log("begins", session=session)
     tool = subprocess.Popen(["sleep", "1"]) if kind == "tool" else None
     n = 0
     while not os.path.exists(os.path.join(HERE, "end-work")):
-        n, before = n + 1, load(STORE)
-        mine = before or mine
-        if kind == "refresh":           # it renews its sign-in, and saves that only over the one that it began with
-            ask("refresh", n, 0.4)
-            if before and load(STORE) == before:
-                save(dict(before, turn=n))
+        n, mine = n + 1, load(STORE) or mine
+        if kind == "refresh" and os.path.exists(STORE):
+            # It renews its sign-in and writes into the file that it began with. A new sign-in is another file, so this
+            # session never writes over it, wherever the pause stops it.
+            with open(STORE, "ab", 0) as own:
+                ask("refresh", n, 0.4)
+                own.write(b"\n")
         log("answer", session=session, n=ask("request", n, 0.5 if kind == "slow" else 0))
         time.sleep(0.05)
     log("result", session=session, tool=tool.wait() if tool else None)
@@ -375,13 +393,18 @@ class Machine(unittest.TestCase):
         own = self.own(rows)
         return fleet.Rows(row for row in rows if row[0] in own)
 
+    @staticmethod
+    def over(pid):
+        """It has ended. One that its parent collects just now is X (dead) for a moment, after Z."""
+        return fleet.process_marks([pid]).get(pid, "X")[0] == "X"
+
     def ours(self, pid, sign):
         rows, end = self.table("", ""), time.monotonic() + 2
         # one that ends just now has a state for a moment longer than its place and its words in the list
-        while sign and pid not in [row[0] for row in rows if row[2]] and fleet.process_marks([pid]) and \
+        while sign and pid not in [row[0] for row in rows if row[2]] and not self.over(pid) and \
                 time.monotonic() < end:
             time.sleep(0.01)
-        if sign and not fleet.process_marks([pid]):
+        if sign and self.over(pid):
             raise ProcessLookupError(errno.ESRCH, "it has ended", str(pid))     # as the system itself says it
         if sign and pid not in self.own(rows) | fleet.descendants(rows, self.pid):
             self.strayed.append((pid, int(sign)))
@@ -494,8 +517,9 @@ class Machine(unittest.TestCase):
         return len(self.sent(window)) > before + 2
 
     def still(self, *pids):
-        """Whether each of these processes stands still."""
-        return {mark[0] for mark in fleet.process_marks(pids).values()} == {"T"}
+        """Whether each of these processes is there and stands still: one that has ended has no mark."""
+        marks = fleet.process_marks(pids)
+        return len(marks) == len(pids) and {mark[0] for mark in marks.values()} == {"T"}
 
     def results(self, **pids):
         """End the sessions {window: its process}. Each is the process that began, gave one result, got the answer of

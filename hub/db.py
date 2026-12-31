@@ -835,11 +835,13 @@ CREATE TABLE IF NOT EXISTS door_copies(id INTEGER PRIMARY KEY, login TEXT NOT NU
 -- for "not said"): what its helper said at a failure; `held` also while it still reads the account, and later from its
 -- machine's reading (held_said). `checked`: when the hub last asked for a check. `check_only`: 1 when the hub itself
 -- began it, to check a later end that a failed one left (renewal_checks).
+-- `keeps` is 1 on a switch to another account that keeps the old one until the new one is in (SWITCH_FEATURE), and NULL
+-- on each other sign-in. Of a renewal's fields it has only `phase`, and of the phases only `saving`.
 CREATE TABLE IF NOT EXISTS signin_jobs(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, runtime TEXT NOT NULL,
   state TEXT NOT NULL, detail TEXT, created REAL NOT NULL, updated REAL NOT NULL, timed_out INTEGER, server TEXT,
   uid INTEGER, unit TEXT, expected TEXT, account_email TEXT, account_verified INTEGER, renew INTEGER, phase TEXT,
   check_at INTEGER, expected_org TEXT, account_org TEXT, ends_before INTEGER, ends_after INTEGER, reason TEXT,
-  signed_in INTEGER, held INTEGER, checked REAL, check_only INTEGER);
+  signed_in INTEGER, held INTEGER, checked REAL, check_only INTEGER, keeps INTEGER);
 -- kind: the kind of app that took the device's key (OWNER_DEVICE_KINDS), NULL for an iPhone from before the kind.
 CREATE TABLE IF NOT EXISTS owner_devices(device TEXT PRIMARY KEY, sha256 TEXT NOT NULL, created REAL NOT NULL,
   last_seen REAL, kind TEXT);

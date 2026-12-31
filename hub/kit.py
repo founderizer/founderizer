@@ -267,7 +267,8 @@ SESSION_TAKES = {
     **{c: f"COALESCE(excluded.{c},{c})" for c in ("input", "cache_read", "cache_write", "output", "calls", "model",
                                                   "first_cache_share", "models", "kind")},
     "runtime": "COALESCE(runtime,excluded.runtime)",
-    # the account it spent from: the reading of the report in which it last spent
+    # the account it spent from: the reading of the report in which it last spent, or the one that its agent left
+    # (account_left) while that session still spends that one
     "account": "CASE WHEN excluded.total<>total OR account IS NULL THEN COALESCE(excluded.account,account) "
                "ELSE account END",
     "task_kind": "CASE WHEN excluded.kind IS NULL THEN task_kind ELSE excluded.task_kind END"}
@@ -293,10 +294,11 @@ def record_session_tokens(agent, rows, runtime=None, reading=None, own=False, sc
     t0 = now()
     # the AI providers build: its account's group key
     account = (None if screen else model_group(agent)) or reading_account(reading)
+    before = bool(account) and not (own or screen or model_group(agent)) and bool(accounts_left(agent))
     with area("activity"), write_tx():
         ids = [r["session_id"] for r in rows]
         known = {r["session_id"]: r for at in range(0, len(ids), 500) for r in read_rows(
-            f"SELECT session_id, total, kind, input, cache_read, cache_write, output, calls, model, models "
+            f"SELECT session_id, total, kind, input, cache_read, cache_write, output, calls, model, models, account "
             f"FROM session_tokens WHERE agent=? AND session_id IN "
             f"({','.join('?' * len(ids[at:at + 500]))})", (agent, *ids[at:at + 500]))}
         slots = slot_rows(agent, rows, known, t0, own)
@@ -311,10 +313,14 @@ def record_session_tokens(agent, rows, runtime=None, reading=None, own=False, sc
             if not old or old["kind"] is None or old["kind"] == "standing" and (
                     old["total"] != r["total"] or (r["last_activity"] or 0) > t0 - KIND_AGAIN):
                 kind, task_kind = session_kind(agent, r["session_id"])
+            left = account_left(agent, r["last_activity"] or t0, r["session_id"], current=account,
+                                account=old["account"] if old else account) \
+                if before and (not old or old["total"] != r["total"]) else None
             values.append((agent, r["session_id"], r["total"], r["last_activity"], t0,
                            *(r.get(k) for k in ("input", "cache_read", "cache_write", "output", "calls", "model",
                                                 "first_cache_share")),
-                           json.dumps(r["models"]) if "models" in r else None, runtime, account, kind, task_kind))
+                           json.dumps(r["models"]) if "models" in r else None, runtime,
+                           left["key"] if left else account, kind, task_kind))
         DB.executemany(
             "INSERT INTO session_tokens(agent,session_id,total,last_activity,reported,input,cache_read,cache_write,"
             "output,calls,model,first_cache_share,models,runtime,account,kind,task_kind) "

@@ -1577,12 +1577,12 @@ def conversation_records(agent, cid, generation, attempt, session, events):
                 with area("activity"):
                     activity(tid)
         for data, tid, ts in limits:
-            start_limit(agent, data["resets_at"], tid, ts)
+            start_limit(agent, data["resets_at"], tid, ts, session=session)
         for tid in ended:
             late_limit_end(agent, tid, session, t0)
         if conversation_runtime(agent, cid) == (agents().get(agent) or {}).get("runtime"):
             taken = sorted((r for _, (_, b) in groups.items() for r in b), key=lambda r: r[0])
-            account_refusal_note(agent, taken, t0)
+            account_refusal_note(agent, left_records(agent, taken, session), t0)
         last = max([last] + [e["seq"] for e in events if isinstance(e, dict) and isinstance(e.get("seq"), int)
                              and not isinstance(e["seq"], bool)])      # skipped records count as taken
     return 200, {"ok": True, "stored": stored, "last_seq": last}

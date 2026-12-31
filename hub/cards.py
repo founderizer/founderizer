@@ -1012,6 +1012,7 @@ def need_sign_in_closes(r):
 #
 # The words are the owner's own language (sign_in_words' rule). Each app gets its own step (need_view): the button's
 # where the app draws it (NEED_RENEW), else "before", the step on the agent's page, whose names are SIGNIN_ENDS_NAMES.
+# "beside" is that step where Switch account signs nobody out first (SWITCH_FEATURE), so no work has to end before it.
 # (one agent, more than one) where the words differ.
 RENEWAL_WORDS = {
     "en": {"and": " and ", "date": "{day} {month}", "account": " with {email}",
@@ -1024,6 +1025,8 @@ RENEWAL_WORDS = {
                       "{button} beside {row} and sign in{account} again.",
                       "In Founderizer on your Mac, open {page}, then {part}. When {names} have no work running, press "
                       "{button} beside {row} and sign in{account} again."),
+           "beside": "In Founderizer on your Mac, open {page}, then {part}. Press {button} beside {row} and sign "
+                     "in{account} again.",
            "other": ("You approved with {found}. {names} waits until you approve with {expected}.",
                      "You approved with {found}. {names} wait until you approve with {expected}."),
            "org": ("You approved with another organization of {found}. {names} waits until you approve with the one "
@@ -1049,6 +1052,8 @@ RENEWAL_WORDS = {
                       "pulsa {button} junto a {row} y vuelve a iniciar sesión{account}.",
                       "En Founderizer en tu Mac, abre {page} y luego {part}. Cuando {names} no tengan trabajo en "
                       "curso, pulsa {button} junto a {row} y vuelve a iniciar sesión{account}."),
+           "beside": "En Founderizer en tu Mac, abre {page} y luego {part}. Pulsa {button} junto a {row} y vuelve a "
+                     "iniciar sesión{account}.",
            "other": ("Aprobaste con {found}. {names} espera hasta que apruebes con {expected}.",
                      "Aprobaste con {found}. {names} esperan hasta que apruebes con {expected}."),
            "org": ("Aprobaste con otra organización de {found}. {names} espera hasta que apruebes con la de antes.",
@@ -1093,10 +1098,10 @@ def renewal_card_words(names, page, hold, date):
     day = datetime.datetime.fromtimestamp(date, goal_settings()[2])
     account = words["account"].format(email=expected) if expected else ""
     part, button, row = SIGNIN_ENDS_NAMES.get(owner_app_language(), SIGNIN_ENDS_NAMES["en"])
+    before = words["beside"] if SWITCH_FEATURE in helper_features(page) else words["before"][form]
     return (title, words["ends"].format(date=words["date"].format(day=day.day, month=words["months"][day.month - 1])),
             words["step"][form].format(names=who, account=account),
-            words["before"][form].format(names=who, account=account, page=shown_role(page), part=part, button=button,
-                                         row=row))
+            before.format(names=who, account=account, page=shown_role(page), part=part, button=button, row=row))
 
 
 def need_renewal(row):

@@ -692,6 +692,9 @@ FEATURES = ["trigger_check", "agent_setup", "trigger_code", "screen_model", "age
             # it renews a Claude sign-in while its sessions work: no sign-out, no restart, and "done" only after the
             # same account, a later end and a fresh request (fleet.Renewal)
             "signin_renew",
+            # it switches Claude to another account with no sign-out first: the old account stays until the new one is
+            # in, and the sessions go on with it (fleet.Switch)
+            "signin_switch",
             # owner-contact plan B3: the manager's helper says when its start of the standing session failed twice in a
             # row, and starts a session that left its line untaken fresh once (hub.MANAGER_START_FAILS)
             "manager_start_fails",
