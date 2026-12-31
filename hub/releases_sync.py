@@ -4184,6 +4184,14 @@ def copies_going():
         return sorted({what for what, moved in COPIES.values() if t - moved < RESTART_COPY_MOST})
 
 
+def user_systemd_env():
+    """Only override a missing or foreign runtime directory when our own is present."""
+    own = f"/run/user/{os.getuid()}"
+    if os.environ.get("XDG_RUNTIME_DIR") == own or not os.path.isdir(own):
+        return None
+    return dict(os.environ, XDG_RUNTIME_DIR=own)
+
+
 def restart_hub_soon(pinned, reached, always=False):
     """The last step of an update: this hub runs the new code.
 
@@ -4229,13 +4237,16 @@ def restart_hub_soon(pinned, reached, always=False):
         time.sleep(RESTART_DELAY)        # this run's row and the owner's answer are written before the process goes
         if old_bridge:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(BRIDGE_RESTART, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+                subprocess.run(BRIDGE_RESTART, capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
+                               env=user_systemd_env())
         # A restore's and a Teams code's restart (always) go in place at once, as before T-9166: a restore's records
         # move in only at the start, so each write the old code took meanwhile would be lost (Sage F2, Milo F4)
         if argv == HUB_RESTART and (restart_in_place(cut=True) if always else switch_in_place()):
             return                      # main() runs the new code in this process, on the same open port
         try:
-            done = subprocess.run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            env = user_systemd_env() if argv == HUB_RESTART else None
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
+                                  env=env)
             code, says = done.returncode, (done.stderr or done.stdout or "").strip()
         except (OSError, subprocess.SubprocessError) as e:
             code, says = 1, str(e)
@@ -5022,7 +5033,7 @@ def unit_follows_code(run=subprocess.run):
         def ran(argv, wait, **more):
             try:
                 done = run(argv, capture_output=True, text=True, errors="replace", timeout=wait,
-                           stdin=subprocess.DEVNULL, **more)
+                           stdin=subprocess.DEVNULL, env=user_systemd_env(), **more)
                 return done.returncode, (done.stdout or "").strip(), (done.stderr or "").strip()
             except (OSError, subprocess.SubprocessError) as e:
                 return 1, "", str(e)
@@ -5247,7 +5258,7 @@ def git_unit_follows_code(run=subprocess.run):
         def systemctl(*asked):
             try:
                 done = run(["systemctl", "--user", *asked], capture_output=True, text=True, errors="replace",
-                           timeout=UNIT_WAIT, stdin=subprocess.DEVNULL)
+                           timeout=UNIT_WAIT, stdin=subprocess.DEVNULL, env=user_systemd_env())
                 return done.returncode, (done.stdout or "").strip(), (done.stderr or "").strip()
             except (OSError, subprocess.SubprocessError) as e:
                 return 1, "", str(e)

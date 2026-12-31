@@ -1227,6 +1227,47 @@ class UnitFollowsCode(unittest.TestCase):
 
     NOTHING = {"proving": None, "restarted": None}
 
+    def test_update_restart_uses_own_runtime_directory(self):
+        own = f"/run/user/{os.getuid()}"
+        foreign = f"/run/user/{os.getuid() + 1}"
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": foreign}), patch("os.path.isdir", return_value=True), \
+                patch.dict(hub.CFG, {"hub_restart": hub.HUB_RESTART}), patch.object(hub, "kv_get", return_value=None), \
+                patch.object(hub, "restart_in_place", return_value=False), patch("time.sleep"), \
+                patch("threading.Thread") as thread, patch("subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            hub.restart_hub_soon(None, None, always=True)
+            thread.call_args.kwargs["target"]()
+            self.assertEqual([c.args[0] for c in run.call_args_list], [hub.BRIDGE_RESTART, hub.HUB_RESTART])
+            for call in run.call_args_list:
+                self.assertEqual(call.kwargs.get("env", {}).get("XDG_RUNTIME_DIR"), own)
+
+    def test_step_uses_own_runtime_directory_when_present(self):
+        step = Path(self.home, "T-1-1")
+        (step / "home").mkdir(parents=True)
+        (step / "tmp").mkdir()
+        own = f"/run/user/{os.getuid()}"
+        foreign = f"/run/user/{os.getuid() + 1}"
+        isdir = os.path.isdir
+        for present in (True, False):
+            env = {}
+            with patch("os.path.isdir", lambda path: present if path == own else isdir(path)):
+                lifecycle.step_scope_program(str(step), ["true"], env, {"XDG_RUNTIME_DIR": foreign})
+            self.assertEqual(env["XDG_RUNTIME_DIR"], own if present else foreign)
+
+    def test_unit_uses_own_runtime_directory(self):
+        own = f"/run/user/{os.getuid()}"
+        foreign = f"/run/user/{os.getuid() + 1}"
+        isdir = os.path.isdir
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": foreign}), \
+                patch("os.path.isdir", lambda path: path == own or isdir(path)), \
+                patch.object(self, "run_it", wraps=self.run_it) as calls:
+            self.started()
+            self.assertEqual(self.asked, self.MOVE)
+            self.assertEqual(self.path.read_text(), self.wanted)
+            self.assertEqual(os.environ["XDG_RUNTIME_DIR"], foreign)
+            for call in calls.call_args_list:
+                self.assertEqual(call.kwargs.get("env", {}).get("XDG_RUNTIME_DIR"), own)
+
     def test_the_text_of_before_is_another_text(self):
         self.assertNotEqual(self.before, self.wanted)
         self.assertIn('"-m" "hub"', self.wanted)
@@ -1850,6 +1891,20 @@ class GitUnitFollowsCode(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             says = hub.git_unit_follows_code(run=self.run_it)
         return says, out.getvalue()
+
+    def test_unit_uses_own_runtime_directory(self):
+        own = f"/run/user/{os.getuid()}"
+        foreign = f"/run/user/{os.getuid() + 1}"
+        isdir = os.path.isdir
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": foreign}), \
+                patch("os.path.isdir", lambda path: path == own or isdir(path)), \
+                patch.object(self, "run_it", wraps=self.run_it) as calls:
+            self.started()
+            self.assertEqual(self.asked, [self.MAIN, self.FILES, self.RELOAD, self.DROP_INS, self.RELOAD, self.STATE, self.END])
+            self.assertEqual(self.path.read_text(), self.wanted)
+            self.assertEqual(os.environ["XDG_RUNTIME_DIR"], foreign)
+            for call in calls.call_args_list:
+                self.assertEqual(call.kwargs.get("env", {}).get("XDG_RUNTIME_DIR"), own)
 
     def test_a_git_unit_of_an_earlier_release_takes_git_s_own_environment_and_its_daemon_starts_again(self):
         """Each text of a release (the owner's hub has the first) gets the text of this code, which keeps git daemon's

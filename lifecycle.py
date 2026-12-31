@@ -2459,7 +2459,8 @@ def step_scope_program(step, program, env, environ):
             not os.path.isdir(os.path.join(step, "tmp")):
         raise ValueError("mcp-start runs a browser step only in the step's own folder")
     env["HOME"], env["TMPDIR"] = os.path.join(step, "home"), os.path.join(step, "tmp")
-    env["XDG_RUNTIME_DIR"] = environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    own = f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = own if os.path.isdir(own) else environ.get("XDG_RUNTIME_DIR") or own
     return [SYSTEMD_RUN, "--user", "--scope", "--quiet", "--collect", "--unit=" + STEP_SCOPE.format(key=key),
             "--description=Founderizer browser step",
             f"--property=MemoryMax={BROWSER_PLACE}", "--property=MemorySwapMax=0", "--property=OOMPolicy=kill",
