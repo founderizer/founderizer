@@ -1066,6 +1066,18 @@ def migrate(schema_stepped=False):
         # each of these holds only the rows that the pass still reads, in the order of their ids, as a scan gave them
         "CREATE INDEX IF NOT EXISTS trigger_run_waiting ON trigger_runs(id) WHERE state='waiting'",
         "CREATE INDEX IF NOT EXISTS trigger_run_sent ON trigger_runs(id) WHERE state='sent'",
+        # The runs of one rule: its newest one (the rowid is the last column of this index) and those that ended in a
+        # period, for the wakes of a day and the costs page. trigger_run_due and trigger_open_run hold only a part of a
+        # rule's runs, so see_triggers read those of the whole fleet under LOCK, for each rule that it shows: 12,314
+        # runs and 313 rules on the first fleet. Each index serves its own read, so neither read grows with the past
+        # of its rule.
+        "CREATE INDEX IF NOT EXISTS trigger_run_rule ON trigger_runs(trigger_id)",
+        "CREATE INDEX IF NOT EXISTS trigger_run_finished ON trigger_runs(trigger_id, finished)",
+        # ... and its runs that wait, for read_good after each read of a mailbox, read_due, read_start and
+        # open_check_run. Without this index SQLite takes trigger_run_rule for them, with every run of the rule, and no
+        # more trigger_run_waiting with the few of the fleet. The state stands in it too, so that SQLite takes it before
+        # trigger_run_rule, whichever of the two was made first.
+        "CREATE INDEX IF NOT EXISTS trigger_run_waits ON trigger_runs(trigger_id, state) WHERE state='waiting'",
         "CREATE INDEX IF NOT EXISTS agent_message_waits ON agent_messages(id) WHERE waits=1 AND wait_end IS NULL",
         "CREATE INDEX IF NOT EXISTS reminder_open ON reminders(id) WHERE done=0",
         # ... and the requests for a secret, the few items of one kind among all of the owner's Needs-you items: the

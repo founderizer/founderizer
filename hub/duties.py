@@ -2506,11 +2506,9 @@ class DutyReads:
         rules = f"FROM triggers t WHERE t.responsibility IS NOT NULL AND t.state IN ({','.join('?' * len(states))})"
         for t in q(f"SELECT * {rules} ORDER BY t.id", states):
             self.watches.setdefault(t["responsibility"], []).append(t)
-        # The newest run of each of those rules, read as duty_watch_view reads it: back from the table's newest run to
-        # the rule's own, in one statement. No index of trigger_runs can serve this read (both are partial), and the hub
-        # does not prune runs, so a MAX(id) for each rule would read the whole table every time: 7.8 ms with 60,000
-        # runs, where this read took 0.05 ms while each rule had run lately (11 November 2026). A rule that never ran
-        # still reads the whole table, as it did before.
+        # The newest run of each of those rules, read as duty_watch_view reads it, in one statement: the last entry of
+        # the rule in the index trigger_run_rule. The hub does not prune runs, and without that index a rule that never
+        # ran read the whole table.
         self.runs = {run["trigger_id"]: run for run in q(
             "SELECT * FROM trigger_runs WHERE id IN (SELECT (SELECT r.id FROM trigger_runs r WHERE r.trigger_id=t.id "
             f"ORDER BY r.id DESC LIMIT 1) {rules})", states)}
