@@ -1089,6 +1089,16 @@ def migrate(schema_stepped=False):
         # scanned both tables whole (12-15 ms, the systems reader's measure of round 18)
         "CREATE INDEX IF NOT EXISTS case_reminder_case ON case_reminders(duty_case)",
         "CREATE INDEX IF NOT EXISTS agent_note_case ON agent_notes(duty_case) WHERE duty_case IS NOT NULL",
+        # The two reads of the same ticks that went through every row that the duties ever had, 43,889 on the first
+        # fleet. What is new in the duties of each holder (duty_news): 233 rows are of these two kinds, and a step of a
+        # case adds none. The statement has the condition in the words of the index, and it starts with the holder's
+        # duties (CROSS JOIN).
+        "CREATE INDEX IF NOT EXISTS duty_history_moved ON duty_history(responsibility, ts) "
+        "WHERE kind IN ('created','edited')",
+        # ... and what one agent wrote in the cases of a duty (repeat_hand), for each repeat whose fix the holder's
+        # lead confirmed. OR, because each of its two reads names one kind, which SQLite finds in an OR and not in an IN
+        "CREATE INDEX IF NOT EXISTS duty_history_hand ON duty_history(responsibility, by) "
+        "WHERE kind='step' OR kind='case_joined'",
         # person access plan, section 5: every history read of an agent's session leaves out a narrowed pair's tasks
         "CREATE INDEX IF NOT EXISTS task_scope_person ON tasks(scope_person) WHERE scope_person IS NOT NULL",
         # b5-privacy.md P8: a person's session reads the agent's history rows of its own person (history_label_sql),

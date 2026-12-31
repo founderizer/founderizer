@@ -1981,10 +1981,12 @@ def duty_news(agent, since, seen):
     a watch that breaks and recovers again and again starts one review. A level and not an edge: a hub that stops
     loses nothing."""
     out = []
-    for h in q("SELECT h.responsibility, h.kind, h.detail, h.by, r.text FROM duty_history h JOIN responsibilities r "
-               "ON r.id=h.responsibility WHERE r.agent=? AND r.state='active' AND r.person IS NULL AND h.ts>? AND "
-               "h.by<>? AND "
-               "(h.kind='created' OR (h.kind='edited' AND h.detail<>'no field')) ORDER BY h.id", (agent, since, agent)):
+    # CROSS JOIN: the agent's few duties first, then the new rows of these two kinds of each (duty_history_moved). With
+    # JOIN, SQLite reads the whole history first, once for each holder at each pass, with that index too.
+    for h in q("SELECT h.responsibility, h.kind, h.detail, h.by, r.text FROM responsibilities r CROSS JOIN "
+               "duty_history h ON h.responsibility=r.id WHERE r.agent=? AND r.state='active' AND r.person IS NULL AND "
+               "h.kind IN ('created','edited') AND h.ts>? AND h.by<>? AND "
+               "(h.kind='created' OR h.detail<>'no field') ORDER BY h.id", (agent, since, agent)):
         what = (f"new, from {h['by']}" if h["kind"] == "created" else
                 f"moved to you by {h['by']}" if "agent" in h["detail"] else f"new words from {h['by']}")
         out.append(f"{rref(h['responsibility'])} {duty_name(h['text'])}: {what}.")
