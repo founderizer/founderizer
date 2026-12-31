@@ -620,13 +620,16 @@ class Provenance(Base):
         steer = self.owner_steers("hand", "From now on, answer me in Spanish.")
         route = "open a task for it with start_task, which keeps the words as its own item (with can_wait=false if " \
             "its scope is agent)."
+        into = "ask an open task of your own to keep it as its own item (with can_wait=false if its scope is agent): " \
+            "message_agent with agent hand, to_task T-<n> and, for another agent's message, in_reply_to AM-<n>. Your " \
+            f"open tasks that take words from this chat: {hub.tref(self.tasks['hand'])} (Answer the tickets)."
         for source in (None, f"M-{above}", f"M-{other}", f"M-{answer}", f"M-{steer}", "CM-1", "AM-1"):
-            with self.subTest(source):
+            with self.subTest(source):      # start_task takes none of these messages (owner_message)
                 text, error = self.chat("keep_instruction", words="answer me in Spanish", scope="agent",
                                         **({"source": source} if source else {}))
                 self.assertTrue(error, text)
                 self.assertIn("In your owner chat, source names the owner's message to you", text)
-                self.assertIn(f"A chat keeps no item of its own: for a rule that no such message gives, {route}", text)
+                self.assertIn(f"A chat keeps no item of its own: for a rule that no such message gives, {into}", text)
         session = self.session_says("hand", "From now on, answer me in Spanish.")
         text, error = self.chat("keep_instruction", words="answer me in Spanish", scope="agent", source=f"M-{session}")
         self.assertTrue(error, text)

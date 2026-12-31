@@ -174,13 +174,30 @@ STANDING_WHOLE = ("A Shell-off chat keeps the owner's whole message as one item,
 
 
 def chat_wish_route(agent):
-    """Where an owner chat sends a rule that no message of the owner's own gives (standing_chat, STANDING_NOT_HIS_CHAT):
-    a task of the agent's own keeps it as its own item; the chat of an agent whose Shell box is off opens no task, so
-    its line keeps it (rules/wishes.md)."""
+    """Where an owner chat sends the rule of a message that an AI session or an app sent it for the owner
+    (STANDING_NOT_HIS_CHAT): start_task takes that message, and the task keeps the words as its own item. The chat of an
+    agent whose Shell box is off opens no task, so its line keeps each rule that the chat itself cannot
+    (rules/wishes.md)."""
     if shell_off(agent):
         return f"pass it with message_agent to {task_giver(agent)}, which gives you your tasks"
     return "open a task for it with start_task, which keeps the words as its own item (with can_wait=false if " \
         "its scope is agent)"
+
+
+def chat_rule_route(agent):
+    """Where an owner chat sends a rule that no message of the owner's to it gives, such as another agent's, as the end
+    of standing_chat's refusal: only a way that is open to the agent now. start_task is none, because it takes no other
+    message (owner_message); until December 2026 the refusal named it all the same. An open task of the agent's own
+    that takes words from this chat (own_tasks_take) keeps the rule as its own item. With no such task, the chat asks
+    the agent that gives it its tasks for one. With the Shell box off, the way is chat_wish_route's."""
+    if shell_off(agent):
+        return f"{chat_wish_route(agent)}."
+    takes = own_tasks_take(own_tasks(agent))
+    if not takes:
+        return f"ask {task_giver(agent)}, which gives you your tasks, with message_agent for a task that keeps it. " \
+            "No open task of yours takes words from this chat now."
+    return "ask an open task of your own to keep it as its own item (with can_wait=false if its scope is agent): " \
+        f"message_agent with agent {agent}, to_task T-<n> and, for another agent's message, in_reply_to AM-<n>. {takes}"
 
 
 def standing_source(agent, source, words=None, whole=False, ending=False):
@@ -250,16 +267,19 @@ def standing_source(agent, source, words=None, whole=False, ending=False):
             raise ToolError(f"CM-{n} is from {person['name']}, whose role ({person['role']}) has its tools off: a "
                             f"person in a closed role gives no standing item, changes none and ends none.")
         found = ("person", f"P-{person['id']}", said["conversation"], n, said["text"])
-    if words is not None and whole:         # as the chat read it: no hidden character, and as the part check compares
-        if plain_words(words) != plain_words(hidden_counted(found[4], "keep_instruction")[0]):
+    if words is not None:           # the text as a session read it, or (failed) the notice that it read instead
+        read, _, _, failed = hidden_counted(found[4], "keep_instruction")
+    if words is not None and whole:         # as the chat read it, and as the part check compares
+        if failed or plain_words(words) != plain_words(read):
             raise ToolError(f"These words are not {prefix}-{n} whole. " + STANDING_WHOLE.format(
                 route=chat_wish_route(agent)))
-    elif words is not None:
+    elif words is not None:         # a part of it as it is stored, or as a session read it
         quoted = plain_words(words).strip(" .,;:!?\"'()")
-        if not quoted or quoted not in plain_words(found[4]):
+        if not quoted or quoted not in plain_words(found[4]) and (failed or quoted not in plain_words(read)):
             raise ToolError(f"These words are not part of {prefix}-{n}. Give the author's own words as they are "
-                            f"written there, or keep the item as your own, without source (with can_wait=false "
-                            f"if its scope is agent).")
+                            f"written there" + ("." if chat_context(agent) else     # no item of its own (standing_chat)
+                                                ", or keep the item as your own, without source (with can_wait=false "
+                                                "if its scope is agent)."))
     return found[:4]
 
 
@@ -2985,7 +3005,7 @@ def standing_chat(agent, a, field, item=None):
         raise ToolError(f"In your owner chat, {field} names the owner's message to you that this comes from: M-<n>, "
                         f"as read_messages gives it. "
                         + (f"A chat keeps no item of its own: for a rule that no such message gives, "
-                           f"{chat_wish_route(agent)}." if field == "source" else
+                           f"{chat_rule_route(agent)}" if field == "source" else
                            "Leave asked_by out to end an item of your own." if standing_own(agent, item) else
                            f"Your line ends it: tell {task_giver(agent)} with message_agent." if item is not None
                            and item["author_kind"] == "agent" else

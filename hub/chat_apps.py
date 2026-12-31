@@ -4685,15 +4685,29 @@ def own_task_closed(tid):
     return f"is {held_word(h)} and reads nothing before it goes on" if h else None
 
 
-def own_task_choice(agent, to_task):
-    """The open task of `agent` that its chat names in to_task. A refusal names the ones that take words from there,
-    because a chat has no list of its tasks. When the task that it named is there and takes none, the refusal names no
-    other: the words would be wrong in it. A task that no other session may know of (apart_from_colleagues, and the
-    answer task of a question of a person's task) gets the refusal of an id that is no task of the agent."""
-    want = None if to_task in (None, "") else parse_task(to_task)
-    mine = [r for r in q(f"SELECT id, title FROM tasks WHERE owner=? AND {OPEN_TASK} ORDER BY "
+def own_tasks(agent):
+    """The open tasks of `agent` that its chat may know of, the ones that worked last first. Not among them is a task
+    that no other session may know of: apart_from_colleagues, and the answer task of a question of a person's task."""
+    return [r for r in q(f"SELECT id, title FROM tasks WHERE owner=? AND {OPEN_TASK} ORDER BY "
                          f"COALESCE(last_activity, created) DESC, id DESC", (agent,))
             if not apart_from_colleagues(r["id"]) and answer_question_of(r["id"]) is None]
+
+
+def own_tasks_take(mine):
+    """The sentence that names the tasks among `mine` (own_tasks) that take words from the agent's own chat now, or None
+    when none does. For each refusal that sends the chat to one, because a chat has no list of its tasks."""
+    takes = [r for r in mine if not own_task_closed(r["id"])][:OWN_TASKS_SHOWN]
+    return ("Your open tasks that take words from this chat: " +
+            "; ".join(f"{tref(r['id'])} ({cut_whole(r['title'], 60)})" for r in takes) + ".") if takes else None
+
+
+def own_task_choice(agent, to_task):
+    """The open task of `agent` that its chat names in to_task. A refusal names the ones that take words from there
+    (own_tasks_take). When the task that it named is there and takes none, the refusal names no other: the words would
+    be wrong in it. A task that no other session may know of (own_tasks) gets the refusal of an id that is no task of
+    the agent."""
+    want = None if to_task in (None, "") else parse_task(to_task)
+    mine = own_tasks(agent)
     tell = f"say so to the one who wrote them, or to {manager_name()}."
     if want in [r["id"] for r in mine]:
         why = own_task_closed(want)
@@ -4701,14 +4715,12 @@ def own_task_choice(agent, to_task):
             raise ToolError(f"{tref(want)} {why}: nothing was sent. If the words are for that task, put them into no "
                             f"other one: {tell}")
         return want
-    takes = [r for r in mine if not own_task_closed(r["id"])][:OWN_TASKS_SHOWN]
+    takes = own_tasks_take(mine)
     raise ToolError(("Name one open task of your own in to_task" if want is None else f"{tref(want)} is no open task of "
                      f"yours (for a colleague's task, name that colleague in agent)") + ": nothing was sent. " +
-                    ("Your open tasks that take words from this chat: " +
-                     "; ".join(f"{tref(r['id'])} ({cut_whole(r['title'], 60)})" for r in takes) +
-                     ". Call message_agent again with the same words and to_task set to the one that they are for."
-                     if takes else f"No open task of yours takes words from this chat now, and a message starts no "
-                                   f"work: {tell}"))
+                    (f"{takes} Call message_agent again with the same words and to_task set to the one that they are "
+                     f"for." if takes else f"No open task of yours takes words from this chat now, and a message "
+                                           f"starts no work: {tell}"))
 
 
 def passed_message(agent, n, task):

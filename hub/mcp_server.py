@@ -2345,6 +2345,12 @@ CHAT_OWN_TASK = (" From this chat you also reach a task of your own: with agent 
                  "with them, unchanged and in its sender's name. When another agent's message here is for one of your "
                  "tasks, pass it on so, and ask nobody else to do it. Without to_task, the refusal names the tasks that "
                  "take words.")
+# What keep_instruction says more in the same chat: its own text says to keep what another agent asks for too, and a
+# chat is refused that (standing_chat). The ways are chat_rule_route's. A rule from an AI session of the owner's has a
+# way of its own, which the chat's start text names: start_task.
+CHAT_KEEPS = (" In this chat it keeps only what the owner's own message to you asks, with source M-<n>. When another "
+              "agent asks for a rule, pass its message with message_agent into an open task of your own, which keeps "
+              "the rule; when no task takes words, ask the agent that gives you your tasks for one that keeps it.")
 TASK_CONTEXT = re.compile(r"T-[1-9][0-9]{0,17}")
 SHELL_BOX = "shell_box"         # the helper feature (lifecycle.FEATURES) of a closed start
 
@@ -3218,8 +3224,8 @@ def tools_for(agent, context=None, cut=True):
     if chat:
         tools = [{k: v for k, v in t.items() if k != "annotations"} for t in tools]
     if chat and closed is None:         # only the owner chat of an agent whose Shell box is on (own_task_message)
-        tools = [dict(t, description=t["description"] + CHAT_OWN_TASK.format(agent=agent))
-                 if t["name"] == "message_agent" else t for t in tools]
+        more = {"message_agent": CHAT_OWN_TASK.format(agent=agent), "keep_instruction": CHAT_KEEPS}
+        tools = [dict(t, description=t["description"] + more[t["name"]]) if t["name"] in more else t for t in tools]
     return tools
 
 
