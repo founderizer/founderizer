@@ -1486,9 +1486,15 @@ class CodexSubagents(unittest.TestCase):
             cx("event_msg", {"type": "task_complete", "turn_id": "g-turn-1"})]
         return parent, {self.KID: kid, self.GRANDKID: grandkid}
 
+    @staticmethod
+    def after(rows, offset, places):
+        """A reader's answer (CodexFiles.subagent), where the place after a row is its number."""
+        places.extend(range(offset + 1, len(rows) + 1))
+        return rows[offset:], len(rows)
+
     def translate(self):
         parent, files = self.files()
-        reader = lambda thread, offset: (files.get(thread, [])[offset:], len(files.get(thread, [])))
+        reader = lambda thread, offset, places: self.after(files.get(thread, []), offset, places)
         tr = threads.Translator("codex", root="/kit", children=reader)
         return [r for row in parent for r in tr.records(row)] + tr.finish()
 
@@ -1526,17 +1532,28 @@ class CodexSubagents(unittest.TestCase):
     def test_a_nested_codex_subagent_is_shown_at_the_end_when_its_parent_has_nothing_left(self):
         parent, files = self.files()
         files[self.KID] = files[self.KID][:-2]         # the subagent wrote nothing after its interrupted turn
-        reader = lambda thread, offset: (files.get(thread, [])[offset:], len(files.get(thread, [])))
+        reader = lambda thread, offset, places: self.after(files.get(thread, []), offset, places)
         tr = threads.Translator("codex", root="/kit", children=reader)
         out = [r for row in parent for r in tr.records(row)] + tr.finish()
         self.assertEqual([(r["type"], r.get("tool_call_id")) for r in out[-2:]],
                          [("tool_call", "call_S/call_N/exec-g"), ("result", None)])
 
+    def test_a_turn_of_a_codex_subagent_that_is_longer_than_one_read(self):
+        """The rows that an earlier read had past its turn are read again, so one read can end before the next turn
+        does. The next one goes on after it, and the records are those of one long read."""
+        def step(thread, offset, places):
+            return self.after(files.get(thread, [])[:offset + 2], offset, places)
+        parent, files = self.files()
+        whole = self.translate()
+        with mock.patch.object(threads, "READ_STEP", 1000):     # of these rows: no bound of the reader's own
+            tr = threads.Translator("codex", root="/kit", children=step)
+            self.assertEqual([r for row in parent for r in tr.records(row)] + tr.finish(), whole)
+
     def test_a_codex_subagent_that_runs_on_after_its_parent_s_turn_is_background_work(self):
         """The second code review of the runtime gaps: a parent that spawns a subagent and ends its turn left a call
         with no background mark, so the turn-end chase fired and a fresh start could stop the subagent."""
         parent, _ = self.files()
-        tr = threads.Translator("codex", root="/kit", children=lambda thread, offset: ([], 0))
+        tr = threads.Translator("codex", root="/kit", children=lambda thread, offset, places: ([], 0))
         out = [r for row in parent[:4] for r in tr.records(row)]          # spawned and started, nothing ended yet
         self.assertEqual([(r["type"], r.get("tool_call_id"), r.get("status"), r.get("background")) for r in out
                           if r["type"] in ("tool_call", "tool_call_update")],
@@ -1749,6 +1766,8 @@ class Feeds(unittest.TestCase):
         transcript(mine, "newest-manager", prompt, 100)
         transcript(mine, "a-task", "Your task is T-3.", 10)
         transcript(other, "elsewhere", prompt, 1)
+        with open(os.path.join(mine, "the-newest-of-all.jsonl"), "w") as f:
+            f.write("[" * 100000 + "]" * 100000 + "\n")     # nested too deep for Python's own JSON reader: passed over
         self.assertEqual(threads.manager_transcript(self.home, kit, prompt), "newest-manager")
         self.assertIsNone(threads.manager_transcript(self.home, os.path.join(self.home, "none"), prompt))
 
@@ -1782,6 +1801,9 @@ class Feeds(unittest.TestCase):
         try:
             files = threads.CodexFiles(self.home, kit="/kit")           # as the record reader's, for one checkout
             self.assertIsNone(files.find(SESSION))
+            with open(mine, "w") as f:
+                f.write("[" * 100000 + "]" * 100000 + "\n")             # nested too deep for Python's own JSON reader
+            self.assertIsNone(files.find(SESSION))                      # no answer yet either
             with open(mine, "w") as f:
                 f.write("\n".join(lines(CODEX[:3])) + "\n")
             self.assertEqual(files.find(SESSION), mine)                 # the same reader finds it now
@@ -2098,7 +2120,7 @@ class PrimaryRunnerTasks(unittest.TestCase):
                 raise PermissionError("temporarily unreadable")
             return real_open(path, *args, **kwargs)
         with mock.patch("builtins.open", side_effect=unavailable):
-            self.assertIsNone(tailer.flush("T-7"))
+            self.assertEqual(tailer.flush("T-7"), [])    # an error of the disk holds no stop back
         feed = tailer.feeds[("T-7", SESSION)]
         self.assertFalse(feed.closed)
         self.assertFalse(feed.ended)

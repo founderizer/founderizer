@@ -18278,11 +18278,15 @@ class Helper:
 
         True when the hub took the result: its hold waits for this helper no more (handle, event_done)."""
         ran, stop = task in self.look_sure(), extra.get("action") == "stop"    # before anything is touched
+        # what an earlier try of this hold found open and ended, whose result the hub did not get: it can be gone now
+        earlier = self.__dict__.setdefault("unsent_stops", {})
+        ran_then, ended, work_then = earlier.get(extra.get("hold"), (False, 0, {}))
+        ran = ran or ran_then
         generation = str(extra.get("generation") or "")
         # any scan from here on can find that the session's records are withheld, and let its feed go (marked)
         withheld, marks = task in self.withheld_windows(), self.withheld_marks(task)
         proved, requests_ended = self.end_requests(task, extra)    # first: a request of the task must not go on
-        before = self.task_work(task, generation, keep_runtime=False)    # all of the task, before anything closes
+        before = {**work_then, **self.task_work(task, generation, keep_runtime=False)}  # all, before anything closes
         confirmed, detail = self.interrupt(task)
         # Each look up to the close is sure: nothing of the session is closed yet, so a raise loses only the count of
         # the commands that ended, and the event comes again. From the close on, a tmux with no answer is "not gone"
@@ -18294,11 +18298,11 @@ class Helper:
         flushed = self.tailer.flush(task)       # every record before the result, while the window still exists
         if flushed is None:
             raise Refused("Couldn't send the session history to Founderizer.")
-        ended = 0
         # A stopped turn is not enough: a command that it started can still run (Codex background sessions). A stop
         # with no confirmed interrupt ends them with the session, after the close.
         if confirmed and task in self.look_sure() and not forced:
-            confirmed, ended, left = self.quiesce(task, generation, keep_runtime=True)
+            confirmed, more, left = self.quiesce(task, generation, keep_runtime=True)
+            ended += more
             detail = detail if confirmed else f"processes of the task still run: {left}"
         closed = False
         if confirmed and stop and task in self.look_sure():
@@ -18322,11 +18326,29 @@ class Helper:
             deadline = time.monotonic() + 10    # a live runtime writes the end of each ended command; wait for it
             while task in self.look() and time.monotonic() < deadline and not self.tailer.quiet(task, 3):
                 time.sleep(0.5)
-        flushed = self.tailer.flush(task) or flushed     # include what an ended command wrote
+        # Again: what an ended command wrote, and what the last read of a closed session finds of a subagent that still
+        # ran. A line that cannot be taken holds the result back here too. The session is gone: the list above stays.
+        earlier[extra.get("hold")] = (ran, ended, before)
+        last = self.tailer.flush(task)
+        if last is None:
+            raise Refused("Couldn't send the session history to Founderizer.")
+        flushed = last or flushed
         if not proved:
             confirmed, detail = False, "the vault did not prove that its request of the task ended"
         elif confirmed and requests_ended:
             detail += f"; the vault ended {requests_ended} request(s)"
+        # A confirmed result also says which windows' record files cannot be read now, another task's too: they held
+        # this one up no more (threads.Tailer.scan_one). It names tasks alone, five at most, and counts the others: the
+        # hub keeps this text with the task, and its readers must not learn there which conversation a person has. The
+        # line of this helper's own log names it (Tailer.failed). The names come first: the hub cuts a long text at its
+        # end. A result that is not confirmed says its own cause only.
+        blocked = self.tailer.unreadable_windows() if confirmed and isinstance(self.tailer, Tailer) else []
+        if blocked:
+            names = [window for window in blocked if re.fullmatch(r"T-\d+", window)][:5]
+            rest = len(blocked) - len(names)
+            others = "" if not rest else "one other window" if rest == 1 else f"{rest} other windows"
+            said = " and ".join(filter(None, (", ".join(names), others)))
+            detail = f"the records of {said} cannot be read on this machine; {detail}"
         if withheld or self.withheld_marks(task) != marks:      # first: the hub masks the whole text and then cuts it
             detail = f"its records are withheld on this machine; {detail}"
         code, data = http("POST", f"/helper/control/{self.agent}",
@@ -18334,7 +18356,15 @@ class Helper:
                            "ran": ran, "ended": ended})
         if code not in (200, 409):          # 409: the hold was released or settled meanwhile
             raise Refused(f"Founderizer couldn’t record the result for {extra.get('action')} ({code}).")
-        self.say(f"{task}: {extra.get('action')} {'confirmed' if confirmed else 'NOT confirmed'}: {detail}")
+        if code == 200:                     # at a 409 for records that the hub misses, the hold still waits
+            earlier.pop(extra.get("hold"), None)
+        # Once the hub took the result, a failed print must not let a late copy cut the next turn.
+        # On a refusal keep the old retry: a failed print must not introduce an acknowledgement.
+        try:
+            self.say(f"{task}: {extra.get('action')} {'confirmed' if confirmed else 'NOT confirmed'}: {detail}")
+        except Exception:
+            if code != 200:
+                raise
         return code == 200
 
     def chat_stop(self, extra):
@@ -18377,13 +18407,15 @@ class Helper:
             try:
                 save_chat_stop_answers(self.agent, {key: answer})
             except OSError as e:
-                self.say(f"{window}: the answer of the press of Stop is not kept ({type(e).__name__}); it goes now")
+                with contextlib.suppress(Exception):    # the full disk can take no log line too: the answer still goes
+                    self.say(f"{window}: the answer of the press of Stop is not kept ({type(e).__name__}); it goes now")
         code, _ = http("POST", f"/helper/chat-stop/{self.agent}", dict(answer, now=time.time()))
         if code not in (200, 409):
             raise Refused(f"Founderizer couldn’t confirm what happened when you selected Stop ({code}).")
         with contextlib.suppress(OSError):
             save_chat_stop_answers(self.agent, {})
-        self.say(f"{window}: Stop {'confirmed' if answer['confirmed'] else 'NOT confirmed'}: {answer['detail']}")
+        with contextlib.suppress(Exception):       # both 200 and 409 settle this press
+            self.say(f"{window}: Stop {'confirmed' if answer['confirmed'] else 'NOT confirmed'}: {answer['detail']}")
 
     def chat_stop_flush(self, events):
         """Each pass: send the kept answer of a press whose event did not come in this poll (owner feature chat_stop),

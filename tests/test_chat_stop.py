@@ -2438,6 +2438,147 @@ class ChatStop(test_ui_api.OwnerAPI):
                     self.assertEqual(turns, {ref: "the next turn"})
                     self.assertEqual(hub.q1("SELECT state FROM holds WHERE id=?", (hold,))["state"], "stopped")
 
+    def test_a_late_copy_of_a_control_that_names_a_window_is_no_new_work(self):
+        """A control event can also name the window that it is for, a conversation's. Its late copy is told by the
+        event's id, whatever else the event says: the control runs once."""
+        helper, turns, _ = self.live_helper("leo")
+        ref, _, event = self.held_task("pause", turns)
+        ran, http = [], fleet.http
+        helper.control = lambda task, *_, **__: ran.append(task) or True        # True: the hub took its result
+
+        def named(method, path, data=None, timeout=40):
+            code, answer = http(method, path, data, timeout)
+            for ev in answer["events"] if path.startswith("/events/") else ():
+                ev.update({"window": "C-7"} if ev["kind"] == "control" else {})
+            return code, answer
+        with unittest.mock.patch.object(fleet, "http", named):
+            self.overlap(helper, event, "/helper/ack/leo")
+        self.assertEqual(ran, [ref])
+
+    def fail_confirmation_once(self, helper, error):
+        """One failed print of the outcome, after the hub's answer."""
+        said = helper.say
+        failed = []
+
+        def say(text):
+            if not failed and "confirmed:" in text:
+                failed.append(text)
+                raise error("could not write the confirmation")
+            said(text)
+        helper.say = say
+        return failed
+
+    def test_a_failed_confirmation_does_not_let_an_old_stop_cut_the_next_turn(self):
+        for kind in ("leo", "manager", "pause", "stop"):
+            chat = kind in ("leo", "manager")
+            agent = kind if chat else "leo"
+            for lose in ((), (f"/helper/ack/{agent}",)):
+                with self.subTest(kind=kind, lose=lose):
+                    helper, turns, acts = self.live_helper(agent)
+                    # A flush can fail with OSError. A closed output stream raises ValueError.
+                    failed = self.fail_confirmation_once(helper, OSError if lose else ValueError)
+                    if chat:
+                        press, event = self.stopped_question(agent, "the first turn", turns)
+                        window = "manager" if agent == "manager" else "owner-chat"
+                        path = f"/helper/chat-stop/{agent}"
+                    else:
+                        window, hold, event = self.held_task(kind, turns)
+                        path = "/helper/control/leo"
+                    later = []
+
+                    def next_turn():
+                        if chat:
+                            later.append(self.send("the next turn", agent))
+                            self.read(agent)
+                        turns[window] = "the next turn"
+                    self.overlap(helper, event, path, next_turn, lose)
+                    self.assertEqual(len(failed), 1)
+                    self.assertNotIn("NOT confirmed", failed[0])
+                    self.assertEqual(acts, ["cancel the first turn"] + [f"close {window}"] * (kind == "stop"))
+                    self.assertEqual(turns, {window: "the next turn"})
+                    ack = hub.q1("SELECT helper_ack FROM events WHERE id=?", (event,))["helper_ack"]
+                    self.assertEqual(ack is None, bool(lose))
+                    if chat:
+                        self.assertEqual(self.state_of(press), "stopped")
+                        self.assertTrue(self.press(later[0]["request_id"], agent)[1]["changed"])
+                        helper.poll_once(wait=0)
+                        self.assertTrue(helper.wait_windows(20))
+                        self.assertEqual(acts, ["cancel the first turn", "cancel the next turn"])
+                    else:
+                        self.assertEqual(hub.q1("SELECT state FROM holds WHERE id=?", (hold,))["state"], "stopped")
+
+    def test_a_failed_confirmation_of_a_refused_result_keeps_its_retry(self):
+        """No late copy this time. The hub still needs the result with the missing records."""
+        for action in ("pause", "stop"):
+            with self.subTest(action=action):
+                helper, turns, acts = self.live_helper("leo")
+                window, hold, event = self.held_task(action, turns)
+                records = itertools.chain([[{"session": "unsent", "last_seq": 1}]] * 2, itertools.repeat([]))
+                helper.tailer.flush = lambda *_, records=records: next(records)
+                failed = self.fail_confirmation_once(helper, OSError)
+                for state in ("requested", "stopped"):
+                    self.assertIn(event, [e["id"] for e in helper.poll_once(wait=0)["events"]])
+                    self.assertTrue(helper.wait_windows(20))
+                    self.assertEqual(hub.q1("SELECT state FROM holds WHERE id=?", (hold,))["state"], state)
+                    self.assertEqual(len(failed), 1)
+                self.assertEqual(acts, ["cancel the first turn"] + [f"close {window}"] * (action == "stop"))
+
+    def test_a_failed_confirmation_of_a_press_that_was_over_already_is_no_retry(self):
+        """The hub settled the press by another path before the helper's answer came, and refuses that answer (409).
+        For the chat's Stop this is an end too, also when the line about it cannot be written: a late copy of the event
+        does not cut the next question."""
+        for agent, window in (("leo", "owner-chat"), ("manager", "manager")):
+            with self.subTest(agent=agent):
+                helper, turns, acts = self.live_helper(agent)
+                failed = self.fail_confirmation_once(helper, OSError)
+                stop, event = self.stopped_question(agent, "Count March.", turns)
+                codes, http = [], fleet.http
+
+                def settled(method, path, data=None, timeout=40):
+                    if path == f"/helper/chat-stop/{agent}":
+                        hub.q("UPDATE chat_stops SET state='stopped' WHERE id=?", (stop["id"],))
+                        answer = http(method, path, data, timeout)
+                        codes.append(answer[0])
+                        return answer
+                    return http(method, path, data, timeout)
+                with unittest.mock.patch.object(fleet, "http", settled):
+                    self.overlap(helper, event, f"/helper/chat-stop/{agent}",
+                                 lambda: turns.update({window: "Count April."}))
+                self.assertEqual((codes, len(failed)), ([409], 1))
+                self.assertEqual((acts, turns), (["cancel Count March."], {window: "Count April."}))
+
+    def test_an_answer_that_can_be_neither_kept_nor_logged_still_goes(self):
+        """A full disk: the helper cannot keep the answer of a Stop, and cannot write the line that says so. The hub
+        gets the answer at the first try, with the cut and what the cut turn had read. The bug: the error of that line
+        came before the answer went, at each try, and a later try found no turn: what the cut turn had read was lost."""
+        for agent, kind, sender in (("leo", "chat", "manager"), ("manager", "say", "leo")):
+            with self.subTest(agent=agent):
+                helper, turns, acts = self.live_helper(agent)
+                report = hub.emit(agent, kind, f"[agent {sender}] The backup of today is done.", extra={
+                    "generation": "test-generation", "agent_message": True} if agent == "leo" else None)
+                stop, _ = self.stopped_question(agent, "Count March.", turns)
+                self.assertEqual(self.read_at(report), [True])
+                sent, said, http = [], helper.say, fleet.http
+
+                def say(text):
+                    if "is not kept" in text:
+                        raise OSError(28, "No space left on device")
+                    said(text)
+
+                def wire(method, path, data=None, timeout=40):
+                    if path.startswith("/helper/chat-stop/"):
+                        sent.append(data)
+                    return http(method, path, data, timeout)
+                helper.say = say
+                with unittest.mock.patch.object(fleet, "http", wire), unittest.mock.patch.object(
+                        fleet, "save_chat_stop_answers", side_effect=OSError(28, "No space left on device")):
+                    for _ in range(2):
+                        helper.poll_once(wait=0)
+                        self.assertTrue(helper.wait_windows(20))
+                self.assertEqual([(a["confirmed"], a["cut"], report in a["reads"]) for a in sent], [(True, True, True)])
+                self.assertEqual((acts, self.state_of(stop)), (["cancel Count March."], "stopped"))
+                self.assertEqual(self.read_at(report), [False])         # the next turn reads it
+
     def test_a_late_copy_of_a_tasks_close_does_not_close_its_next_window(self):
         """The same for the close of a task that ended: the acknowledgement is its end."""
         helper, turns, acts = self.live_helper("leo")

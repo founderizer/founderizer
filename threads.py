@@ -9,6 +9,9 @@ ACP-shaped records with stable sequence numbers: the same file always gives the 
 records. It sends them to the hub in bounded batches. No provider calls, no screen
 reading, no credentials.
 """
+import collections
+import contextlib
+import copy
 import datetime
 import glob
 import json
@@ -54,7 +57,7 @@ def prompt_row(row):
         return False                        # most rows, with no parse
     try:
         data = json.loads(row)
-    except ValueError:
+    except (ValueError, RecursionError):    # no JSON, or JSON nested too deep for Python's reader
         return False
     payload = data.get("payload") if isinstance(data, dict) and data.get("type") == "event_msg" else None
     if not isinstance(payload, dict):
@@ -340,8 +343,12 @@ def own_rows(rows):
     return rows
 
 
-def complete_rows(data):
-    """The JSON objects of a file's complete lines (a writer can still be finishing the last one)."""
+def complete_rows(data, sure=False, places=None):
+    """The JSON objects of a file's complete lines (a writer can still be finishing the last one). A line that is no
+    JSON is left out, and so is one nested too deep for Python's reader (RecursionError): one such line of a tool's
+    output must not hide the rest of the file. sure: that error goes up, for a reader that counts the rows or goes on
+    after them (a subagent's): past such a line, its row is left out for good or a later one is sent twice.
+    places: a list that gets the place in `data` after each row."""
     out, pos = [], 0
     while True:
         nl = data.find(b"\n", pos)
@@ -355,8 +362,14 @@ def complete_rows(data):
             row = json.loads(line)
         except ValueError:
             continue
+        except RecursionError:
+            if sure:
+                raise
+            continue
         if isinstance(row, dict):
             out.append(row)
+            if places is not None:
+                places.append(pos)
     return out
 
 
@@ -432,8 +445,16 @@ class Translator:
         self.background = {}    # Codex: session id of a command still running -> its call id
         self.turns = set()      # Codex: turns started in this file, copied ones included
         self.threads = {}       # Codex: subagent thread id -> the call that started it
-        self.kids = {}          # Codex: subagent thread id -> its translator and how far its rows are shown
+        self.kids = {}          # Codex: subagent thread id -> its translator and how far its rows are shown (codex_kid)
         self.failed = None      # Codex app server: the turn whose error is already a record
+
+    def __deepcopy__(self, memo):
+        """A copy that nothing of this one changes from now on (Tailer.take). What came from a file is shared, because
+        no translator changes it: it can be long, and nested too deep to copy."""
+        memo.update((id(shared), shared) for shared in [self.children, *(a for a, _ in self.task_waits.values())])
+        twin = copy.copy(self)
+        twin.__dict__ = copy.deepcopy(self.__dict__, memo)
+        return twin
 
     def model_record(self, model, effort):
         """One "model" record when the runtime first shows its model, and again when it changes (owner API 1.9)."""
@@ -1051,37 +1072,50 @@ class Translator:
 
     def codex_kid(self, thread, call, turn=None, last=False):
         """A Codex subagent's own records, from its rollout, up to the end of the turn that the parent saw end
-        (no turn named: its next aborted turn; last: all). A fixed place keeps the sequence numbers the same."""
+        (no turn named: its next aborted turn; last: all). A fixed place keeps the sequence numbers the same.
+
+        Only the place after the last row that was shown is kept (place), and never a row after it: a later turn that
+        was read with this one is read again when it is shown. A row of it that cannot be taken can be repaired in the
+        file meanwhile, and a kept one stayed as it was: each try met it again, and the session's Stop waited for good
+        (Tailer.take)."""
         if not self.children:
             return []
         kid = self.kids.get(thread)
         if kid is None:
             child = Translator(self.runtime, self.root, self.children, prefix=f"{self.prefix}/{call}" if self.prefix else call)
-            kid = self.kids[thread] = {"translator": child, "rows": [], "offset": 0, "done": None, "parent_turns": set(self.turns)}
-        new, kid["offset"] = self.children(thread, kid["offset"])
-        kid["rows"].extend(new)
-        rows, child = kid["rows"], kid["translator"]
-        if kid["done"] is None:
-            own = codex_own_start(rows, kid["parent_turns"])
-            if own is None:
-                return []
-            for row in rows[:own]:      # the copied history shows nothing; its turns are known to the subagent's own subagents
+            kid = self.kids[thread] = {"translator": child, "place": 0, "read": 0, "own": False,
+                                       "parent_turns": set(self.turns)}
+        rows, places, offset, begin, end = [], [], kid["place"], None, None
+        while end is None:      # up to that end, or one step past what an earlier call read: a turn can be longer
+            at = offset
+            new, offset = self.children(thread, at, places)
+            rows.extend(new)
+            if begin is None:
+                begin = 0 if kid["own"] else codex_own_start(rows, kid["parent_turns"])
+            if begin is not None and not last:
+                end = next((n for n in range(begin, len(rows)) if codex_turn_end(rows[n], turn)), None)
+            if offset == at or offset >= kid["read"] + READ_STEP:
+                break
+        kid["read"] = max(kid["read"], offset)
+        if begin is None:
+            return []
+        child = kid["translator"]
+        if not kid["own"]:
+            for row in rows[:begin]:    # the copied history shows nothing; the subagent's own subagents know its turns
                 start = codex_event(row, "task_started")
                 if start:
                     child.turns.add(start.get("turn_id"))
-            kid["done"] = own
-        begin = kid["done"]
+            kid["own"], kid["place"] = True, places[begin - 1] if begin else 0
         if last:
             end = len(rows) - 1
-        else:
-            end = next((n for n in range(begin, len(rows)) if codex_turn_end(rows[n], turn)), None)
-            if end is None:
-                return []
+        elif end is None:
+            return []
         out = []
         for row in rows[begin:end + 1]:
             ts = when(row.get("timestamp"))
             out.extend(dict(r, ts=r.get("ts", ts)) for r in child.made(row))
-        kid["rows"], kid["done"] = rows[end + 1:], 0       # shown rows are not needed again
+        if end >= begin:
+            kid["place"] = places[end]
         return out + (child.remaining() if last else [])
 
     def codex_background(self, call, output):
@@ -1092,7 +1126,7 @@ class Translator:
             text = text_of(item).strip()
             try:
                 value = json.loads(text) if text.startswith("{") else None
-            except ValueError:
+            except (ValueError, RecursionError):        # the text of a tool: the call still ends (codex)
                 value = None
             if isinstance(value, dict) and "chunk_id" in value:
                 chunks.append(value)
@@ -1398,7 +1432,7 @@ def runner_thread(session, home, sure=False):
                     continue
                 try:
                     row = json.loads(line)
-                except ValueError:
+                except ValueError:          # RecursionError goes up: that line can be the one that names the thread
                     continue
                 params = row.get("params") if isinstance(row, dict) and isinstance(row.get("params"), dict) else {}
                 thread = params.get("threadId")
@@ -1431,7 +1465,7 @@ def manager_transcript(home, kit, prompt):
         for line in head.splitlines():
             try:
                 row = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(row, dict) and row.get("type") == "user" and not row.get("isMeta"):
                 content = (row.get("message") or {}).get("content") if isinstance(row.get("message"), dict) else None
@@ -1455,7 +1489,9 @@ class CodexFiles:
         """The rollout of a session, by the marker at the end of its first prompt: each rollout is read up to the row
         of that prompt, however long what Codex writes before it and the prompt are (HEAD_MOST), and a reader that is
         kept (the record reader's) reads a rollout with no answer yet on from where it stopped. since: the oldest
-        change time to read (default two days ago), for a session that was quiet longer."""
+        change time to read (default two days ago), for a session that was quiet longer. The search goes past a rollout
+        that cannot be read or whose first line is nested too deep for Python's reader, and the next call tries that
+        one again: until then its own session has no file, and no other session waits for it."""
         for path, found in self.known.items():
             if found == session:
                 return path
@@ -1487,7 +1523,7 @@ class CodexFiles:
                             break                   # else the end of what Codex wrote so far: read on from here later
                         offset += len(row)
                         match, prompted = MARKER_BYTES.search(row), prompt_row(row)
-            except OSError:
+            except (OSError, RecursionError):       # RecursionError: its first line (ours, forked)
                 continue
             if match:
                 self.known[path] = match.group(1).decode()
@@ -1523,9 +1559,9 @@ class CodexFiles:
                 return path
         return None
 
-    def subagent(self, thread, offset=0):
+    def subagent(self, thread, offset=0, places=None):
         """A Codex subagent's complete rows after a byte offset, and the offset after them, by the thread id
-        that ends its rollout's name (kit folder only)."""
+        that ends its rollout's name (kit folder only). places: a list that gets the offset after each row."""
         if not THREAD_ID.fullmatch(str(thread or "")):
             return [], offset
         if thread not in self.threads:
@@ -1544,7 +1580,7 @@ class CodexFiles:
                     skip = stream.read(1) != b"\n"
                 stream.seek(offset)
                 data = stream.read(READ_STEP)
-        except OSError:
+        except OSError:             # a RecursionError of its first line (ours) goes up, as one of a later line does
             return [], offset
         read_len, pos = len(data), 0
         if skip:
@@ -1554,7 +1590,10 @@ class CodexFiles:
             pos = nl + 1
         end = data.rfind(b"\n", pos)
         if end >= pos:
-            rows = complete_rows(data[pos:end + 1])
+            ends = []
+            rows = complete_rows(data[pos:end + 1], sure=True, places=ends)
+            if places is not None:
+                places.extend(offset + pos + n for n in ends)
             tail_start = end + 1
         else:
             rows = []
@@ -1618,7 +1657,7 @@ def subagent_reader(path):
             return None
         try:
             with open(os.path.join(folder, f"agent-{agent}.jsonl"), "rb") as stream:
-                return complete_rows(stream.read(READ_STEP))
+                return complete_rows(stream.read(READ_STEP), sure=True)
         except OSError:
             return None
     return rows
@@ -1673,6 +1712,9 @@ class Feed:
         self.skipped = 0        # the lines of its file that are too long or no JSON
         self.unread = None      # the monotonic time of the first last read that failed (Tailer.unread)
         self.lost = False       # the log has the line that its last records could not be read (lose)
+        self.fault = False      # the newest scan could not read its file or take a line of it (Tailer.failed)
+        self.stuck = False      # that newest error was no OSError: the file was read, and a line of it not taken
+        self.faults = set()     # what the log already says of that
         # A primary task in the runner: its saved rollout is its file, and the runner's own file gives only how the
         # runner ended the session (Tailer.runner_end), one time (closed).
         self.runner, self.closed = runner, False
@@ -1687,7 +1729,8 @@ class Tailer:
         # T-11478: masker(name, generation, attempt, session) gives the function that masks the own tokens of one
         # window's session (fleet Helper.window_mask), or a Withheld; no masker: each value as it is
         self.masker = masker
-        self.say = say or (lambda text: None)               # one line of the helper's log
+        self.log = say or (lambda text: None)               # one line of the helper's log
+        self.unsaid = collections.deque(maxlen=200)         # the lines that the log did not take yet (say)
         self.unmark = unmark or (lambda name, session: None)        # a feed goes: so does its .end file (Helper)
         self.requested = requested      # the model and effort that this helper passes to new sessions
         self.screen_requested = screen_requested or {}      # the same for screen tasks (owner API 1.11)
@@ -1742,6 +1785,7 @@ class Tailer:
         than each of them: a session with a feed and no window in it has ended. With no list (`windows` raises), no
         feed ends."""
         with self.lock:
+            self.say_again()
             for key, (window, runtime) in list(self.announced.items()):
                 feed = self.feed(window, runtime)
                 with self.ends:
@@ -1755,12 +1799,49 @@ class Tailer:
                         self.feeds[key] = feed
                         self.announced.pop(key, None)       # its start came after the look above
                 self.feeds[key].gone = self.feeds[key].ended = False        # a standing session can come back
-                self.pump(self.feeds[key])
+                self.scan_one(key)
             for key in [k for k in self.feeds if k not in live]:
                 self.feeds[key].gone = True
-                if self.finished(key, self.feeds[key]):
-                    self.close(key)
+                self.scan_one(key)
             self.watch()
+
+    def scan_one(self, key):
+        """One session's part of a scan. An error of its file, or of one line in it, stays with this session: else one
+        broken file ended every scan at its place, and no window of this helper could be stopped or paused (flush).
+        The rows before the line go to the hub, and the next scan begins at that line again, with nothing of it taken
+        (take). A line that reports a subagent waits in the same way while a line of the subagent's own file cannot be
+        taken. When the session has ended, the tries end as those of an unreadable file do (unread): after LAST_FOR
+        seconds, but not while an unfinished stop holds the session (held). The hub then still hears how the runner
+        ended it (runner_end). The feed keeps which kind of error it was (stuck): the last read finds a line that no
+        read before it looked at, and a stop has to hear of that one too (flush)."""
+        feed = self.feeds[key]
+        feed.fault = feed.stuck = False
+        try:
+            if not feed.gone:
+                self.pump(feed)
+            elif self.finished(key, feed):
+                self.close(key)
+        except Exception as error:
+            feed.stuck = not isinstance(error, OSError)
+            self.failed(feed, error)
+            with contextlib.suppress(Exception):    # a second error, of runner_end or send, stays here too
+                if feed.gone and not (feed.ended or self.held(key)):
+                    feed.ended = self.unread(feed, error) and (not feed.runner or self.runner_end(feed))
+                if feed.pending:            # an empty send would tell the hub of a session with no row yet
+                    self.send(feed)
+
+    def failed(self, feed, error):
+        """A session's file cannot be read, or a line of it cannot be taken. The answer of a stop names its window, or
+        counts it (unreadable_windows), and the log says once for each place where it is and what kind of error it was,
+        never the error's words, which can hold text of the file. An OSError after the session's end gets its line when
+        the tries end (unread)."""
+        feed.fault = True
+        place = f"byte {feed.offset} of {os.path.basename(feed.path)!r}" if feed.path else \
+            f"the search for the file of session {feed.session}"
+        line = f"the reader cannot take its records at {place} ({type(error).__name__})"
+        if line not in feed.faults and not (feed.gone and isinstance(error, OSError)):
+            feed.faults.add(line)
+            self.tell(feed.name, line)
 
     def finished(self, key, feed):
         """The end of a session whose window is gone: True when its last records reached the hub. T-15840: its file is
@@ -1794,6 +1875,9 @@ class Tailer:
         if feed.skipped:
             self.tell(feed.name, f"its session ended; {feed.skipped} line(s) of its record file were too long or no "
                                  f"JSON and are not sent")
+        if feed.lost and feed.path:     # else the watch would report the part that was never read as new (watch)
+            with contextlib.suppress(OSError):
+                feed.offset = os.path.getsize(feed.path)
         with self.ends:
             del self.feeds[key]
             if feed.path and not feed.dead and feed.name != "manager" and feed.name not in self.deleted:
@@ -1822,6 +1906,18 @@ class Tailer:
         with self.ends:
             for key in [k for k in self.holds if not (k in self.feeds or k in self.announced or k in self.watches)]:
                 del self.holds[key]
+
+    def say(self, text):
+        """One line of the helper's log. A log that takes none (a full disk, a closed output) ends no scan, because
+        then no window of this helper could be stopped or paused (flush): the line waits for the next scan."""
+        self.unsaid.append(text)
+        self.say_again()
+
+    def say_again(self):
+        with contextlib.suppress(Exception):
+            while self.unsaid:
+                self.log(self.unsaid[0])
+                self.unsaid.popleft()
 
     def tell(self, name, text):
         """One line of the log about records that are not sent. None for the manager's standing session, whose records
@@ -1889,23 +1985,32 @@ class Tailer:
                 del self.watches[key]
 
     def flush(self, name):
-        """Send everything for one window now. Returns [{session, last_seq}] of its live sessions, or None if a
-        send failed, also one for a session of the window that ended (it can be an earlier attempt's). last_seq of a
-        session whose records are withheld is the last one that the hub holds: no later one comes."""
+        """Send what this reader can read for one window now. Returns [{session, last_seq}] of its live sessions, or
+        None if a send failed, also one for a session of the window that ended (it can be an earlier attempt's), or if
+        this scan read a line that cannot be taken, in the window's own file or in a subagent's file that it reports
+        (stuck): that line and those after it can show a call that still runs. That line counts no more for a session
+        that the hub refused for good (deliver) or whose tries after its end are over (unread).
+        An answer that is not None does not say that the hub has every record. The file of a subagent that runs on in
+        the background is read at its end or at the session's, so a line of it says nothing here before that. And a
+        file that the disk does not give (OSError) holds nothing back, also that of a session that ended: last_seq says
+        how far the hub has the records, an ended session is not in the list, and the next scans try again (unread).
+        A broken file of another window changes nothing here (scan_one). last_seq of a session whose records are
+        withheld is the last one that the hub holds: no later one comes."""
         with self.lock:
+            done = []
             try:
                 self.scan()             # also finds a window that the background scan has not seen yet
+                for feed in [f for f in self.feeds.values() if f.name == name]:
+                    # a session that had its last read has nothing more to read; the last read of one that ended was in
+                    # the scan, so its pump here does not meet the line of a subagent that stopped it
+                    if not (self.send(feed) if feed.ended else self.pump(feed)) or \
+                            feed.stuck and not (feed.ended or feed.dead):
+                        return None
+                    if not feed.gone:   # the hub knows a stop's session alone, never an older one that is held (hold)
+                        done.append({"session": feed.session,
+                                     "last_seq": (feed.hub_seq or 0) if feed.withheld else feed.translator.seq})
             except Exception:
                 return None
-            done = []
-            for feed in [f for f in self.feeds.values() if f.name == name]:
-                # a session that had its last read has nothing more to read; one whose runner's file could not be read
-                # (runner_end) lacks its last records
-                if not (self.send(feed) if feed.ended else self.pump(feed)) or feed.runner and feed.unread is not None:
-                    return None
-                if not feed.gone:       # the hub knows a stop's session alone, never an older one that is held (hold)
-                    done.append({"session": feed.session,
-                                 "last_seq": (feed.hub_seq or 0) if feed.withheld else feed.translator.seq})
             return done
 
     def quiet(self, name, seconds):
@@ -1941,6 +2046,15 @@ class Tailer:
         newest = {f.name: f for f in list(self.feeds.values()) if not f.ended}
         return {n for n, f in newest.items() if f.withheld} - {name for name, _ in list(self.announced)}
 
+    def unreadable_windows(self):
+        """The names of the windows whose records the newest scan could not read (failed), for the answer of a stop
+        (fleet Helper.control), which names tasks alone and counts the others: a person's conversation is not for each
+        reader of that answer. The list has no window of a person whom the owner removed, and none that only has no
+        file: one that is not there yet, a link in the place of a Claude transcript or a Codex rollout, or a rollout
+        that CodexFiles.find went past. A line that is no JSON is no fault: the reader goes past it."""
+        with self.lock:                 # not in the middle of a scan
+            return sorted({f.name for f in self.feeds.values() if f.fault} - self.deleted)
+
     def masked_children(self, feed, children, runtime):
         """The reader of a session's subagents (translator.children) with the mask of the session on its rows, before
         the translator cuts a text or an output of them: a Claude reader gives rows or None, a Codex one (rows,
@@ -1957,6 +2071,38 @@ class Tailer:
             rows = children(*args)
             return self.mask_of(feed)(rows)         # asked after the read (mask_of)
         return rows_of
+
+    def take(self, feed, data, pos, mask):
+        """Give the whole lines of `data`, a read of the feed's file, to the translator, from the place `pos` in it on.
+        Returns the place after the last of them. All or nothing for each line: when one cannot be taken, its error
+        goes up with feed.offset at that line, the rows before it in feed.pending, and the translator as it was before
+        that line. A line can change the translator before its error comes (a call counts as ended, and then the time of
+        the row is too large), and the next try would find it half done. So the copy of the translator from before
+        `data` takes the lines before that one again."""
+        start, first, before = feed.offset, pos, None
+        waits, skipped = len(feed.pending), feed.skipped
+        while (end := data.find(b"\n", pos) + 1) > 0:
+            line, at, pos = data[pos:end], pos, end
+            feed.offset = start + at
+            if len(line) > MAX_LINE:
+                feed.skipped += 1
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                feed.skipped += bool(line.strip())
+                continue
+            if before is None:
+                before = copy.deepcopy(feed.translator)
+            try:
+                feed.pending.extend(feed.translator.records(mask(row)))
+            except Exception:
+                feed.translator, feed.offset, feed.skipped = before, start, skipped
+                del feed.pending[waits:]
+                self.take(feed, data[:at], first, mask)
+                feed.offset = start + at
+                raise
+        return pos
 
     def pump(self, feed, last=False):
         """Read new lines and send them. False when a send failed and must be retried. last: the session is over.
@@ -1976,10 +2122,15 @@ class Tailer:
                              claude_file(feed.session, self.home) if runtime == "claude" else
                              self.codex.thread(thread, sure=True) if thread else self.codex.find(feed.session))
             except OSError as error:            # not "there is none": the last read is tried again (unread)
+                if not isinstance(error, FileNotFoundError):
+                    self.failed(feed, error)
                 if last:
                     feed.ended = self.unread(feed, error) and (not feed.runner or self.runner_end(feed))
                 return not last or self.send(feed)
             if not feed.path:
+                place = os.path.join(self.home, ".fleet", f"screen-{feed.session}.jsonl")
+                if os.path.islink(place) or os.path.isdir(place):   # screen_file takes neither: it says "none yet"
+                    self.failed(feed, OSError())
                 if last and feed.runner:        # a primary task that ended before its thread was saved
                     feed.ended = self.runner_end(feed)
                     if feed.ended:
@@ -2000,42 +2151,26 @@ class Tailer:
                     stream.seek(feed.offset)
                     data = stream.read(READ_STEP)
             except OSError as error:
+                if not isinstance(error, FileNotFoundError):
+                    self.failed(feed, error)
                 if last:
                     feed.ended = self.unread(feed, error) and (not feed.runner or self.runner_end(feed))
                 break                           # what was read before waits for the hub all the same
             mask = self.mask_of(feed)           # after the read (mask_of)
             read_len = len(data)
-            consumed = 0
-            pos = 0
+            start, consumed = feed.offset, 0
             pure_skip = False
             if feed.skip_line:
                 nl = data.find(b"\n")
                 if nl < 0:
                     consumed = read_len
-                    pos = read_len
                     pure_skip = read_len >= READ_STEP
                 else:
                     consumed = nl + 1
-                    pos = nl + 1
                     feed.skip_line = False
             if not feed.skip_line:
-                while True:
-                    nl = data.find(b"\n", pos)
-                    if nl < 0:
-                        break
-                    line = data[pos:nl + 1]
-                    pos = nl + 1
-                    consumed += len(line)
-                    if len(line) > MAX_LINE:
-                        feed.skipped += 1
-                        continue
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        feed.skipped += bool(line.strip())
-                        continue
-                    feed.pending.extend(feed.translator.records(mask(row)))
-                tail = read_len - pos
+                consumed = self.take(feed, data, consumed, mask)    # an error ends this read, and the next begins there
+                tail = read_len - consumed
                 if tail > MAX_LINE or (consumed == 0 and read_len >= READ_STEP):
                     # Oversized single line (> MAX_LINE or filling READ_STEP with no '\n'): discard through '\n'
                     # so feed.offset advances instead of stalling forever at the start of this line (CEX-28).
@@ -2043,12 +2178,17 @@ class Tailer:
                     consumed += tail
                     feed.skip_line = True
                     feed.skipped += 1
-            feed.offset += consumed
+            feed.offset = start + consumed
             if not consumed:
                 feed.pending.extend(feed.translator.idle())
             if read_len < READ_STEP:
                 if last:
-                    feed.pending.extend(feed.translator.finish())
+                    before = copy.deepcopy(feed.translator)
+                    try:
+                        feed.pending.extend(feed.translator.finish())
+                    except Exception:           # a line of a subagent's file: the next try finds nothing half done (take)
+                        feed.translator = before
+                        raise
                     feed.ended = not feed.runner or self.runner_end(feed)
                 break
             if last and pure_skip and skip_steps < 256:
@@ -2080,10 +2220,12 @@ class Tailer:
         error and a result with the stop reason "error", which the hub's failure pause reads. A usage limit is the
         rollout's, and the runner waits for it. The file is found only now, so a file that the runner made after this
         feed was made counts. Nothing else of it is read: the rollout gives every other record. True when the session
-        is over; False when the file could not be read now: scan and flush try again before its final records count."""
+        is over; False when the file could not be read now: the next scans try again (unread). The end of the last turn
+        can be a line that cannot be taken: its error goes up, so a stop waits for it (flush), and the next scans try
+        again, for as long (unread). After that the last end that can be read counts."""
         if feed.closed:
             return True
-        path, last = screen_file(feed.session, self.home), None
+        path, last, deep = screen_file(feed.session, self.home), None, None
         if not path:
             feed.closed = True
             return True
@@ -2096,21 +2238,30 @@ class Tailer:
                         row = json.loads(line)
                     except ValueError:
                         continue
+                    except RecursionError as error:     # nested too deep: only one with this name can be a turn's end
+                        deep = error if b'"turn/completed"' in line else deep
+                        continue
                     if isinstance(row, dict) and row.get("method") == "turn/completed":
-                        last = row
+                        last, deep = row, None
         except OSError as error:
+            feed.fault = not isinstance(error, FileNotFoundError)
             feed.closed = self.unread(feed, error)
             return feed.closed
-        feed.closed = True
+        if deep and not self.unread(feed, deep):
+            raise deep
         params = last.get("params") if last and isinstance(last.get("params"), dict) else {}
         turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
-        if turn.get("status") != "failed":
-            return True
-        # T-11478: the runner's error is masked before app_error cuts its message (MESSAGE), as each row of pump is
-        error = Translator("codex_app").app_error(self.mask_of(feed)(turn.get("error")))
-        if not error["retryable"]:
-            feed.pending.extend(feed.translator.number([error, {"type": "result", "stop_reason": "error"}],
-                                                       when(last.get("timestamp"))))
+        if turn.get("status") == "failed":
+            try:
+                # T-11478: the runner's error is masked before app_error cuts its message, as each row of pump is
+                error = Translator("codex_app").app_error(self.mask_of(feed)(turn.get("error")))
+                if not error["retryable"]:
+                    feed.pending.extend(feed.translator.number([error, {"type": "result", "stop_reason": "error"}],
+                                                               when(last.get("timestamp"))))
+            except Exception as error:
+                if not self.unread(feed, error):
+                    raise
+        feed.closed = True      # only now: closed before it, a turn that could not be taken was lost with no word
         return True
 
     def send(self, feed):
