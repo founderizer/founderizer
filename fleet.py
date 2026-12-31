@@ -21390,9 +21390,9 @@ def cmd_browser_run(args):
 
     def allow(display):             # the screen's key: Xvfb reads it once, at its start, so it holds the cookie first
         old = os.umask(0o077)
-        try:
-            subprocess.run(["xauth", "-q", "-f", key, "add", f":{display}", ".", cookie], check=True, timeout=10,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:        # on its standard input: other users of this server can read the arguments of a program
+            subprocess.run(["xauth", "-q", "-f", key, "source", "-"], input=f"add :{display} . {cookie}\n", text=True,
+                           check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         finally:
             os.umask(old)
     allow(0)

@@ -1304,11 +1304,16 @@ class ScreenAndReady(unittest.TestCase):
         """S7: browser-run starts the agent's screen with screen_arguments, and its display file is there while Chrome
         runs and goes when Chrome ends or the unit stops: a file left behind names a number that another user's X
         server can hold, and the take-over's x11vnc and the live view's capture read that file. The key stays: its
-        mark says that no start came since the helper named the Chrome's pages, also after Chrome ended."""
+        mark says that no start came since the helper named the Chrome's pages, also after Chrome ended. No program
+        gets the key as an argument: other users of the server can read the arguments of the programs there."""
         folder = tempfile.mkdtemp(prefix="fleet-run-")
         self.addCleanup(lambda: __import__("shutil").rmtree(folder, True))
-        shown, started, seen, handlers = os.path.join(folder, "display"), [], [], {}
+        shown, started, seen, handlers, told = os.path.join(folder, "display"), [], [], {}, []
         key = os.path.join(folder, "screen-key")
+
+        def xauth(args, input=None, **kw):
+            told.append((args, input))
+            Path(key).write_text("xauth wrote it")
 
         class Process:
             def __init__(self, args, **kw):
@@ -1323,7 +1328,7 @@ class ScreenAndReady(unittest.TestCase):
             terminate = kill = lambda self: None
         with patch.object(fleet, "browser_folder", lambda: folder), patch.object(fleet, "browser_profile", lambda: folder), \
                 patch.object(fleet, "browser_port", lambda user=None: 9301), \
-                patch.object(fleet.subprocess, "run", lambda *a, **kw: Path(key).write_text("xauth wrote it")), \
+                patch.object(fleet.subprocess, "run", xauth), patch.object(fleet.secrets, "token_hex", lambda n: "5c" * n), \
                 patch.object(fleet.subprocess, "Popen", Process), patch.object(fleet, "screen_display", lambda fd: "7"), \
                 patch.object(fleet.signal, "signal", lambda sign, handler: handlers.update({sign: handler})), \
                 self.assertRaises(SystemExit):
@@ -1334,6 +1339,8 @@ class ScreenAndReady(unittest.TestCase):
         self.assertIn("--window-size=1280,800", started[2])         # one size for the screen and Chrome's window
         self.assertIn("--remote-debugging-address=127.0.0.1", started[2])
         self.assertEqual((seen, os.path.exists(shown), os.path.exists(key)), ([("7", True)], False, True))
+        self.assertEqual([said for _args, said in told], [f"add :{n} . {'5c' * 16}\n" for n in (0, 7)])
+        self.assertNotIn("5c5c", " ".join(arg for args in (*started, *(args for args, _said in told)) for arg in args))
         Path(shown).write_text("7")                 # a stop of the unit (SIGTERM) while Chrome runs
         Path(key).write_text("xauth wrote it")
         with patch.object(fleet.signal, "signal", lambda *a: None), patch.object(fleet.os, "kill", lambda *a: None):
