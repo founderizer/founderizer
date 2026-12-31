@@ -2811,6 +2811,8 @@ def tick():
     step(mcp_renew_sweep, t0)           # the owner, 15 November 2026: an MCP server's access ends (Needs you)
     step(stop_finished_sessions, t0, when=(STOPS_UNSENT, ()))
     step(session_end_sweep, t0, when=(SESSIONS_LIVE, ()))     # T-12849: a credential ends with its session
+    # T-18292: a revoked Cloud server that revoked.txt does not hold yet
+    step(cloud_servers_kept_sweep, t0, when=(CLOUD_SERVERS_REVOKED, ()))
     step(offline_sweep, t0)
     step(signed_out_sweep, t0)          # the owner, 16 November 2026: the line knows when an agent cannot work
     step(signin_ends_sweep, t0)         # and the manager hears before it that an agent's sign-in ends

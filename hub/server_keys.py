@@ -713,10 +713,11 @@ def respell_agent(team, agent, spelling):
 MOVED = "moved_from:"           # kv: the machine an agent left in its newest move, whose calls get the answer `moved`
 
 
-def moved_away(who, src):
-    """True when this caller is the machine that `who` left in its newest move and is not `who`'s machine now."""
+def moved_away(who, calls_from):
+    """True when this caller is the machine that `who` left in its newest move and is not `who`'s machine now.
+    `calls_from`: the caller's Handler.calls_from."""
     old = kv_get(MOVED + who) if who in agents() else None
-    return bool(old) and old != agents()[who].get("machine") and address_of_machine(old) == src
+    return bool(old) and old != agents()[who].get("machine") and calls_from(old)
 
 
 def where_from(a, placing):
@@ -2204,7 +2205,8 @@ MACHINE_COLUMNS = (("server_keys", "server"), ("server_status", "server"), ("ser
                    ("egress_vias", "server"),
                    ("home_items", "server"), ("home_readings", "server"),      # the home reading's rows
                    ("token_slots", "machine"),     # the machine that a session's agent ran on at a usage report
-                   ("signin_jobs", "server"))      # a sign-in's server account (T-13014); its unit moves below
+                   ("signin_jobs", "server"),      # a sign-in's server account (T-13014); its unit moves below
+                   ("cloud_server_certs", "server"))       # its `cn` stays: the name in the certificate (T-18135)
 MACHINE_ROWS = (("server_status", "server"), ("place_hosts", "machine"),    # a key of their own: an old row goes
                 ("first_stores", "machine"), ("egress_servers", "server"))
 MACHINE_MAPS = ("addresses", "servers", "access", "vault_stores")      # the team.json maps keyed by a machine

@@ -839,6 +839,12 @@ CREATE TABLE IF NOT EXISTS owner_device_contacts(device TEXT PRIMARY KEY, ts REA
 -- Rows are never deleted on device removal: revoked_at is stamped so every unexpired revoked cert stays in revoked.txt.
 CREATE TABLE IF NOT EXISTS cloud_device_certs(tbs_sha256 TEXT PRIMARY KEY, device TEXT NOT NULL, role TEXT NOT NULL,
   cn TEXT NOT NULL, not_after REAL NOT NULL, created REAL NOT NULL, revoked_at REAL);
+-- The certificates of the fleet's Cloud servers (T-18135), which the servers' own gate sends in place of an address.
+-- cn: the name in the certificate, which never changes; server: its server's name now, which follows a rename
+-- (MACHINE_COLUMNS). renewed_from: the digest of the certificate that it renews. No row is ever deleted: a server
+-- that leaves the fleet has its rows revoked, and each revoked one stays in revoked.txt up to its end.
+CREATE TABLE IF NOT EXISTS cloud_server_certs(tbs_sha256 TEXT PRIMARY KEY, server TEXT NOT NULL, cn TEXT NOT NULL,
+  not_before REAL NOT NULL, not_after REAL NOT NULL, created REAL NOT NULL, revoked_at REAL, renewed_from TEXT);
 -- Wave C2b (C2b-S5): a pairing's request_id (POST /ui/cloud/devices/pair), so its retry gives the same device and
 -- certificate again with a new device key, and a lost answer takes none of the owner's four places. sha256: of the
 -- request's fields; answer: the answer as JSON with no device key, which the hub never keeps.

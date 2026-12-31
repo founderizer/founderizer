@@ -201,9 +201,15 @@ def mfa_step(cookie, f):
 
 # ---------------------------------------------------------------- who is calling
 
+def machine_of(who):
+    """The machine of `who` (an agent's name, or "owner") in team.json. "" for an agent with none, or a name that is
+    no agent."""
+    return "owner" if who == "owner" else agents().get(who, {}).get("machine", "")
+
+
 def address_of(who):
     """The address a caller must come from to be `who` (an agent's name, or "owner"). "" when not set."""
-    return address_of_machine("owner" if who == "owner" else agents().get(who, {}).get("machine", ""))
+    return address_of_machine(machine_of(who))
 
 
 def address_of_machine(machine):

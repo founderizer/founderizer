@@ -2,7 +2,8 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds the key swap; the
 # key of the owner's computer and what that computer is; what the owner's apps draw; pings to the owner's phone.
 
-import base64, cloud_hub, contextlib, hashlib, hmac, json, lifecycle, os, push, re, secrets, stat, threading, wakeups
+import base64, cloud_hub, contextlib, hashlib, hmac, json, lifecycle, math, os, push, re, secrets
+import sqlite3, stat, threading, wakeups
 
 
 # ---------------------------------------------------------------- the key swap (VAULT.md, "The key swap")
@@ -1048,8 +1049,10 @@ def cloud_load_config(path=None):
     hub. A file that is there and cannot be read or checked still makes this a cloud hub, with its socket shut
     (cloud_config_error, which cloud_start says): such a hub never falls back to an owner known by an address."""
     path = path or CFG.get("cloud_hub_config") or CLOUD_HUB_CONFIG
+    CFG.update(cloud_servers=None, cloud_servers_error=None)
     try:
-        conf = cloud_hub.hub_config(cloud_hub.read_json_file(path))
+        raw = cloud_hub.read_json_file(path)
+        conf = cloud_hub.hub_config(raw)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as e:
@@ -1063,7 +1066,45 @@ def cloud_load_config(path=None):
     cloud_configure(socket_path=conf["socket"], ca_dir=conf["ca_dir"], revoked_path=conf["revoked"],
                     hosts=conf["hosts"], gate_uid=conf["gate_uid"], socket_mode=conf["socket_mode"],
                     revoked_lock=conf["revoked_lock"], bootstrap_owner=conf["bootstrap_owner"])
+    try:            # last and by itself: a bad `servers` object never shuts the owner's socket
+        CFG["cloud_servers"] = cloud_servers_config(raw, conf)
+    except ValueError as e:
+        CFG["cloud_servers_error"] = f"{path}: {e}"[:400]
     return conf
+
+
+CLOUD_SERVERS_KEYS = {"socket", "gate_uid", "socket_mode", "hosts"}    # hub.json's `servers`: these four, and no other
+CLOUD_OWNER_FOLDER = "/var/lib/founderizer-cloud"       # the owner's socket and its gate's files: no servers' socket there
+
+
+def cloud_servers_config(raw, conf):
+    """hub.json's `servers` object, checked whole: what the hub needs to open the Cloud servers' own socket, or None
+    for a file without one, which keeps that socket shut (as each hub does until root writes the object). ValueError
+    for one that is not in its form: that socket stays shut then, with one line in the log (cloud_servers_start), and
+    the owner's socket and the port go on. `conf`: hub_config's answer for the same file, because the servers' gate is
+    another user than the owner's gate, and answers to no name of the owner's."""
+    if "servers" not in raw:
+        return None
+    said = raw["servers"]
+    if not isinstance(said, dict) or set(said) != CLOUD_SERVERS_KEYS:
+        raise ValueError(f"servers must be an object with {', '.join(sorted(CLOUD_SERVERS_KEYS))} and no other key")
+    path, uid, mode, hosts = said["socket"], said["gate_uid"], said["socket_mode"], said["hosts"]
+    if not isinstance(path, str) or not cloud_hub.FILE_PATH.fullmatch(path) or os.path.normpath(path) != path:
+        raise ValueError("servers.socket must be the absolute path of a file")
+    if path == conf["socket"] or path.startswith(CLOUD_OWNER_FOLDER + "/"):
+        raise ValueError(f"servers.socket must not be the owner's socket, nor under {CLOUD_OWNER_FOLDER}")
+    if type(uid) is not int or uid <= 0 or uid in (conf["gate_uid"], os.getuid()):
+        raise ValueError("servers.gate_uid must be the uid of the servers' own gate: not 0, not Founderizer's and not the "
+                         "owner's gate's")
+    if type(mode) is not int or not 0 < mode <= 0o777 or mode & 0o007:
+        raise ValueError("servers.socket_mode must be an integer mode with no bit for others (0o660 is 432)")
+    if not isinstance(hosts, list) or not 1 <= len(hosts) <= cloud_hub.HOSTS_MOST \
+            or not all(isinstance(h, str) and cloud_hub.HOSTNAME.fullmatch(h) for h in hosts):
+        raise ValueError("servers.hosts must list lowercase DNS names")
+    shared = sorted({conf["hub_hostname"], *conf["hosts"]} & set(hosts))
+    if shared:
+        raise ValueError(f"servers.hosts must not name a host of the owner's ({shared[0]})")
+    return {"socket": path, "gate_uid": uid, "socket_mode": mode, "hosts": frozenset(hosts)}
 
 
 def cloud_fleet_checked():
@@ -1313,12 +1354,14 @@ def cloud_cert_revoke_device_rows(device, ts=None):
 
 
 def cloud_cert_prune_removed_devices(ts=None):
-    """Revoke any active role='device' cloud certificates whose device is no longer in team.json, then sync."""
+    """Revoke any active role='device' cloud certificates whose device is no longer in team.json, and those of a Cloud
+    server that left it (cloud_server_certs_prune), then sync. The number of the devices' certificates."""
     at = now() if ts is None else float(ts)
+    servers = cloud_server_certs_prune(at)
     active_devices = set(owner_devices())
     rows = q("SELECT DISTINCT device FROM cloud_device_certs WHERE role='device' AND revoked_at IS NULL")
     removed = [r["device"] for r in rows if r["device"] not in active_devices]
-    if not removed:
+    if not removed and not servers:
         return 0
     total = 0
     with transaction():
@@ -1369,11 +1412,195 @@ def cloud_cert_ancestors_revoked(tbs_sha256, ts):
                             (ts, digest)).rowcount
 
 
+# ---------------------------------------------------------------- the Cloud servers' certificates (T-18135)
+
+# On the servers' own socket (http_server.CloudServersHandler) a caller is known by its certificate and not by its
+# address. The digest of the certificate gives its row, and the row gives the server. These rows never stop the
+# owner's part of revoked.txt: each read of them there has its own way out of a fault (cloud_server_certs_revoked,
+# cloud_server_revoked_entries).
+
+def cloud_server_cert_register(tbs_sha256, server, not_before, not_after, created=None, renewed_from=None):
+    """Persist an issued certificate of the Cloud server `server`, whose name it holds (cn). ValueError for a digest
+    that is no SHA-256 or that the records hold already, as a server's or as a device's, for a name that is no
+    server's, for a server that the fleet does not have, and for dates in the wrong order."""
+    if not isinstance(tbs_sha256, str) or not cloud_hub.HEX64.fullmatch(tbs_sha256):
+        raise ValueError("invalid tbs_sha256")
+    if renewed_from is not None and (not isinstance(renewed_from, str) or not cloud_hub.HEX64.fullmatch(renewed_from)):
+        raise ValueError("invalid renewed_from")
+    if not isinstance(server, str) or not cloud_hub.WORKER_ID.fullmatch(server) \
+            or server in cloud_hub.WORKER_ID_RESERVED:
+        raise ValueError("invalid server name")
+    start, end = float(not_before), float(not_after)
+    if not start < end < float("inf"):
+        raise ValueError("a certificate ends after its start")
+    with transaction():
+        if server not in server_names():
+            raise ValueError(f"{server} is no server of this fleet")
+        for table in ("cloud_server_certs", "cloud_device_certs"):
+            if DB.execute(f"SELECT 1 FROM {table} WHERE tbs_sha256=?", (tbs_sha256,)).fetchone():
+                raise ValueError("this certificate is registered already")
+        DB.execute("INSERT INTO cloud_server_certs(tbs_sha256, server, cn, not_before, not_after, created, revoked_at, "
+                   "renewed_from) VALUES(?, ?, ?, ?, ?, ?, NULL, ?)",
+                   (tbs_sha256, server, server, start, end, now() if created is None else float(created), renewed_from))
+
+
+def cloud_server_of(tbs_sha256, cn):
+    """Which server calls with this certificate: (server, None), or (None, why) with the reason that it is none now.
+    revoked: in its own row, or among the devices' rows, where the merge of revoked.txt keeps a digest that a restored
+    copy does not know; unknown: no row; invalid: another name than the one that it was issued with; expired: out of
+    its dates; removed: its server left the fleet. Read again at each question: a certificate can end while a call
+    waits."""
+    if not isinstance(tbs_sha256, str) or not cloud_hub.HEX64.fullmatch(tbs_sha256):
+        return None, "invalid"
+    with LOCK:                          # never between a rename's records and its team.json (rename_machine)
+        row = q1("SELECT server, cn, not_before, not_after, revoked_at FROM cloud_server_certs WHERE tbs_sha256=?",
+                 (tbs_sha256,))
+        gone = q1("SELECT 1 FROM cloud_device_certs WHERE tbs_sha256=? AND revoked_at IS NOT NULL", (tbs_sha256,))
+        if gone or (row and row["revoked_at"] is not None):
+            return None, "revoked"
+        if not row:
+            return None, "unknown"
+        if row["cn"] != cn:
+            return None, "invalid"
+        if not row["not_before"] <= now() < row["not_after"]:
+            return None, "expired"
+        return (row["server"], None) if row["server"] in server_names() else (None, "removed")
+
+
+def cloud_server_cert_revoke(tbs_sha256, ts=None):
+    """Revoke one certificate of a server. True when it was live. It answers only when revoked.txt holds a revoked
+    certificate (cloud_server_certs_unkept), also one that an earlier call revoked; else OSError: the records refuse the
+    certificate all the same, and the timers write the file again (cloud_servers_kept_sweep)."""
+    with transaction():
+        done = DB.execute("UPDATE cloud_server_certs SET revoked_at=? WHERE tbs_sha256=? AND revoked_at IS NULL",
+                          (now() if ts is None else float(ts), tbs_sha256)).rowcount
+    cloud_sync_revocations(best_effort=True)
+    if tbs_sha256 in cloud_server_certs_unkept():
+        raise OSError("revoked.txt does not hold the certificate yet")
+    return done > 0
+
+
+CLOUD_SERVERS_REVOKED = "SELECT tbs_sha256, server, not_after FROM cloud_server_certs WHERE revoked_at IS NOT NULL"
+CLOUD_KEPT_EVERY = 60.0     # seconds from one failed write of revoked.txt by cloud_servers_kept_sweep to the next
+
+
+def cloud_server_certs_unkept():
+    """{digest: server} of the servers' revoked certificates that revoked.txt does not hold, read back from the file. The
+    file alone keeps a revocation over a restore: with older records, in which the certificate is live, it would open
+    the hub again. So nobody hears that a revocation or a removal is done while its certificate is in here (T-18292).
+    Left out is what the file never holds: a certificate that ended REVOKE_SKEW_GRACE ago, a row with no digest, and
+    all of them on a hub with no revoked.txt, which has no servers' gate. A file that cannot be read holds none."""
+    target, t0 = CFG.get("cloud_revoked_path"), now()
+    if not target and not CFG.get("cloud_config_error"):        # a hub.json that was not taken: the file is out of reach
+        return {}
+    entries, _ = cloud_server_entries(q(CLOUD_SERVERS_REVOKED))
+    unkept = {digest: server for digest, end, server in entries
+              if end is None or end + cloud_hub.REVOKE_SKEW_GRACE > t0}
+    if unkept and target:
+        with contextlib.suppress(OSError, ValueError):
+            for digest in cloud_hub.read_revocation_list(target):
+                unkept.pop(digest, None)
+    return unkept
+
+
+def cloud_servers_kept_sweep(t0):
+    """A write of revoked.txt that failed is tried again until the file holds each revoked certificate of a server: at
+    the next pass of the timers, and then each CLOUD_KEPT_EVERY seconds. Each try that fails writes its line in the
+    log (cloud_sync_revocations), and the one that is good says so. A try cannot mend a merge that failed
+    at the hub's start (CLOUD["revoked_dirty"]): nothing writes over the file then, so each try fails until a start
+    of the hub whose merge is good (cloud_merge_revocation_file)."""
+    if not q1(CLOUD_SERVERS_REVOKED):
+        return
+    if not CFG.get("cloud_revoked_path") or 0 <= t0 - CLOUD["revoked_tried"] < CLOUD_KEPT_EVERY or \
+            not cloud_server_certs_unkept():
+        return
+    CLOUD["revoked_tried"] = t0
+    cloud_sync_revocations(best_effort=True)
+    if not cloud_server_certs_unkept():
+        CLOUD["revoked_tried"] = 0.0
+        cloud_servers_said("revoked.txt holds each revoked certificate of a Cloud server again")
+
+
+def cloud_server_certs_revoke_rows(server, ts):
+    """Inside the caller's transaction (remove_server): each live certificate of `server` is revoked. The number."""
+    in_transaction("cloud_server_certs_revoke_rows")
+    return DB.execute("UPDATE cloud_server_certs SET revoked_at=? WHERE server=? AND revoked_at IS NULL",
+                      (ts, server)).rowcount
+
+
+def cloud_servers_said(text):
+    """One line of the log about a fault of the servers' rows. The log is in the same records, so records that take no
+    line lose this one, and the owner's part goes on all the same."""
+    with contextlib.suppress(sqlite3.Error):
+        log("hub", text)
+
+
+def cloud_server_certs_prune(ts):
+    """Each live certificate of a server that the fleet does not have is revoked: one that left with another way than
+    remove_server, or one that a restored copy of the records brought back. The number, and 0 with a line in the log
+    after a fault of these rows, so that the owner's part goes on (cloud_cert_prune_removed_devices)."""
+    try:
+        with transaction():
+            here = set(server_names())
+            held = [r[0] for r in DB.execute("SELECT DISTINCT server FROM cloud_server_certs WHERE revoked_at IS NULL"
+                                             ).fetchall()]
+            return sum(cloud_server_certs_revoke_rows(server, ts) for server in held if server not in here)
+    except sqlite3.Error as e:
+        cloud_servers_said(f"the certificates of removed Cloud servers could not be revoked ({type(e).__name__})")
+        return 0
+
+
+def cloud_server_certs_revoked(digests, ts):
+    """Before the merge of revoked.txt's digests into the devices' rows (cloud_revocations_merged): each one that is a
+    server's certificate is revoked in its own row. The set of those, which need no row among the devices'. A fault
+    of these rows names none, so each digest is kept there: revoked all the same (cloud_server_of asks both)."""
+    try:
+        with transaction():
+            held = {r[0] for r in DB.execute("SELECT tbs_sha256 FROM cloud_server_certs").fetchall()} & set(digests)
+            for digest in sorted(held):
+                DB.execute("UPDATE cloud_server_certs SET revoked_at=? WHERE tbs_sha256=? AND revoked_at IS NULL",
+                           (ts, digest))
+            return held
+    except sqlite3.Error as e:
+        cloud_servers_said(f"the Cloud servers' certificates could not be merged with revoked.txt ({type(e).__name__})")
+        return set()
+
+
+def cloud_server_revoked_entries(target):
+    """The servers' part of revoked.txt: (digest, not_after) of each revoked certificate of a server. A row with a bad
+    digest is left out, and one with a bad end is written with no end, so that no fault here makes the owner's part
+    bad. Records that cannot be read give the digests that the file holds, with no end, so none of them is lost."""
+    try:
+        rows = q(CLOUD_SERVERS_REVOKED)
+    except sqlite3.Error as e:
+        cloud_servers_said(f"the Cloud servers' revoked certificates could not be read ({type(e).__name__}): "
+                           f"revoked.txt keeps each digest that it holds")
+        return sorted(cloud_hub.read_revocation_list(target))
+    entries, bad = cloud_server_entries(rows)
+    if bad:
+        cloud_servers_said(f"{bad} revoked certificate(s) of Cloud servers have no digest and are not in revoked.txt")
+    return [(digest, end) for digest, end, _ in entries]
+
+
+def cloud_server_entries(rows):
+    """([(digest, its end or None, server)], the number of rows with a bad digest) of the servers' revoked rows."""
+    entries = []
+    for row in rows:
+        digest, end = row["tbs_sha256"], row["not_after"]
+        if isinstance(digest, str) and cloud_hub.HEX64.fullmatch(digest):
+            good = isinstance(end, (int, float)) and math.isfinite(end)
+            entries.append((digest, end if good else None, row["server"]))
+    return entries, len(rows) - len(entries)
+
+
 CLOUD_SOCKET_ACTIVE = False  # Set True while the cloud Unix socket server is actively serving (Track B · B2b).
 CLOUD = {"server": None, "thread": None, "socket_path": None, "socket_id": None, "revoked_dirty": None,
          "owner_wait": None,      # owner_wait: the Event of cloud_owner_waiting while it runs (C2b-S3)
          "revoked_pending": None, # (thread, target, joined) of the cloud_sync_later that has not read the records yet
-         "revoked_retry": None}   # the newest thread of cloud_sync_later (backlog 46 L2)
+         "revoked_retry": None,   # the newest thread of cloud_sync_later (backlog 46 L2)
+         "revoked_tried": 0.0,    # under LOCK: when cloud_servers_kept_sweep last tried a write that failed (T-18292)
+         "servers": None,         # (server, thread, path, id) of the servers' own socket while it is open (T-18135)
+         "port": None}            # the server of the hub's port, whose limits the servers' socket shares (main)
 # Invariant: NEVER acquire LOCK or call log()/q()/ins() while holding CLOUD_LOCK.
 # Canonical lock order is strictly: LOCK -> CLOUD_REVOKE_LOCK -> CLOUD_LOCK.
 CLOUD_LOCK = threading.Lock()
@@ -1431,6 +1658,47 @@ def _cloud_teardown(srv, th, sock_path, sock_id, unlink=True):
                 os.unlink(sock_path)
 
 
+def _cloud_servers_detach_locked():
+    """Inside CLOUD_LOCK: clear and return the servers' own socket, in _cloud_teardown's order."""
+    state, CLOUD["servers"] = CLOUD["servers"], None
+    return state or (None, None, None, None)
+
+
+def cloud_servers_start(srv):
+    """The Cloud servers' own socket, opened after the owner's (`srv`, cloud_start's) and only when root's hub.json
+    names it (its `servers` object: cloud_servers_config). Whatever goes wrong here leaves this one socket shut, with
+    one line in the log, and the owner's socket open. Its folder is root's to make: a hub that finds none makes none,
+    because one that it made would have the hub's own rights."""
+    if CFG.get("cloud_servers_error"):
+        log("hub", f"the Cloud servers' socket stays shut: {CFG['cloud_servers_error']}")
+        return
+    conf = CFG.get("cloud_servers")
+    if not conf or not cloud_mode():
+        return
+    path, state, why = conf["socket"], None, None
+    if not os.path.isdir(os.path.dirname(path)):
+        why = f"there is no folder {os.path.dirname(path)}"
+    else:
+        try:
+            mine = CloudServersServer(path, conf, CLOUD["port"])
+            info = os.lstat(path)
+            thread = threading.Thread(target=mine.serve_forever, name="cloud-servers", daemon=True)
+            state = (mine, thread, path, (info.st_dev, info.st_ino))
+            with CLOUD_LOCK:
+                if CLOUD["server"] is not srv or CLOUD["servers"] is not None:      # a stop or a later start came
+                    why = "the owner's socket was closed or opened again meanwhile"
+                else:
+                    thread.start()
+                    CLOUD["servers"], state = state, None
+        except Exception as e:
+            why = f"{type(e).__name__}: {e}"
+    if state is not None:               # its thread never ran, so it has no loop for shutdown() to wait for
+        state[0].server_close()
+        _cloud_teardown(None, None, state[2], state[3])
+    log("hub", f"the Cloud servers' socket stays shut: {why}" if why else
+        f"the Cloud servers' socket listening on {path} for {', '.join(sorted(conf['hosts']))}")
+
+
 def cloud_start(waiter=None):
     """Start the Founderizer Cloud Unix-socket listener after merging/syncing `revoked.txt` fail-closed (Track B · B2b).
 
@@ -1449,9 +1717,10 @@ def cloud_start(waiter=None):
     with CLOUD_LOCK:
         if waiter is not None and waiter.is_set():      # cloud_stop, or a start that bound, ended this waiter
             return None
-        prev = _cloud_detach_locked()
-    if prev[0] is not None:
-        _cloud_teardown(*prev, unlink=True)
+        prev, servers = _cloud_detach_locked(), _cloud_servers_detach_locked()
+    for state in (servers, prev):
+        if state[0] is not None:
+            _cloud_teardown(*state, unlink=True)
 
     if CFG.get("cloud_config_error"):
         log("hub", f"cloud socket disabled: hub.json was not taken ({CFG['cloud_config_error']})")
@@ -1554,18 +1823,20 @@ def cloud_start(waiter=None):
         log("hub", f"cloud socket disabled: bind failed ({type(bind_err).__name__}: {bind_err})")
         return None
     log("hub", f"cloud Unix socket listening on {socket_path} for {', '.join(sorted(hosts))}")
+    cloud_servers_start(srv)
     return srv
 
 
 def cloud_stop(unlink=True):
-    """Stop the Founderizer Cloud Unix-socket listener cleanly and unlink only our own bound socket inode, and end a
-    cloud_owner_waiting that waits to open it."""
+    """Stop the Founderizer Cloud Unix-socket listeners (the owner's, and the servers' own) cleanly and unlink only our
+    own bound socket inodes, and end a cloud_owner_waiting that waits to open them."""
     with CLOUD_LOCK:
         ended, CLOUD["owner_wait"] = CLOUD["owner_wait"], None
         if ended is not None:
             ended.set()
-        state = _cloud_detach_locked()
-    _cloud_teardown(*state, unlink=unlink)
+        states = _cloud_servers_detach_locked(), _cloud_detach_locked()
+    for state in states:
+        _cloud_teardown(*state, unlink=unlink)
 
 
 def cloud_owner_wait_later(waiter=None):
@@ -1645,8 +1916,9 @@ def cloud_revocations_merged(target, ts):
     over it. Last, each certificate that a revoked one renewed into is revoked too (cloud_cert_descendants_revoked,
     C2b-S6), so no write of revoked.txt leaves a renewal of a revoked certificate out."""
     existing = cloud_hub.read_revocation_list(target)
+    servers = cloud_server_certs_revoked(existing, ts)      # a server's certificate is revoked in its own row
     with transaction():
-        for digest in sorted(existing):
+        for digest in sorted(existing - servers):
             row = DB.execute("SELECT revoked_at FROM cloud_device_certs WHERE tbs_sha256=?", (digest,)).fetchone()
             if row is not None:
                 if row["revoked_at"] is None:
@@ -1782,7 +2054,7 @@ def cloud_sync_revocations_held(target, best_effort, now_ts):
     try:
         cloud_revocations_merged(target, ts)
         rows = q("SELECT tbs_sha256, not_after FROM cloud_device_certs WHERE revoked_at IS NOT NULL")
-        entries = [(r["tbs_sha256"], r["not_after"]) for r in rows]
+        entries = [(r["tbs_sha256"], r["not_after"]) for r in rows] + cloud_server_revoked_entries(target)
         return cloud_hub.write_revocation_list(target, entries, now_ts=ts)
     except (OSError, ValueError) as e:
         log("hub", f"cloud revocation list write failed: {type(e).__name__}")

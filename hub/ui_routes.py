@@ -705,8 +705,9 @@ class UiRoutes:
         """GET /attachment/file/<token>: one use of the line that read_attachment or read_output gave. The token is the
         right: no owner key and no agent key. 404 for an unknown, a used or an old token, when its task ended, and when
         its agent left the fleet. A line of the fleet manager's session has no task."""
+        here = self.link_here(ATTACH_LINKS.get(token))      # before the lock, and before the link is taken
         with ATTACH_LOCK:
-            link = ATTACH_LINKS.pop(token, None)
+            link = ATTACH_LINKS.pop(token, None) if here else None
         t = q1("SELECT state, attempt FROM tasks WHERE id=?", (link["task"],)) if link and link["task"] else None
         if not link or link["ends"] < now() or link["agent"] not in agents() or \
                 (link["task"] and (not t or t["state"] in TERMINAL or t["attempt"] != link["attempt"])):
@@ -747,8 +748,9 @@ class UiRoutes:
         the answer names the file that a message can carry. A file that the check refuses leaves nothing, and its line
         is used; a file of more than 25 MB is refused before the hub reads it, and its line stays open."""
         plain = "text/plain; charset=utf-8"
+        here = self.link_here(CHAT_FILE_UPLOADS.get(token))     # before the lock, and before the line is taken
         with ATTACH_LOCK:
-            link = CHAT_FILE_UPLOADS.pop(token, None)
+            link = CHAT_FILE_UPLOADS.pop(token, None) if here else None
         if not link or link["ends"] < now() or link["agent"] not in agents():
             return self.send(404, "This upload line is not valid: it was used, or it ended. Call attach_file for a new "
                                   "one.\n", plain)

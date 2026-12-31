@@ -2656,7 +2656,10 @@ def command_run(route, request_id, client, db, body, act, keep=None, outside=Non
             try:
                 with acting(hand):
                     result = act(body)
-            except Refusal as e:        # checked before any write of its own, so it leaves no record
+            except Refusal as e:
+                # Checked before any write of its own, so it leaves no record. One comes after them: a removal of a
+                # server that revoked.txt does not hold yet (server_removed). It leaves none either, because it is
+                # not done: a press again finishes it.
                 q("DELETE FROM ui_controls WHERE request_id=?", (request_id,))
                 return e.status, refusal_body(e)
             result, kept = command_kept(route, request_id, client, keep, result)

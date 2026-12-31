@@ -1190,8 +1190,9 @@ class UiTeamRoutes:
         The token is the right to use it: no owner key and no agent key. 404 for an unknown, a used or an old token,
         and when its task ended or its attempt changed."""
         kind = {"GET": "download", "POST": "upload"}.get(self.command)
+        here = self.link_here(GOOGLE["links"].get(token))       # before the lock, and before the link is taken
         with GOOGLE_LOCK:
-            link = GOOGLE["links"].get(token)
+            link = GOOGLE["links"].get(token) if here else None
             if link and link["kind"] == kind:
                 del GOOGLE["links"][token]          # one use
                 if kind == "upload":

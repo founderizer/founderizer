@@ -457,6 +457,32 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 return self.foreign()
         return self.site_allowed()
 
+    servers_socket = False      # True on the Cloud servers' own socket alone (CloudServersHandler)
+
+    def calls_from(self, machine, unpinned=False):
+        """The one answer to "which machine calls?": True when this request comes from `machine`. On the hub's port its
+        address says so, as team.json gives it; on the Cloud servers' own socket the caller's certificate does
+        (CloudServersHandler). unpinned: the caller's rule lets a hub that checks no address (address_checked) take a
+        name whose machine has none."""
+        want = address_of_machine(machine)
+        return self.client_address[0] == want if want else unpinned and not address_checked()
+
+    def not_from(self, who, moved=False):
+        """The 403 for a call as `who` that comes from another machine (calls_from). moved: a machine that `who` left
+        in its newest move reads that in the answer (moved_away), and its helper then ends itself. False."""
+        want, src = address_of(who), self.client_address[0]
+        log("hub", f"REFUSED a call from {src} that claimed to be {who}")
+        self.json(403, {"error": f"{src} isn't the computer assigned to {who}. Check the addresses in your team settings." if want else
+                                 f"Founderizer can't identify the computer for {who} because its address is "
+                                 "missing. Check the addresses in your team settings.",
+                        **({"auth": "moved"} if moved and want and moved_away(who, self.calls_from) else {})})
+        return False
+
+    def link_here(self, link):
+        """True when this caller may use the one-time `link` of an agent. On the hub's port the link itself is the
+        right, from any machine; on the Cloud servers' own socket its agent's server too (CloudServersHandler)."""
+        return True
+
     def allowed(self, who, broker=False, address_only=False):
         """True when this call comes from `who`'s own machine with what owner API 1.12 asks. An agent with a key sends
         it on every route, also while it is alone on its address, except broker: a vault route that the machine's
@@ -476,14 +502,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return not self.cloud_owner_refused()       # C-M4: no address is the owner of a cloud hub
         if unplaced(who):
             return self.no_server(who)
-        want, src = address_of(who), self.client_address[0]
-        if (want and src != want) or (not want and address_checked()):
-            log("hub", f"REFUSED a call from {src} that claimed to be {who}")
-            self.json(403, {"error": f"{src} isn't the computer assigned to {who}. Check the addresses in your team settings." if want else
-                                     f"Founderizer can't identify the computer for {who} because its address is "
-                                     "missing. Check the addresses in your team settings.",
-                            **({"auth": "moved"} if want and moved_away(who, src) else {})})   # agent_move
-            return False
+        if not self.calls_from(machine_of(who), unpinned=True):
+            return self.not_from(who, moved=True)
         if who == "owner":
             return True if address_only else self.owner_key_allowed()
         self.works_for(who)             # before the next line: a name that left since its route looked it up is held
@@ -613,16 +633,11 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
         checks addresses (address_checked)."""
         if unplaced(agent):
             return self.no_server(agent)
-        want, src = address_of(agent), self.client_address[0]
-        if (want and src != want) or (not want and address_checked()):
-            log("hub", f"REFUSED a call from {src} that claimed to be {agent}")
-            self.json(403, {"error": f"{src} isn't the computer assigned to {agent}. Check the addresses in your team settings." if want else
-                                     f"Founderizer can't identify the computer for {agent} because its address is "
-                                     "missing. Check the addresses in your team settings."})
-            return False
+        if not self.calls_from(machine_of(agent), unpinned=True):
+            return self.not_from(agent)
         token, self.credential = self.bearer(), None
         if token is None:
-            if not address_checked() and agent_key(agent) is None:
+            if not address_checked() and agent_key(agent) is None and not self.servers_socket:
                 return True             # a hub that tells nobody apart by address (selftest.py), never a fleet
             shared = shared_machine(agent)
             return self.refuse(agent, "credential_required",
@@ -1009,10 +1024,12 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                 self.json(409, {"error": "no write_page of yours waits for its files now: call write_page"})
             else:
                 return True
-        elif parts[:2] == ["google", "file"] and not google_upload_open(parts[2]):
+        elif parts[:2] == ["google", "file"] and not (google_upload_open(parts[2]) and
+                                                      self.link_here(GOOGLE["links"].get(parts[2]))):
             self.send(404, "This link is not valid: it was used, it ended, or its task ended.\n",
                       "text/plain; charset=utf-8")
-        elif parts[:2] == ["attachment", "file"] and not chat_upload_open(parts[2]):     # CHAT-APPS.md 20
+        elif parts[:2] == ["attachment", "file"] and not (chat_upload_open(parts[2]) and     # CHAT-APPS.md 20
+                                                          self.link_here(CHAT_FILE_UPLOADS.get(parts[2]))):
             self.send(404, "This upload line is not valid: it was used, or it ended. Call attach_file for a new "
                            "one.\n", "text/plain; charset=utf-8")
         else:
@@ -2967,6 +2984,199 @@ class CloudUnixHandler(Handler):
                 self.refused_body_drop(n)
 
 
+# ---------------------------------------------------------------- the Cloud servers' own socket (T-18135)
+
+# Every request that the servers' own socket takes, and no other: the methods, the path, and the one query of a route
+# that takes just one. It is the hub's copy of cloud_worker_routes.json: each program on the servers' way to the hub
+# holds a copy of its own, and test_private_cloud_servers.py compares this one with that file, row by row.
+CLOUD_WORKER_WORDS = {
+    "agent": r"(?P<agent>[a-z][a-z0-9-]{1,30})",
+    "server": r"(?P<server>[a-z][a-z0-9-]{1,30})",
+    "token": r"(?P<token>[A-Za-z0-9_-]{16,128})",
+    "repo": r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}",
+    "id": r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+    "number": r"[1-9][0-9]{0,17}",
+    "sha256": r"[0-9a-f]{64}",
+}
+CLOUD_WORKER_ROUTES = (
+    ("GET", "/health"), ("GET", "/events/{agent}"), ("POST", "/helper/status/{agent}"),
+    ("POST", "/helper/session/{agent}"), ("POST", "/helper/events/{agent}"), ("POST", "/helper/ack/{agent}"),
+    ("POST", "/helper/control/{agent}"), ("POST", "/helper/chat-stop/{agent}"), ("POST", "/helper/limit/{agent}"),
+    ("POST", "/helper/presence/{agent}"), ("POST", "/helper/turn/{agent}"), ("POST", "/helper/usage/{agent}"),
+    ("POST", "/helper/takeover/{agent}"), ("POST", "/helper/mint/{agent}"), ("POST", "/helper/repo-upstream/{agent}"),
+    ("POST", "/helper/integrations/{agent}"), ("POST", "/helper/mcp/program/{agent}"),
+    ("POST", "/helper/dialog/{agent}/{id}"), ("POST", "/helper/fresh/{agent}/{id}"),
+    ("POST", "/helper/job/{agent}/{id}"), ("POST", "/helper/trigger/{agent}/{number}"),
+    ("POST", "/helper/deposit/{agent}/{number}"), ("POST", "/helper/withdraw/{agent}/{number}"),
+    ("POST", "/helper/conversations/{agent}/{number}/start"), ("GET POST", "/helper/desktop/{agent}/{id}"),
+    ("GET POST", "/helper/login/{agent}/{id}"), ("GET POST", "/helper/knowledge/{agent}"),
+    ("PUT", "/helper/blobs/{agent}/{sha256}"), ("GET", "/helper/blobs/{agent}/{sha256}"),
+    ("POST", "/helper/outputs/{agent}"), ("GET", "/helper/outputs/{agent}/T-{number}"),
+    ("POST", "/helper/pages/{agent}"), ("POST", "/helper/vault/{agent}(?:/(?:fingerprints|created|read|signed))?"),
+    ("POST", "/helper/vault/{agent}/swap"), ("GET POST DELETE", "/mcp/{agent}(?:/{id}/{id}/{id})?"),
+    ("POST", "/hook/permission/{agent}/{id}"), ("POST", "/hook/activity/{agent}/{id}"), ("GET", "/sealed/{id}"),
+    ("POST", "/sealed"), ("GET", "/attachment/file/{token}"), ("POST", "/attachment/file/{token}"),
+    ("GET", "/google/file/{token}"), ("POST", "/google/file/{token}"), ("POST", "/server/{server}/status"),
+    ("GET", "/server/{server}/jobs"), ("POST", "/server/{server}/jobs/{number}"), ("POST", "/server/{server}/signin"),
+    ("POST", "/server/{server}/egress"), ("POST", "/server/{server}/homes"),
+    ("GET", "/code/{repo}/info/refs", "service=git-upload-pack"), ("POST", "/code/{repo}/git-upload-pack"),
+)
+CLOUD_WORKER_PATHS = [(row[0].split(), re.compile(row[1].format(**CLOUD_WORKER_WORDS), re.ASCII), row[2:])
+                      for row in CLOUD_WORKER_ROUTES]
+CLOUD_NO_AGENTS = ("join", "owner")     # names that are no agent there, in a path and in X-Fleet-Caller
+
+
+def cloud_worker_route(method, target):
+    """(status, methods) of a request on the servers' own socket, from its raw request line: 200 for one that is in
+    CLOUD_WORKER_ROUTES, 405 for another method of a path that is there, with the methods that the path takes, else
+    404. The path is compared whole and before any decoding, so one with `%`, `//`, `..` or a `/` at its end is none."""
+    path, _, query = target.partition("?")
+    takes = []
+    for methods, pattern, asked in CLOUD_WORKER_PATHS:
+        found = pattern.fullmatch(path)
+        if found and found.groupdict().get("agent") not in CLOUD_NO_AGENTS and (not asked or query == asked[0]):
+            takes += methods
+    return 200 if method in takes else 405 if takes else 404, takes
+
+
+def cloud_worker_headers(headers):
+    """(digest, name) of the server's certificate in the five headers of the servers' gate, or None when they are not
+    exactly those five, each there once and in its form. Another X-Cloud-* is a refusal too, and no value is corrected
+    first: a digest in upper case is none. Never cloud_hub.parse_cloud_headers, the owner's reader, which takes both.
+    The source address is read for its form only: it is no identity."""
+    given = {}
+    for name, value in headers.items():
+        if name.lower().startswith("x-cloud-"):
+            given.setdefault(name.lower(), []).append(value)
+    version, ca, digest, cn, source = (given.pop(name, []) for name in (
+        "x-cloud-gate-version", "x-cloud-ca", "x-cloud-device-tbs-sha256", "x-cloud-device-cn", "x-cloud-source"))
+    if given or version != ["2"] or ca != ["worker"] or not len(digest) == len(cn) == len(source) == 1:
+        return None
+    if not cloud_hub.HEX64.fullmatch(digest[0]) or not cloud_hub.WORKER_ID.fullmatch(cn[0]) or \
+            cloud_hub.sanitize_source_ip(source[0]) != source[0]:
+        return None
+    return digest[0], cn[0]
+
+
+class CloudServersServer(HubServer):
+    """The server of the Cloud servers' own socket (cloud_servers_start opens it; `conf`: cloud_servers_config's). Its
+    long waits and its uploads take the places of `port`, the server of the hub's port, so that both together stay in
+    the hub's limits. Its connections have places of their own, so that idle ones on the port keep no server out."""
+    address_family = socket.AF_UNIX
+
+    def __init__(self, path, conf, port=None):
+        super().__init__(path, CloudServersHandler, bind_and_activate=False)
+        self.socket.close()             # in its place comes the socket that cloud_hub makes, with its checks of the path
+        self.socket = cloud_hub.create_cloud_socket(path, CloudServersHandler, mode=conf["socket_mode"],
+                                                    allow_uid=conf["gate_uid"]).socket
+        self.socket.listen(self.request_queue_size)
+        self.server_name, self.server_port = "cloud-servers", 0
+        self.cloud_hosts, self.cloud_gate_uid = conf["hosts"], conf["gate_uid"]
+        self.long_slots = getattr(port, "long_slots", self.long_slots)
+        self.upload_slots = getattr(port, "upload_slots", self.upload_slots)
+
+    def service_actions(self):
+        """And the loop ends once the owner's socket ended (CLOUD_SOCKET_ACTIVE): a hub that stops, and lets its calls
+        end first (after_serving), takes no new connection here either."""
+        super().service_actions()
+        if not CLOUD_SOCKET_ACTIVE:
+            self._BaseServer__shutdown_request = True
+
+
+class CloudServersHandler(Handler):
+    """The hub's request handler on the Cloud servers' own socket. Only the servers' gate calls it (its OS user), and
+    it says with each request which server's certificate the request came with. Before any route, whatever the method,
+    cloud_worker_admitted asks for the gate's user, a route of CLOUD_WORKER_ROUTES, the Host and no browser, the
+    certificate's headers and the certificate's row. Then the route runs as on the port, with its own checks, in which
+    calls_from compares the certificate's server and never an address. It is no `cloud_socket`: that flag is the
+    owner's socket's, whose rules (a device, no agent key) are none of a server's."""
+    servers_socket = True
+    server_cert = None          # (digest, name) of this request's certificate, once it was good
+    host_allowed, origin_allowed = CloudUnixHandler.host_allowed, CloudUnixHandler.origin_allowed
+    cloud_refused_body = CloudUnixHandler.cloud_refused_body
+
+    def setup(self):
+        super().setup()
+        self.client_address = ("cloud-servers", 0)      # a word and no address, so no rule of an address ever matches
+
+    def long_wait_admitted(self):
+        """The end of parse_request, so no request of any method comes past it: first the checks before the route
+        (cloud_worker_admitted), then the port's own. A refusal ends the connection, with the body read and dropped,
+        so that the gate reads the answer and no reset."""
+        self.server_cert, self.client_address = None, ("cloud-servers", 0)
+        try:
+            if self.cloud_worker_admitted():
+                return super().long_wait_admitted()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            print_fault()
+            with contextlib.suppress(OSError):
+                self.json(500, {"error": "Founderizer error"}, {"Connection": "close"})
+        self.close_connection = True
+        self.cloud_refused_body()
+        return False
+
+    def cloud_worker_admitted(self):
+        """The checks before a route, in this order, or False with the answer sent."""
+        if cloud_hub.peer_uid(self.connection) != self.server.cloud_gate_uid:
+            self.json(403, {"error": "only the servers' gate may call here", "auth": "cloud_peer_uid"},
+                      {"Connection": "close"})
+            return False
+        status, takes = cloud_worker_route(self.command, self.requestline.split()[1])
+        if status != 200:
+            self.json(status, {"error": "not found" if status == 404 else "this path does not take this method"},
+                      {"Connection": "close", **({"Allow": ", ".join(takes)} if takes else {})})
+            return False
+        if not self.host_allowed() or not self.origin_allowed():
+            return False
+        cert = cloud_worker_headers(self.headers)
+        server, why = cloud_server_of(*cert) if cert else (None, "invalid")
+        if why:
+            return self.cert_refused(why, cert)
+        self.server_cert, self.client_address = cert, (f"server {server}", 0)
+        return True
+
+    def cert_server(self):
+        """(server, None) of this request's certificate, or (None, why), read again at each question: a certificate
+        can end while a call waits (GET /events)."""
+        return cloud_server_of(*self.server_cert) if self.server_cert else (None, "invalid")
+
+    def calls_from(self, machine, unpinned=False):
+        """The certificate's server is `machine`. A machine with no address (`unpinned`) opens nothing here."""
+        return bool(machine) and self.cert_server()[0] == machine
+
+    def not_from(self, who, moved=False):
+        """The refusal of a call for `who` from another server: `moved` where the port says so, else cloud_placement,
+        in words that do not say where that agent is. When the certificate ended while the call waited, the refusal is
+        the certificate's."""
+        why = self.cert_server()[1]
+        if why:
+            return self.cert_refused(why, self.server_cert)
+        log("hub", f"REFUSED a call from {self.client_address[0]} that claimed to be {who}")
+        self.json(403, {"error": f"This server isn't the one assigned to {who}. Check the servers in your team settings.",
+                        "auth": "moved" if moved and moved_away(who, self.calls_from) else "cloud_placement"})
+        return False
+
+    def link_here(self, link):
+        """True when the agent that the one-time `link` was made for runs on the certificate's server."""
+        return link is not None and not unplaced(link["agent"]) and self.calls_from(machine_of(link["agent"]))
+
+    def cert_refused(self, why, cert):
+        """The 403 for a certificate that is no server's now, with the header that tells the gate so, which no other
+        answer has. One line in the log for each certificate and reason, HOSTS_LOGGED of them until a restart. False."""
+        shown = cert[0][:16] if cert else ""
+        with REFUSED_LOCK:
+            first = ("cloud-cert", shown, why) not in REFUSED_HOSTS and len(REFUSED_HOSTS) < HOSTS_LOGGED
+            if first:
+                REFUSED_HOSTS.add(("cloud-cert", shown, why))
+        if first:
+            log("hub", f"REFUSED a Cloud server's certificate ({why}): {shown or 'its headers are not in their form'}")
+        self.json(403, {"error": f"this server's certificate is not valid here: {why}", "auth": f"cloud_cert_{why}"},
+                  {"X-Cloud-Cert-Refused": why, "Connection": "close"})
+        return False
+
+
 def key_by_server(agent):
     """True for an agent whose machine's own server service registers its key, at an install (INSTALL_KEY): its helper
     may not register one (helper_key), so only that service or the owner gives it one."""
@@ -3637,6 +3847,7 @@ def main():
     capp_sync_later()           # the connected apps' socket, with guard 6(b) (nothing runs while it cannot be on)
     server = hub_server(host, port, listener)
     server.daemon_threads = True
+    CLOUD["port"] = server      # its long waits and uploads count together with those of the servers' own socket
     cloud_start()               # Track B · B2b: bind cloud Unix socket only AFTER TCP bind succeeds (never steal live socket)
     review_socket_open()        # D4: the review poster's read-only verdict socket, when its user and folder are there
     print(f"Founderizer hub on http://{host}:{port}  board: http://{host}:{port}/board")

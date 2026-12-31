@@ -32,15 +32,15 @@ class HelperRoutes:
         return self.generation_ok(data=body_data, bridge=False)
 
     def server_caller(self, name):
-        """A call of a server service: from a server's own address, with that server's key. The server's name, or None
-        after a 403. The caller is the server at its address, whatever name the path gives, which proves as much as the
-        name did: a machine renamed after its name in Tailscale (rename_machine) calls with its old name until its
-        checkout has the new one."""
+        """A call of a server service: from a server's own machine (calls_from), with that server's key. The server's
+        name, or None after a 403. The caller is the server at its address, whatever name the path gives, which proves
+        as much as the name did: a machine renamed after its name in Tailscale (rename_machine) calls with its old name
+        until its checkout has the new one. On the Cloud servers' own socket the path names that server too: no server
+        there takes another name."""
         src, token = self.client_address[0], self.bearer()
         with LOCK:                      # never between a rename's records and its team.json (rename_machine)
-            server = next((m for m in server_names() if address_of_machine(m) == src and
-                           server_key_matches(m, token)), None)
-        if server is None:
+            server = next((m for m in server_names() if self.calls_from(m) and server_key_matches(m, token)), None)
+        if server is None or self.servers_socket and server != name:
             log("hub", f"REFUSED a server call for {name} from {src}")      # never the key
             self.json(403, {"error": f"{src} is not the server {name}, or this is not its server key"})
             return None
@@ -101,6 +101,8 @@ class HelperRoutes:
             if caller[0] == "vault":        # one that lacks the hub's release keys finds the release that brings them
                 self.code_space = vault_step(caller[1])
             return True
+        if self.servers_socket:         # each Cloud server has a key: none of the ways below without one is for it
+            return self.code_refused("key_required")
         if not config_keyed_only() and not CODE_KEYED["unsure"]:     # no answer of git yet after a start: closed
             return True
         if cloud_mode():                # C-S6: each machine of a cloud fleet joined with a key, so none is stranded
@@ -133,6 +135,8 @@ class HelperRoutes:
         agent = CODE_AGENT.fullmatch(said)
         if not agent and said not in CODE_KINDS:
             return self.code_refused("caller_unknown")
+        if self.servers_socket and (agent.group(1) in CLOUD_NO_AGENTS if agent else said != "server"):
+            return self.code_refused("servers_only")        # before a join code or the owner's key is read
         if reader is not None and (reader.strip() != "vault" or said != "server"):
             return self.code_refused("reader_unknown")
         if said == "join":
@@ -147,7 +151,7 @@ class HelperRoutes:
                 with area("quiet"):
                     ins("INSERT INTO join_failures(address,ts) VALUES(?,?)", (src, t0))
             return self.code_refused("join")
-        caller = code_key_caller(src, token, said, reader and reader.strip())
+        caller = code_key_caller(self.calls_from, token, said, reader and reader.strip())
         if caller:
             return caller
         return self.code_refused("agent", agent.group(1)) if agent else self.code_refused(said)
@@ -2528,15 +2532,17 @@ class HelperRoutes:
         that holds its placeholder, whether the agent still reads this key at this site and in this form now. The
         answer is yes (200) or no (409), and nothing else: no value comes in or goes out, and nothing is written.
 
-        The vault has no agent key at that time, so this route asks for none. The call must come from the address of
-        the agent's machine, and it must carry the token that the hub gave that vault with the read (swap_token). An
+        The vault has no agent key at that time, so this route asks for none. The call must come from the agent's own
+        machine (calls_from), and it must carry the token that the hub gave that vault with the read (swap_token). An
         agent can get its own token and ask this too: it learns what it holds."""
         if agent not in agents():
             return self.json(404, {"error": "unknown agent"})
         if unplaced(agent):
             return self.no_server(agent)
-        want, src = address_of(agent), self.client_address[0]
-        if not want or src != want:
+        if not self.calls_from(machine_of(agent)):
+            if self.servers_socket:
+                return self.not_from(agent)
+            src = self.client_address[0]
             log("hub", f"REFUSED a key swap question from {src} that named {agent}")
             return self.json(403, {"error": f"{src} is not {agent}'s machine"})
         self.works_for(agent)

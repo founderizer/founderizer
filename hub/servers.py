@@ -2579,6 +2579,8 @@ CODE_WORDS = {      # the words of each refusal, one line each; Setup's and Rele
     "tries": "Too many wrong join codes from this address. Wait 10 minutes, then try again.",
     "key_required": "This fetch sends no key. The hub gives the fleet's code and configuration only to a machine of "
                     "the fleet with its key: Authorization: Bearer <key> and X-Fleet-Caller.",
+    "servers_only": "A Cloud server's own way to the hub gives the configuration to that server and its agents only: "
+                    "X-Fleet-Caller is agent <name> or server.",
 }
 CODE_REFUSALS = {}      # (refusal, address) -> the refusals of /code/ since this hub started (code_refused's log)
 CODE_STRANDED = {}      # machine -> its fetches with no key after step (c) since this hub started (code_stranded)
@@ -2672,36 +2674,32 @@ def code_tries(src, t0):
     return q1("SELECT COUNT(*) n FROM join_failures WHERE address=?", (src,))["n"]
 
 
-def code_agent_here(name, src):
-    """True when `name` is an agent of the team that has a server of its own, and `src` the address of its machine
-    (on a hub that tells agents apart by address, as allowed() asks)."""
-    if name not in agents() or unplaced(name):
-        return False
-    want = address_of(name)
-    return not ((want and src != want) or (not want and address_checked()))
+def code_agent_here(name, calls_from):
+    """True when `name` is an agent of the team that has a server of its own, and the caller is its machine
+    (`calls_from`: the caller's Handler.calls_from, asked as allowed() asks it)."""
+    return name in agents() and not unplaced(name) and calls_from(machine_of(name), unpinned=True)
 
 
-def code_key_caller(src, token, said, reader):
-    """(kind, name, key_made) of the reader whose key `token` is, for the X-Fleet-Caller `said` (not `join`), from the
-    address `src`, or None. key_made: the time that its key was registered (agent_keys, server_keys, the owner's key
-    file), so a read with a key that was replaced since, or of an earlier holder of a name, does not count for the key
-    of now (config_keyed_waits). Never the key, and never its hash."""
+def code_key_caller(calls_from, token, said, reader):
+    """(kind, name, key_made) of the reader whose key `token` is, for the X-Fleet-Caller `said` (not `join`), when the
+    call comes from its own machine (`calls_from`: the caller's Handler.calls_from), or None. key_made: the time that
+    its key was registered (agent_keys, server_keys, the owner's key file), so a read with a key that was replaced
+    since, or of an earlier holder of a name, does not count for the key of now (config_keyed_waits). Never the key,
+    and never its hash."""
     agent = CODE_AGENT.fullmatch(said)
     if agent:
         name, key = agent.group(1), agent_key(agent.group(1))
-        return ("agent", name, key["created"]) if code_agent_here(name, src) and key_matches(name, token) else None
+        return ("agent", name, key["created"]) if code_agent_here(name, calls_from) and key_matches(name, token) \
+            else None
     if said == "server":
         with LOCK:                      # never between a rename's records and its team.json (rename_machine)
-            server = next((m for m in server_names() if address_of_machine(m) == src and
-                           server_key_matches(m, token)), None)
+            server = next((m for m in server_names() if calls_from(m) and server_key_matches(m, token)), None)
             made = q1("SELECT created FROM server_keys WHERE server=?", (server,)) if server else None
         return ("vault" if reader == "vault" else "server", server, made["created"]) if made else None
     if said != "owner":
         return None
-    want, held = address_of("owner"), owner_key()
-    if want and src == want and owner_key_matches(token):
-        return ("owner", "owner", held["since"])
-    return None
+    held = owner_key()
+    return ("owner", "owner", held["since"]) if calls_from("owner") and owner_key_matches(token) else None
 
 
 def join_code_row(token):
@@ -4653,13 +4651,25 @@ def install_ended_view(name, team):
 
 def remove_server(server, body):
     """POST /ui/servers/<server>/remove: a server with no agent leaves Fleet: its address, entry and access leave
-    team.json, the hub forgets its key and reading, and its open jobs end. It can join again with a new code."""
+    team.json, the hub forgets its key and reading, and its open jobs end. It can join again with a new code. A Cloud
+    server's removal is done once revoked.txt holds its certificates (server_removed): until then each press, also of
+    a server that left before, writes that file again. A fault after the commit of team.json takes the records' part
+    back (server_records_end), and the press again finds no such server: it does that part first (T-18363)."""
     rev, t0 = kit_revision(fresh=True), now()
     team, current, _ = team_view(rev)
     if body["base_sha256"] != current:
         raise Conflict(code="team_changed", sha256=current)
     if server not in server_names(team):
-        raise Refusal(404, code="no_such_server")
+        # never of the owner's own computer, or under the old name of a server while its rename is not finished
+        # (finish_machine_rename): those records are in use
+        gone = server not in team["addresses"] and server not in json.loads(kv_get("machine_rename") or "[]")
+        with transaction():
+            ended = server_records_end(server, t0) if gone else 0
+        if not gone or not ended and not q1("SELECT 1 FROM cloud_server_certs WHERE server=?", (server,)):
+            raise Refusal(404, code="no_such_server")
+        if ended:
+            log("owner", f"finished the removal of server {server}")
+        return server_removed(server, rev, current)
     if server == (team.get("hub") or {}).get("machine"):
         raise Refusal(409, "The hub's server stays in your fleet.")
     here = server_agents(server, team)
@@ -4681,18 +4691,39 @@ def remove_server(server, body):
     with transaction():
         for holder, _server in unheld:
             resource_record(f"server:{server}", holder, None, "owner", commit)
-        DB.execute("DELETE FROM server_keys WHERE server=?", (server,))
-        DB.execute("DELETE FROM server_status WHERE server=?", (server,))
-        DB.execute("DELETE FROM mac_setups WHERE server=?", (server,))
-        DB.execute("DELETE FROM first_stores WHERE machine=?", (server,))      # C9: only this opens its keep again
-        DB.execute("UPDATE server_jobs SET state='canceled', prompt=NULL, updated=? WHERE server=? AND state IN "
-                   "('queued','running','needs_owner')", (t0, server))
-        # the key swap's and the desktop sweep's records of the server, and the mark of its install's end (F17's SP1)
-        for prefix in KEY_SWAP_KV + DESKTOP_KV + INSTALL_ENDED_KV:
-            DB.execute("DELETE FROM kv WHERE k=?", (prefix + server,))
-        DB.execute("UPDATE needs SET answer=?, answered=?, answered_by=? WHERE key_swap_server=? AND answer IS NULL",
-                   ("Closed by the hub: the server left the fleet", t0, "hub", server))
+        server_records_end(server, t0)
     log("owner", f"removed server {server} in {commit[:12]}")
-    return {"server": server, "removed": True, "revision": commit, "sha256": hashlib.sha256(data).hexdigest()}
+    return server_removed(server, commit, hashlib.sha256(data).hexdigest())
+
+
+def server_records_end(server, ts):
+    """Inside the caller's transaction (remove_server): what the records hold of a server ends with its place in the
+    fleet. The number of rows that it changed: 0 when all of it ended before, so that a press again can do it too."""
+    in_transaction("server_records_end")
+    before = DB.total_changes
+    DB.execute("DELETE FROM server_keys WHERE server=?", (server,))
+    cloud_server_certs_revoke_rows(server, ts)      # T-18135: no certificate of a server outlives its place
+    DB.execute("DELETE FROM server_status WHERE server=?", (server,))
+    DB.execute("DELETE FROM mac_setups WHERE server=?", (server,))
+    DB.execute("DELETE FROM first_stores WHERE machine=?", (server,))      # C9: only this opens its keep again
+    DB.execute("UPDATE server_jobs SET state='canceled', prompt=NULL, updated=? WHERE server=? AND state IN "
+               "('queued','running','needs_owner')", (ts, server))
+    # the key swap's and the desktop sweep's records of the server, and the mark of its install's end (F17's SP1)
+    for prefix in KEY_SWAP_KV + DESKTOP_KV + INSTALL_ENDED_KV:
+        DB.execute("DELETE FROM kv WHERE k=?", (prefix + server,))
+    DB.execute("UPDATE needs SET answer=?, answered=?, answered_by=? WHERE key_swap_server=? AND answer IS NULL",
+               ("Closed by the hub: the server left the fleet", ts, "hub", server))
+    return DB.total_changes - before
+
+
+def server_removed(server, revision, sha256):
+    """The end of remove_server: the write of revoked.txt, which the servers' gate reads (T-18135), and the answer. While
+    that file does not hold each certificate of the server, a restore of older records would let it in again, so the
+    removal is not reported as done (T-18292): the server is out and refused, and the timers write the file again."""
+    cloud_sync_revocations(best_effort=True)
+    if server in cloud_server_certs_unkept().values():
+        raise Refusal(500, "This server is out of your team and can't connect. Founderizer couldn't save that for a "
+                           "later restore yet and keeps trying. Don't restore a backup now. Try again in a few minutes.")
+    return {"server": server, "removed": True, "revision": revision, "sha256": sha256}
 
 
