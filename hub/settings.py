@@ -2727,7 +2727,7 @@ def save_reviewer(agent, body):
 # service again. So the command reaches team.json only through the hub's own writes and their checks, and no route,
 # owner tool, MCP tool or fleet.py command calls it. Its record is each of its commits, whose subject names the
 # command and the role (SETUP_SUBJECT), and its printed read-back (reviewer_readback).
-REVIEWER_ROLES = ("reviewer-1", "reviewer-2", "reviewer-security")     # DUTY.md's table: the agent has the role's name
+REVIEWER_ROLES = ("reviewer-first", "reviewer-2", "reviewer-security")  # DUTY.md's table: the agent has its name
 REVIEWER_SETUP = "reviewer-setup"                   # the command, as each subject of its commits names it
 REVIEWER_SETUP_FLAG = "--reviewer-setup"            # python3 -m hub --reviewer-setup <role> <commit, or ->
 REVIEWER_READBACK_FLAG = "--reviewer-readback"      # python3 -m hub --reviewer-readback <commit, or ->

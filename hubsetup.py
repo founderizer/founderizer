@@ -10818,7 +10818,7 @@ def main(argv=None):
                                              "DUTY.md, its apply steps 1, 3, 4 and 5, through the hub's own writes")
     rs.add_argument("role", choices=hub.REVIEWER_ROLES,
                     help="the role of DUTY.md's table, which is the agent's name. Only a role whose agent runs on the "
-                         "hub's own machine passes: on the review hub reviewer-2 and reviewer-security; reviewer-1 "
+                         "hub's own machine passes: on the review hub reviewer-2 and reviewer-security; reviewer-first "
                          "runs on a server of its own, and the hub refuses it")
     rs.set_defaults(fn=cmd_reviewer_setup)
     rr = sub.add_parser("reviewer-readback", help="as root on the hub's host: the hub's read-back of Door's ruling, "
