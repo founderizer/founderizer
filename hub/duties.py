@@ -2892,7 +2892,9 @@ def repeat_hand(agent, c):
       opened a new escape (the readers' findings of rounds 18 to 21, 1 December 2026), so a question to the lead that
       lands in its part of the same step counts too: a hand too many is the safe side, as the manager still writes
       'prevented'. A message from before the route column counts unless it went into the found task's parent. A
-      message into a chat window or to the manager reaches no task. No write changes these columns once delivery
+      message into a chat window or to the manager reaches no task, but the chat can pass it on into a task of its own
+      agent (own_task_message): the row of the chat's words names it (in_reply_to), and that row's task is found by the
+      same rule, 'above' the first sender's task or not. No write changes these columns once delivery
       wrote them, and an agent's removal keeps the row (AGENT_REMOVAL takes agent_messages.sender and .recipient as
       history): it deletes the message's event (events.agent), so the walk never reads events.task (round 23's
       probe). migrate fills the task of an older message once (message_task_fill): from its event while that is the
@@ -2901,10 +2903,11 @@ def repeat_hand(agent, c):
       one whose task is lost says route 'unknown', and a found task that sent one makes every agent but the manager a
       hand (round 26).
     The walk is one recursive SELECT whose OR reads every link by an index (task_parent, task_follows, state_job_link,
-    report_from_task, agent_message_sender): SQLite before 3.34 takes no second recursive SELECT. Every other column
-    that names a task or a case is no hand (a verify case, a record about one task, the owner's or a person's, or
-    supervision: an answer, a decision, check_result, a create_task case_id giver); test_responsibilities'
-    TASK_CASE_COLUMNS lists each one with why, and its test fails on a new such column until it is decided.
+    report_from_task, agent_message_sender, agent_message_reply): SQLite before 3.34 takes no second recursive SELECT.
+    Every other column that names a task or a case is no hand (a verify case, a record about one task, the owner's or
+    a person's, or supervision: an answer, a decision, check_result, a create_task case_id giver);
+    test_responsibilities' TASK_CASE_COLUMNS lists each one with why, and its test fails on a new such column until it
+    is decided.
     Each write that changes or removes a row read here keeps the hand in another record read here (round 15): a step
     written again (record_step, step_row, case_reminder, case_reminder_over) keeps its history line, whose writer owns
     the step's task (call_tool's fence); open_case's clearing of tasks.duty_case keeps opened_in; set_duty's move keeps
@@ -2970,9 +2973,10 @@ def repeat_hand(agent, c):
     # are the roots. One recursive SELECT, whose OR reads each link by an index (SQLite before 3.34 takes no second
     # recursive SELECT): parent, follows, job, the task that a report of a found task became, and the task that a found
     # task's message went into (agent_messages.task, not its event, which an agent's removal deletes: round 23's
-    # probe), but a task above it: agent_messages.route 'above' as stored at send; only a message from before the route
-    # column (route NULL) reads "above" as the sender task's parent now, since a later open_case can make the target
-    # its parent (the reader's probe of round 22). A message whose task went with its event before the upgrade (route
+    # probe), also when the chat that got it passed it on there (route 'chat', own_task_message), but a task above it:
+    # agent_messages.route 'above' as stored at send; only a message from before the route column (route NULL) reads
+    # "above" as the sender task's parent now, since a later open_case can make the target its parent (the reader's
+    # probe of round 22). A message whose task went with its event before the upgrade (route
     # 'unknown', message_task_fill) adds no task to the walk: its task NULL matches none. Instead, when a found task
     # sent one, every agent but the manager has a hand (round 26, the lead's decision: round 25 joined each earlier task
     # of its recipient, and the walk recursed from them, 57 s a call with 10% of messages so). Once such a message
@@ -2994,7 +2998,9 @@ def repeat_hand(agent, c):
           "t.id IN (SELECT became_task FROM reports WHERE from_task=b.id) OR "
           "t.id IN (SELECT m.task FROM agent_messages m WHERE m.sender_task=b.id "
           "AND m.task<>b.id AND m.route IS NOT 'above' "
-          "AND NOT (m.route IS NULL AND m.task IS (SELECT parent FROM tasks WHERE id=b.id)))) ")
+          "AND NOT (m.route IS NULL AND m.task IS (SELECT parent FROM tasks WHERE id=b.id))) OR "
+          "t.id IN (SELECT p.task FROM agent_messages m JOIN agent_messages p ON p.in_reply_to=m.id "
+          "WHERE m.sender_task=b.id AND p.route='chat')) ")
     args = {"a": agent, "c": c["id"]}
     if agent == manager_name() or not q1("SELECT 1 FROM agent_messages WHERE route='unknown' LIMIT 1"):
         return "you own a task below one of its tasks" if q1(

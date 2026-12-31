@@ -371,11 +371,12 @@ def migrate(schema_stepped=False):
                            "supervised": "INTEGER",
                            # how the hub chose the task that the message went into (delivery_route): 'above' (a task
                            # above the sender's, by parent), 'linked' (the hub's link of linked_tasks), 'named'
-                           # (to_task), 'answer' (into the task that asked), 'report' (a question about a report); NULL
-                           # for no task, and on a message from before this column. Written once, with event_id, but
-                           # by migrate's message_task_fill, once, for a message from before this column: 'own' (its
-                           # event's task), the arm's kind, NULL for the sender task's direct parent, and 'unknown' for
-                           # a message whose task went with its event.
+                           # (to_task), 'answer' (into the task that asked), 'report' (a question about a report),
+                           # 'chat' (from its own agent's chat, own_task_message: 'above' is then above the task of the
+                           # message that the chat passed on); NULL for no task, and on a message from before this
+                           # column. Written once, with event_id, but by migrate's message_task_fill, once, for a
+                           # message from before this column: 'own' (its event's task), the arm's kind, NULL for the
+                           # sender task's direct parent, and 'unknown' for a message whose task went with its event.
                            "route": "TEXT",
                            # the task that the message went into (its event's task), written once with event_id and
                            # route: repeat_hand reads it, since an agent's removal deletes the event (AGENT_REMOVAL

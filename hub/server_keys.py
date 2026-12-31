@@ -528,8 +528,9 @@ def rename_rows(old, new, t0, key_moves=False):
         DB.execute("UPDATE kv SET k=? || substr(k, ?) WHERE substr(k, 1, ?)=?", (now_, len(was) + 1, len(was), was))
     for _, k, _ in agent_pair_keys(new):            # what an earlier agent of the new name left, its pair with old too
         DB.execute("DELETE FROM kv WHERE k=?", (k,))
-    for prefix, k, other in agent_pair_keys(old):          # in the sorted order of the new pair of names
-        DB.execute("UPDATE kv SET k=? WHERE k=?", (prefix + ":".join(sorted((new, other))), k))
+    # in the sorted order of the new pair of names; both are the agent's for its chat and its own tasks (agent_limit)
+    for prefix, k, other in agent_pair_keys(old):
+        DB.execute("UPDATE kv SET k=? WHERE k=?", (prefix + ":".join(sorted((new, new if other == old else other))), k))
     for table, column in AGENT_LISTS:
         for row in DB.execute(f"SELECT rowid AS row_id, {column} AS names FROM {table} WHERE {column} LIKE ?",
                               (f'%"{old}"%',)).fetchall():

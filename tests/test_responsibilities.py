@@ -2490,7 +2490,8 @@ TASK_CASE_COLUMNS = {
         "review_tasks.task", "review_tasks.build_task", "review_verdicts.task")},
     "reports.became_task": "read: the task that a found task's report became is found (round 18)",
     "agent_messages.sender_task": "read: a found task's message, with agent_messages.task (round 18)",
-    "agent_messages.task": "read: the task that a found task's message went into is found, but a task above it "
+    "agent_messages.task": "read: the task that a found task's message went into is found, also when the chat that "
+                           "got it passed it on (own_task_message: a row of an agent to itself), but a task above it "
                            "(agent_messages.route 'above'; its parent now only for route NULL, round 23); written once "
                            "with event_id, and kept when an agent's removal deletes the event (round 24). migrate fills "
                            "an older message's once (message_task_fill): its own event, else the record of its way of "

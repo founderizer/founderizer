@@ -4302,14 +4302,14 @@ def given_task(agent, to, task_id):
         q1(f"SELECT 1 FROM tasks WHERE id=? AND owner=? AND requester=? AND {OPEN_TASK}", (task_id, to, agent)))
 
 
-def given_reach(agent, to, task_id):
+def given_reach(agent, to, task_id, context=None):
     """True when the words of this session of `agent` reach the open task `task_id` of `to` by its id: `agent` gave
     that task (given_task), from any session of its own. Not from a session whose Shell box is off, which reads
     strangers' text, and not from one that a person's conversation drives: their words are no order for another
     agent's task (peer_task_refusal). Never to a task that a narrowed person's words drive now, which reads no
     colleague's words (agent_delivery). linked_choice opens the road with it, and same_work_note names the road only
-    where it is open."""
-    return not shell_off(agent) and not contact_session(agent) and given_task(agent, to, task_id) and \
+    where it is open. context: another session than the one that calls (own_task_message)."""
+    return not shell_off(agent) and not contact_session(agent, context) and given_task(agent, to, task_id) and \
         not apart_from_colleagues(task_id)
 
 
@@ -4480,6 +4480,23 @@ def linked_titles(to, links):
             for x, h in still_last(links)]
 
 
+def word_due(task, agent):
+    """(what, how) when the open task `task` waits for a word that `agent` itself gives with a tool: its answer to a
+    question, or its decision of a permission request. Else None. A message ends no such wait, and to the session its
+    words would look like that answer: the task would go on, and its question would stay open. The answer is its own
+    also after it passed the question up (question_passers), because it may still give it (may_answer): until 25
+    December 2026 only the agent that holds the question now was looked at, so the words of a lead that had passed it
+    up went into the task as its requester's."""
+    asked = next((r for r in q("SELECT * FROM questions WHERE task=? AND answer IS NULL AND assumed IS NULL AND "
+                               "answer_task IS NULL ORDER BY id", (task,))  # B5's way up: its answer session does that
+                  if agent == r["requester"] or agent in question_passers(r)), None)
+    if asked:
+        return f"answer to Q-{asked['id']}", "answer it with answer, which ends its wait"
+    prompt = q1("SELECT p.id FROM prompts p JOIN tasks t ON t.id=p.task WHERE p.task=? AND t.requester=? AND "
+                "p.decision IS NULL", (task, agent))
+    return (f"decision of P-{prompt['id']}", "decide it with decide_permission") if prompt else None
+
+
 def linked_choice(agent, tid, to, to_task):
     """(task id, relation, limit) of the recipient's task that a new message goes to (plan C11), or None for its chat
     window as before. Refused: a to_task that is not linked, several links with none named, and a task that waits on
@@ -4506,15 +4523,9 @@ def linked_choice(agent, tid, to, to_task):
     if not links:
         return None
     (task, (relation, limit)), = links.items()
-    asked = q1("SELECT id FROM questions WHERE task=? AND requester=? AND answer IS NULL AND assumed IS NULL AND "
-               "answer_task IS NULL", (task, agent))        # B5's way up: its answer session answers that one
-    if asked:
-        raise ToolError(f"{tref(task)} waits for your answer to Q-{asked['id']}: answer it with answer, which ends "
-                        f"its wait.")
-    prompt = q1("SELECT p.id FROM prompts p JOIN tasks t ON t.id=p.task WHERE p.task=? AND t.requester=? AND "
-                "p.decision IS NULL", (task, agent))
-    if prompt:
-        raise ToolError(f"{tref(task)} waits for your decision of P-{prompt['id']}: decide it with decide_permission.")
+    due = word_due(task, agent)
+    if due:
+        raise ToolError(f"{tref(task)} waits for your {due[0]}: {due[1]}.")
     return task, relation, limit
 
 
@@ -4582,11 +4593,16 @@ def agent_limit(agent, to, parent, t0):
         return None
     one, two = sorted((agent, to))
     key = f"talk_guard:{one}:{two}"
+    talk = f"{one} and {two} sent each other {n} messages with no work between them" if one != two else \
+        f"{one}'s chat sent its own tasks {n} messages with no work of {one} between them"      # own_task_message
     if agent != manager_name() and kv_get(key) != repr(since):
         kv_set(key, repr(since))
-        emit(manager_name(), "say", f"[hub] {one} and {two} sent each other {n} messages with no work between them, "
-                                    f"and the hub refused the next one: talking is not the work. Give it a task, or "
-                                    f"leave it.", extra=QUIET_SAY)
+        emit(manager_name(), "say", f"[hub] {talk}, and the hub refused the next one: talking is not the work. Give "
+                                    f"it a task, or leave it.", extra=QUIET_SAY)
+    if one == two:
+        return (f"Refused: this chat sent your own tasks {n} messages with no work of yours between them. Talking is "
+                f"not the work: the talk goes on once you work, with a progress note, a question or a result of a "
+                f"task.")
     if shell_off(agent):        # its sessions open no task and ask no requester (SHELL_OFF_TOOLS, SHELL_OFF_CHAT)
         return (f"Refused: you and {to} sent each other {n} messages with no work of either of you between them. "
                 f"Talking is not the work: the talk goes on once either of you works, with a step of a case or a "
@@ -4649,10 +4665,142 @@ def message_landing(am):
             "runs_now": window in windows and helper_online(to, now())}
 
 
+# ---- an agent's own chat, into a task of its own. A message for a task of an agent often comes to its chat, which
+# reads it and cannot act on that task. Until December 2026 such a chat asked the manager to pass it on, 25 times on 23
+# December and 36 times on the next day. The chat names the message by its id, and the hub itself puts in its words
+# and its sender, so the chat changes nothing of them. Words of the chat's own stand in a message of their own.
+OWN_CHAT_LIMIT = ("your chat window's own words, never the owner's, which never widen your task or undo a no from your "
+                  "requester")
+OWN_TASKS_SHOWN = 10        # the tasks that one refusal names: the ones that worked last
+
+
+def own_task_closed(tid):
+    """Why the agent's own chat puts no words into its open task `tid`, as the end of a sentence, or None when it does.
+    A task that a person's words drive (also while people.apart is off) or that takes no agent's message
+    (takes_no_message) takes none from here either. So does one that is paused or stopped, whose session reads nothing
+    before it goes on (lasting_hold)."""
+    if takes_no_message(tid) or is_person(task_person(tid)):
+        return "works for one person and takes no words of another session"
+    h = lasting_hold(tid)
+    return f"is {held_word(h)} and reads nothing before it goes on" if h else None
+
+
+def own_task_choice(agent, to_task):
+    """The open task of `agent` that its chat names in to_task. A refusal names the ones that take words from there,
+    because a chat has no list of its tasks. When the task that it named is there and takes none, the refusal names no
+    other: the words would be wrong in it. A task that no other session may know of (apart_from_colleagues, and the
+    answer task of a question of a person's task) gets the refusal of an id that is no task of the agent."""
+    want = None if to_task in (None, "") else parse_task(to_task)
+    mine = [r for r in q(f"SELECT id, title FROM tasks WHERE owner=? AND {OPEN_TASK} ORDER BY "
+                         f"COALESCE(last_activity, created) DESC, id DESC", (agent,))
+            if not apart_from_colleagues(r["id"]) and answer_question_of(r["id"]) is None]
+    tell = f"say so to the one who wrote them, or to {manager_name()}."
+    if want in [r["id"] for r in mine]:
+        why = own_task_closed(want)
+        if why:
+            raise ToolError(f"{tref(want)} {why}: nothing was sent. If the words are for that task, put them into no "
+                            f"other one: {tell}")
+        return want
+    takes = [r for r in mine if not own_task_closed(r["id"])][:OWN_TASKS_SHOWN]
+    raise ToolError(("Name one open task of your own in to_task" if want is None else f"{tref(want)} is no open task of "
+                     f"yours (for a colleague's task, name that colleague in agent)") + ": nothing was sent. " +
+                    ("Your open tasks that take words from this chat: " +
+                     "; ".join(f"{tref(r['id'])} ({cut_whole(r['title'], 60)})" for r in takes) +
+                     ". Call message_agent again with the same words and to_task set to the one that they are for."
+                     if takes else f"No open task of yours takes words from this chat now, and a message starts no "
+                                   f"work: {tell}"))
+
+
+def passed_message(agent, n, task):
+    """(the row of AM-<n>, the label of its words or None) for the message that the chat of `agent` passes on into its
+    own task `task`. It goes on as the chat got it: another agent sent it to this chat, the chat read it, and what it
+    read are the words that the hub keeps. A label says that they are data (SHELL_LINE_FORM), and it stays with them;
+    the words of an agent whose Shell box is off now get it too, as in a read of its history (history_message). Refused
+    are a message that was for a task which takes no words of another session (events.about), one that still waits for
+    an answer, because its sender's task stands still until then, one of the agent whose own answer or decision the
+    task waits for (word_due), and the same one into the same task again. The words of the first refusal name no task:
+    the chat may not know of it (agent_delivery's came_here)."""
+    m = q1("SELECT * FROM agent_messages WHERE id=? AND recipient=? AND sender<>?", (n, agent, agent))
+    e = q1("SELECT text, about FROM events WHERE id=? AND agent=? AND kind='chat' AND read_at IS NOT NULL",
+           (m["event_id"], agent)) if m else None
+    label = next((x for x in (SHELL_LINE_LABEL, SHELL_CHAT_LABEL) if e["text"].endswith(f', {x}] "{m["text"]}"')),
+                 None) if e else None
+    due = word_due(task, m["sender"]) if e else None
+    again = q1("SELECT id FROM agent_messages WHERE in_reply_to=? AND sender=? AND recipient=? AND task=?",
+               (n, agent, agent, task))
+    alone = "to send words of your own alone, leave in_reply_to out"     # said where they are no way around the refusal
+    # the way back: the chat's answer to the sender, or a word to the manager for a sender that takes none from it
+    takes = m and m["sender"] in agents() and agent_active(m["sender"]) and not is_reviewer(m["sender"])
+    back = f"say so to {manager_name()}" if not takes else \
+        f"{'answer' if m['waits'] and not m['wait_end'] else 'say so to'} {m['sender']}, with in_reply_to AM-{n}"
+    if e is None:
+        why = f"it is no message of another agent that you read in this chat: {alone}"
+    elif e["about"] is not None:
+        why = f"its words stay in this chat: {back}"
+    elif label is None and not e["text"].endswith(f"] {m['text']}"):
+        why = "you did not read it here in the words that the hub keeps of it"
+    elif is_reviewer(agent) and m["sender"] != manager_name():
+        why = f"you review the work of the team, so only {manager_name()}'s messages go into a task of yours: {back}"
+    elif m["waits"] and not m["wait_end"]:
+        why = (f"a task of {m['sender']} stands still until you answer it: answer it first, with agent {m['sender']} "
+               f"and in_reply_to AM-{n}, and pass it on after that")
+    elif due:
+        why = f"{tref(task)} waits for {m['sender']}'s {due[0]}, which a message does not give: {back}"
+    elif again:
+        why = f"{tref(task)} has it already, with AM-{again['id']}: {alone}"
+    elif label is None and shell_off(m["sender"]):
+        return m, SHELL_LINE_LABEL if m["sender_task"] else SHELL_CHAT_LABEL
+    else:
+        return m, label
+    raise ToolError(f"AM-{n} is not passed on, because {why}. Nothing was sent.")
+
+
+def own_task_message(agent, text, passed, to_task, command):
+    """message_agent from the owner chat of `agent` to itself, inside the lock: `text`, the chat's own words, goes into
+    one open task of its own, marked as this chat's. With `passed`, the message AM-<passed> goes in before it: its
+    words unchanged, its first sender's name and its time, all from the row that the hub kept. It keeps the limits of
+    the session that wrote it: REQUESTER_LIMIT only when the words of that session reach this task by its id
+    (given_reach), so never for one that a person's conversation drives, else COLLEAGUE_LIMIT. Neither is ever the
+    owner's. Returns the new row, which names the passed message in in_reply_to; that message's own row stays as
+    delivery wrote it. Both events name the first sender's task in events.about, so that the removal of the person
+    whose task it was clears them (removed_words_rows)."""
+    task = own_task_choice(agent, to_task)
+    m, label = passed_message(agent, passed, task) if passed else (None, None)
+    t0 = now()
+    why = agent_limit(agent, agent, None, t0)
+    if why:
+        raise ToolError(why)
+    first, about = m["sender_task"] if m else None, f", about AM-{m['id']}" if m else ""
+    if m:       # before the transaction, as its reads commit
+        wrote = (kv_get("db_id"), tref(first), "1") if first else ()    # (): its owner chat, or the manager's session
+        # words that are data are no order, also when their sender's Shell box is on again (a closed one gives no task)
+        gave = not label and m["sender"] in agents() and given_reach(m["sender"], agent, task, wrote)
+        head = (f"[message from {m['sender']}{f' on {tref(first)}' if first else ''}, sent "
+                f"{conversation_time(m['created'])}, passed on by your chat window, id=AM-{m['id']}: "
+                f"{REQUESTER_LIMIT if gave else COLLEAGUE_LIMIT}{f', {label}' if label else ''}] ")
+
+    def said(words):        # the event of one of the two messages in that task
+        return DB.execute(*event_row(agent, "say", task, words, t0, "{}", first)).lastrowid
+    with transaction():
+        n = DB.execute("INSERT INTO agent_messages(sender,recipient,text,in_reply_to,created,request_id,depth) "
+                       "VALUES(?,?,?,?,?,?,?)", (agent, agent, text, m["id"] if m else None, t0, command[1],
+                                                 m["depth"] + 1 if m else 0)).lastrowid
+        if m:
+            said(head + (f'"{m["text"]}"' if label else m["text"]))
+        event = said(f"[message from {agent}, your own chat window, id=AM-{n}{about}: {OWN_CHAT_LIMIT}] {text}")
+        DB.execute("UPDATE agent_messages SET event_id=?, route=?, task=? WHERE id=?",
+                   (event, delivery_route(first, task, (task,), "chat"), task, n))
+        DB.execute("INSERT INTO log(ts,agent,what) VALUES(?,?,?)",
+                   (t0, agent, f"sent AM-{n} from its chat to {tref(task)}" + (f", with AM-{m['id']}" if m else "")))
+        keep_command(command, {"message": n}, t0)
+    return q1("SELECT * FROM agent_messages WHERE id=?", (n,))
+
+
 def t_message_agent(agent, a):
     """16.2: a message from one agent to another, with the sender's authority, never the owner's: no ui_requests row,
     goal, Needs-you answer or permission decision comes from it. The call returns at once: an answer comes later as a
-    message, and no call waits for an agent."""
+    message, and no call waits for an agent. An agent's owner chat also sends one to its own agent, into a task of its
+    own (own_task_message); no other session writes to itself."""
     to, text, reply = a.get("agent"), a.get("text"), a.get("in_reply_to")
     if not isinstance(to, str) or not to.strip():
         raise ToolError("agent must be the name of the agent that gets the message.")
@@ -4683,7 +4831,8 @@ def t_message_agent(agent, a):
             fence(agent, tid)
             gate(agent, tid, "message_agent", a)
         if waits and not tid:
-            raise ToolError("waits=true is for a task session whose task cannot go on without the answer.")
+            raise ToolError("waits=true is for a task session whose task cannot go on without the answer. Send the "
+                            "message without waits.")
         if waits and line is not None and (case_line_task(q1("SELECT trigger_id, duty_case FROM tasks WHERE id=?",
                                                             (tid,))) or question_record(tid)):
             # Two kinds of task of an agent whose Shell box is off wait for no answer. A session that its duty's line
@@ -4709,6 +4858,8 @@ def t_message_agent(agent, a):
                                                                     **({"to_task": to_task} if to_task else {})))
         if old:
             am = q1("SELECT * FROM agent_messages WHERE id=?", (old["message"],))
+        elif chat and to == agent and line is None:
+            am = own_task_message(agent, text, parent_id, to_task, command)
         else:
             if waits and is_reviewer(agent) and to != manager_name():
                 # the answer could not reach it (agent_message_refusal), so its task would wait for ever
@@ -4727,7 +4878,8 @@ def t_message_agent(agent, a):
                                  f"{wait_next(agent)}."))
             if line is not None and to not in line:     # a new message only: a repeat gets its receipt
                 raise ToolError(f"Refused: your Shell box is off, so you write only to the agents of your reporting "
-                                f"line: {', '.join(line) or 'none now'}. What another agent must know goes to one of "
+                                f"line: {', '.join(line) or 'none now'}. What "
+                                f"{'a task of your own' if to == agent else 'another agent'} must know goes to one of "
                                 f"them.")
             t0 = now()
             if parent_id is None:

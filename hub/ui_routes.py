@@ -3070,7 +3070,8 @@ class UiRoutes:
     def ui_agent_messages(self, query):
         """GET /ui/agent-messages (16.2): the messages that one agent sent or got, oldest first, at most 200: after
         `after` (default 0), or the newest `limit` below `before` or of all (owner API 1.292, page_rows). Not in
-        /ui/state."""
+        /ui/state. Without the words that its chat puts into a task of its own (own_task_message): the owner's apps
+        draw one conversation for each other agent, and these have none."""
         if not self.ui_allowed():
             return
         generation = kv_get("db_id")
@@ -3083,7 +3084,8 @@ class UiRoutes:
             words = page_words(query)
         except ValueError:
             return self.json(400, {"error": PAGE_REFUSED})
-        rows, more = page_rows("SELECT * FROM agent_messages WHERE (sender=? OR recipient=?)", (name, name), words)
+        rows, more = page_rows("SELECT * FROM agent_messages WHERE (sender=? OR recipient=?) AND sender<>recipient",
+                               (name, name), words)
         return self.json(200, scrub({"db": generation, "messages": [agent_message_view(m) for m in rows],
                                      "more": more, "first": rows[0]["id"] if rows else None,
                                      "last": rows[-1]["id"] if rows else None}),

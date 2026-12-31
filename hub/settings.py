@@ -2622,8 +2622,9 @@ def reviewer_open_work(agent):
     ended unread is never read, linked_tasks; and a message with no task that came while it was the manager, a `say`
     that only the manager's session reads), a question of theirs about a report that still waits for its session (it
     has no event until report_question_start, and none when its wait ended first), and its own message that waits
-    for their answer. Short words for each. An agent in setup has none of it from the time since it was added,
-    because every refusal stops work for an agent in setup."""
+    for their answer. Short words for each. A message that its own chat put into a task of its own is the one of its
+    first sender, and none of theirs when it passed nothing on (own_task_message). An agent in setup has none of it
+    from the time since it was added, because every refusal stops work for an agent in setup."""
     manager, work = manager_name(), []
     work += [f"{tref(r['id'])}, a task from {r['requester']}" for r in read_rows(
         f"SELECT id, requester FROM tasks WHERE owner=? AND requester NOT IN (?, ?) AND {OPEN_TASK} ORDER BY id",
@@ -2636,11 +2637,12 @@ def reviewer_open_work(agent):
         f"SELECT id, owner, state FROM tasks WHERE requester=? AND owner NOT IN (?, ?) AND ({OPEN_TASK} OR (state IN "
         f"('completed','failed','rejected') AND accepted IS NULL AND parent IN (SELECT id FROM tasks WHERE "
         f"{OPEN_TASK}))) ORDER BY id", (agent, agent, manager))]
-    work += [f"AM-{r['id']}, a message from {r['sender']}" for r in read_rows(
-        f"SELECT m.id, m.sender FROM agent_messages m LEFT JOIN events e ON e.id=m.event_id LEFT JOIN tasks t ON "
-        f"t.id=e.task WHERE m.recipient=? AND m.sender<>? AND (m.read_at IS NULL OR (m.waits=1 AND m.wait_end IS "
-        f"NULL)) AND ((e.id IS NULL AND m.waits=1 AND m.wait_end IS NULL) OR (e.id IS NOT NULL AND e.task IS NULL "
-        f"AND e.kind='chat') OR t.{OPEN_TASK}) ORDER BY m.id", (agent, manager))]
+    work += [f"AM-{r['id']}, a message from {r['wrote']}" for r in read_rows(
+        f"SELECT m.id, COALESCE(p.sender, m.sender) wrote FROM agent_messages m LEFT JOIN agent_messages p ON "
+        f"p.id=m.in_reply_to AND m.sender=m.recipient LEFT JOIN events e ON e.id=m.event_id LEFT JOIN tasks t ON "
+        f"t.id=e.task WHERE m.recipient=? AND COALESCE(p.sender, m.sender) NOT IN (?, ?) AND (m.read_at IS NULL OR "
+        f"(m.waits=1 AND m.wait_end IS NULL)) AND ((e.id IS NULL AND m.waits=1 AND m.wait_end IS NULL) OR (e.id IS "
+        f"NOT NULL AND e.task IS NULL AND e.kind='chat') OR t.{OPEN_TASK}) ORDER BY m.id", (agent, agent, manager))]
     work += [f"AM-{r['id']}, its message that waits for the answer of {r['recipient']}" for r in read_rows(
         "SELECT id, recipient FROM agent_messages WHERE sender=? AND recipient<>? AND waits=1 AND wait_end IS NULL "
         "ORDER BY id", (agent, manager))]

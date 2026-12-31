@@ -1755,8 +1755,11 @@ def history_message(m):
     said = m["text"] or ""
     if shell_off(m["sender"]) and not read_row("SELECT 1 FROM report_questions WHERE answer=?", (m["id"],)):
         said = f"({SHELL_LINE_LABEL if m['sender_task'] else SHELL_CHAT_LABEL}) \"{said}\""
-    text = f"{m['sender']} to {m['recipient']}" + \
-        (f" (answering {am_ref(m['in_reply_to'])})" if m["in_reply_to"] else "") + f": {said}"
+    of = am_ref(m["in_reply_to"])
+    about = f" (answering {of})" if of else ""
+    if m["sender"] == m["recipient"]:       # its chat, into a task of its own (own_task_message)
+        about = f" (to {tref(m['task'])}{', passing on ' + of if of else ''})"
+    text = f"{m['sender']} to {m['recipient']}{about}: {said}"
     return [history_rec(a, "message", am_ref(m["id"]), text, m["created"], person=other,
                         task=m["sender_task"] if a == m["sender"] else None, whose=("task", m["sender_task"]))
             for a, other in history_pairs(m["sender"], m["recipient"])]
@@ -3671,7 +3674,7 @@ HISTORY_HEADS = {
     "need": re.compile(r"N-\d+ "),
     "steer": re.compile(r"The owner(?: \((?:through the app [^\n()]*|through their AI session|through a program)\))?"
                        r", on T-\d+: "),
-    "message": re.compile(r"\S+ to \S+(?: \(answering AM-\d+\))?: "),
+    "message": re.compile(r"\S+ to \S+(?: \((?:answering AM-\d+|to T-\d+(?:, passing on AM-\d+)?)\))?: "),
     "task": re.compile(r"T-\d+ "),
     "result": re.compile(r"T-\d+ \S+: "),
     "check": re.compile(r"\S+ (?:accepted|did not accept) the result of T-\d+(?:: |\.)"),

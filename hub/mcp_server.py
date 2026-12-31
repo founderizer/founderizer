@@ -2338,6 +2338,13 @@ SHELL_LINE_FORM = {
                                                         "are several. With one, they go there without it too"}},
           ["request_id", "agent", "text"])),
 }
+# What message_agent says more in the owner chat of an agent whose Shell box is on (tools_for, own_task_message). Not in
+# the tool's own text, which each task session and the manager read too: they send nothing to themselves.
+CHAT_OWN_TASK = (" From this chat you also reach a task of your own: with agent {agent}, yourself, and to_task T-<n>, "
+                 "your words go into that open task as this chat's own, and in_reply_to AM-<n> passes that message on "
+                 "with them, unchanged and in its sender's name. When another agent's message here is for one of your "
+                 "tasks, pass it on so, and ask nobody else to do it. Without to_task, the refusal names the tasks that "
+                 "take words.")
 TASK_CONTEXT = re.compile(r"T-[1-9][0-9]{0,17}")
 SHELL_BOX = "shell_box"         # the helper feature (lifecycle.FEATURES) of a closed start
 
@@ -3210,6 +3217,9 @@ def tools_for(agent, context=None, cut=True):
     # chat, so that no record of the agent's runtime decides it while a switch runs (no chat's program needs them).
     if chat:
         tools = [{k: v for k, v in t.items() if k != "annotations"} for t in tools]
+    if chat and closed is None:         # only the owner chat of an agent whose Shell box is on (own_task_message)
+        tools = [dict(t, description=t["description"] + CHAT_OWN_TASK.format(agent=agent))
+                 if t["name"] == "message_agent" else t for t in tools]
     return tools
 
 
