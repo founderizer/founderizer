@@ -2538,7 +2538,7 @@ APP_DRAWS = {"need_pictures": "pictures as the options of a Needs-you item",    
              # hub of before 20 December 2026 reads a name with a digit as no header at all, so an app says it only to
              # a hub whose ui_features has "microsoft" (api/changes/onboarding_contract.md)
              "microsoft_365": "the Microsoft 365 connect, its consent and its Access Receipt",
-             "signin_renew": "the button of the card that renews a Claude sign-in"}         # renewal_cards
+             "signin_renew_button": "the button of the card that renews a Claude sign-in"}  # renewal_cards
 DRAWS_NAME = re.compile(r"[a-z0-9_]{1,40}")
 MICROSOFT_DRAWS = "microsoft_365"   # the name in APP_DRAWS of an app that shows Microsoft 365 (microsoft_drawn)
 DRAWS_NAMES_MOST = 16           # names in one header

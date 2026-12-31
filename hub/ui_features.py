@@ -28,6 +28,9 @@ UI_FEATURES = ["direct_chat", "corrections", "thread_events", "task_controls", "
                "mobile", "attachments", "resource_grants", "machine_signin",
                "signin_renew",      # a Claude sign-in renewed while its agents work: `renew` of POST
                                     # /ui/machines/<agent>/signin, `via` of its code, and needs[].renew
+               "signin_renew_button",   # its button in the owner's app, a word of its own: hubs that name signin_renew
+                                    # went out before a renewal was tried with a real sign-in, so an app draws the
+                                    # button only at a hub that names this one
                # owner API 1.328: the manager gives each resource that the fleet holds by default (resource_standing),
                # and GET /ui/vault's standing.due names the pool statements that the owner's app signs for it
                "pool_default",

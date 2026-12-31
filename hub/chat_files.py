@@ -3752,7 +3752,7 @@ def need_step_answer(need, steps, stepped=None, choice=None, words=None, phone=F
 # December 2026 one such app, an iPhone with an old build, took the pictures from every card.
 NEED_PICTURES = "need_pictures"         # the name in APP_DRAWS and in UI_FEATURES
 NEED_FILES = "need_files"               # the same for `files` of an item (B-72): pictures or one PDF, with no option
-NEED_RENEW = "signin_renew"             # the button of a renewal card (renewal_cards), whose step differs without it
+NEED_RENEW = "signin_renew_button"      # the button of a renewal card (renewal_cards), whose step differs without it
 
 
 def pictures_for(app):
