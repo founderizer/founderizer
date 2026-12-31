@@ -204,6 +204,8 @@ MECHANICS = {
         "runtime_login": "which sign-in goes on though the machine is signed in: Claude Code's, while its sessions wait "
                          "for another account than the one that works",
         "done": "whose sign-in ends that wait: the owner chose Claude Code's account with it",
+        "runtime_sign_out": "whose sign-out runs with the fleet's own settings and surroundings, as each run of Claude "
+                            "Code outside a box does (claude_run)",
         "login_account": "whose status command names an account: Claude Code's gives an email, and Codex's gives none",
         "renew": "the helper's own refusal of a renewal that a hub asks for another program",
         "start_again": "whether the manager's session is one of Claude Code, whose account a switch changed",

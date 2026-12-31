@@ -1189,7 +1189,9 @@ RUNTIMES = {
                     "url": re.compile(r"https://(?:claude\.ai|claude\.com|platform\.claude\.com)/[A-Za-z0-9/_?=&.%#+-]{0,2000}"),
                     "shows_code": None, "wants_code": True,
                     "setup_cursor": re.compile(r"(?m)^[^\S\n]*[\u276f\u203a>]\s+\S")},
-        "sign_out": {"args": ["/logout"]},
+        # Not `/logout`: that starts the whole program, which can stand at a question of its own first
+        # (fleet.runtime_sign_out). This one asks nothing.
+        "sign_out": {"args": ["auth", "logout"]},
         "no_sign_in": None,
         "sandbox": {"name": "Claude", "flag": "--permission-mode", "value": "[A-Za-z]+", "unset": "default",
                     "words": {},
@@ -6930,7 +6932,8 @@ class Lifecycle:
         """{name, version, signed_in} of the agent's runtime, or of another one: status commands only, no model. A
         Claude sign-in whose status gives its date also has `signin_ends` (seconds; signin_ends).
         stored: only what the machine keeps, without the account read's word on it (`ended`): the question of a
-        sign-out, which removes what is kept, and of a sign-in job, which asks the account read itself.
+        sign-out, which removes what is kept, and of a sign-in job, which asks the account read itself. Its False is
+        always the runtime's own "signed out", and other words of a status command are None.
 
         **Codex's sign-in is asked of the program that this agent runs as Codex** (screen_codex): for an agent on
         another provider with a screen runtime here, that is the ChatGPT app's own copy, also on a Mac with no
@@ -6951,6 +6954,8 @@ class Lifecycle:
             text = out + err
             if text.strip():
                 result["signed_in"] = codex_keeps_sign_in(text)
+                if stored and "Not logged in" not in text:      # an error's words are no "signed out" for a sign-out
+                    result["signed_in"] = result["signed_in"] or None
         elif name == "claude":
             code, out, _ = self.run([exe, "auth", "status"])
             try:
@@ -6958,7 +6963,8 @@ class Lifecycle:
             except ValueError:
                 said = None
             if isinstance(said, dict):
-                result["signed_in"] = bool(said.get("loggedIn"))
+                known = said.get("loggedIn")        # anything but its own yes or no is no answer
+                result["signed_in"] = known if isinstance(known, bool) else None
                 # the date of the stored sign-in, from the same words: only where they give one (signin_ends)
                 ends = signin_ends(said.get("loginExpiresAt")) if result["signed_in"] else None
                 if ends:

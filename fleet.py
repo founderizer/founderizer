@@ -15883,29 +15883,29 @@ class Helper:
                 self.say(f"sign-in L-{lid}: {label} is signed in already, so nothing started")
                 return done(made=False)
 
-            def signed_out():       # in a hold only by the runtime's clear word: no answer can hide the wrong account
-                return self.signed_in_reading(runtime) is False if held else not self.signed_in(runtime)
-
             # **The first half of a different account.** No provider starts a second sign-in while one is live, so
-            # the owner's "Use another account" signs this runtime out first, in the same job and the same window
-            # session. Nothing of the old credential is read here: the runtime's own sign-out removes it, and this
-            # only waits for the runtime to say it is gone. In a hold too: with the wrong account still signed in, each
+            # the owner's "Use another account" signs this runtime out first, in the same job. Nothing of the old
+            # credential is read here: the runtime's own sign-out removes it (runtime_sign_out), and this only asks
+            # the runtime whether it is gone. In a hold too: with the wrong account still signed in, each
             # look below would say "signed in" before the owner did anything, and the sessions would go on with it.
-            if (extra.get("replace") or held) and not signed_out():
+            # Only the runtime's clear "signed out" counts, before and after: a status command with no answer can hide
+            # the old account, and the hub would read `starting` as gone.
+            if (extra.get("replace") or held) and self.signed_in_reading(runtime) is not False:
+                tmux("kill-session", "-t", f"={session}:")      # no sign-in that was given up ends during it
                 try:
-                    out_command = runtime_logout_command(runtime, program)
+                    why = runtime_sign_out(runtime, program)
                 except Refused as e:
                     return report("failed", detail=str(e))
-                tmux("kill-session", "-t", f"={session}:")
-                ensure_session(session)
-                start_window(session, "logout", out_command)
-                deadline = time.monotonic() + LOGOUT_WAIT
-                while time.monotonic() < deadline and not signed_out():
-                    time.sleep(3)
-                tmux("kill-session", "-t", f"={session}:")
-                if not signed_out():
-                    return report("failed", detail=f"{label} did not sign out on this machine, so its account was "
-                                                   f"not changed. Sign out there yourself, then sign in.")
+                for look in range(LOGOUT_LOOKS):        # the machine's word decides, whatever the command said
+                    if look:
+                        time.sleep(2)
+                    stays = self.signed_in_reading(runtime)
+                    if stays is False:
+                        break
+                else:
+                    detail = sign_out_failed(runtime, program, why, stays)
+                    self.say(f"sign-in L-{lid}: {detail}")
+                    return report("failed", detail=detail)
                 if held:    # the account that appears from here on is the owner's choice, also when this helper dies
                     with contextlib.suppress(OSError):          # before done(): the next one ends the hold (hold_look)
                         hold_change(chosen=True)
@@ -22676,7 +22676,11 @@ LOGIN_SESSION = "fleet-login-%s"            # a tmux session of its own: the age
 LOGIN_URL_WAIT = 90                         # seconds for the provider's link to appear on the screen
 LOGIN_CODE_WAIT = 840                       # seconds for the owner's code to come back through the hub
 LOGIN_SETUP_ANSWERS = 5                     # first-run questions of its own that a sign-in may be asked past
-LOGOUT_WAIT = 120                           # seconds for the runtime to report that it is signed out again
+LOGOUT_WAIT = 60                            # seconds for the provider's own sign-out to end (runtime_sign_out): 0.1
+                                            # as a rule, and 11 where the network never answers (Claude Code 2.1.352)
+LOGOUT_LOOKS = 3                            # looks, two seconds apart, for the runtime's word that it is signed out;
+                                            # a look is up to three commands, each 20 seconds at most
+                                            # (Lifecycle.runtime)
 LOGIN_READ_LOOKS = 90                       # looks, a second apart, for the end of the account read that a
                                             # sign-in job asks for before it starts (Helper.sign_in_works): a poll
                                             # that runs now, and the read of the poll after it
@@ -22808,6 +22812,82 @@ def ready_codex_trust(runtime, codex_home=None, kit=None):
     return True
 
 
+def runtime_sign_out(runtime, exe):
+    """Run the provider's own sign-out, from that runtime's own entry (lifecycle.RUNTIMES "sign_out"): None when it
+    ended without an error, else one sentence for the owner that says why not. It exists for one reason: a provider
+    will not start a second sign-in while one is live, so an owner who wants a different account of the same provider
+    needs this half first.
+
+    **It is a command of its own and no window.** Until 30 December 2026 `claude /logout` started Claude Code's whole
+    program in a window, and that program can ask first whether its folder is trusted, or its own first run. Nobody
+    answers there, so the sign-in stayed, the helper waited two minutes, and nothing said why. `claude auth logout`
+    asks nothing, and its exit code says whether it worked (both measured at 2.1.352, on Linux). It runs in the
+    helper's own session, as the status command that is asked next, and in an empty folder, and Claude Code's with the
+    surroundings of claude_run, so no session's `env` map steers it."""
+    flow = runtime_fact(runtime, "sign_out")
+    if not flow:
+        raise Refused(f"Founderizer can't sign you out of {runtime}.")
+    words, env = flow["args"], None
+    if runtime == "claude":
+        try:
+            env, given = renew_surroundings()
+        except Refused:         # a .claude.json that is a link, or too big: its `env` map could steer the sign-out
+            return "Founderizer could not read Claude Code's settings file .claude.json, so no sign-out started."
+        words = ["--setting-sources", "", "--settings", json.dumps({"env": given}), *words]
+    with tempfile.TemporaryDirectory(prefix="fleet-signout-") as empty, tempfile.TemporaryFile() as out:
+        try:        # its words go to a file with no name, so a program that it left behind holds no pipe open here
+            p = subprocess.Popen([exe, *words], cwd=empty, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                 stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as e:
+            return f"Its sign-out could not start ({e.strerror or type(e).__name__})."
+        try:
+            code = p.wait(timeout=LOGOUT_WAIT)
+        except subprocess.TimeoutExpired:       # with each program that it started, such as a Mac's `security`
+            with contextlib.suppress(OSError):
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            return f"Its sign-out was still running after {LOGOUT_WAIT} seconds."
+        if code == 0:
+            return None
+        out.seek(0)
+        said = out.read(100_000).decode("utf-8", "replace")
+    why = next((why for words, why in SIGN_OUT_WHYS if words.search(said)), "Its sign-out ended with an error")
+    return f"{why} (error {code})."
+
+
+# Why a sign-out failed, by what the provider's program said. **None of its own words leaves the machine or goes to the
+# log**: they can hold a code, an address or a path, and no filter knows each of them. So they only choose one of these
+# sentences, and the program's exit code stands beside it.
+SIGN_OUT_WHYS = (
+    (re.compile(r"keychain|errSec|user interaction is not allowed", re.I),
+     "The Keychain of this Mac did not let it remove the account"),
+    (re.compile(r"permission denied|operation not permitted|read-only file system|\b(?:EACCES|EPERM|EROFS)\b", re.I),
+     "It was not allowed to change its own files"),
+    (re.compile(r"credentials may remain", re.I),       # Claude Code 2.1.352, whatever stopped it
+     "It could not remove the account that it keeps"),
+)
+
+
+def sign_out_failed(runtime, program, why, stays):
+    """The owner's words for a sign-out that did not take: why, and the one step that the owner can do. why:
+    runtime_sign_out's sentence, or None when the command ended well. stays: the runtime's own word after it, True for
+    the account that is still there and None for no answer, which is no word that nothing changed. The step names the
+    OS user whose sign-in it is: a server has one for each agent, and a Mac's agents can have another than the person at
+    its screen, whose own account the step would remove. Where the program is the ChatGPT app's own Codex, a Mac need
+    have no `codex` that Terminal finds, so the step names the app's."""
+    label = LOGIN_LABELS.get(runtime, runtime)
+    terminal = "Terminal" if sys.platform == "darwin" else "a terminal"
+    where = f"Open {terminal} on this machine as the user {pwd.getpwuid(os.getuid()).pw_name}"
+    by_hand = shlex.join([program if program == lifecycle.CHATGPT_CODEX else runtime,
+                          *runtime_fact(runtime, "sign_out")["args"]])
+    if stays is None:
+        said = [f"{label} did not say whether it signed out on this machine, so the new sign-in did not start.", why]
+    else:
+        said = [f"{label} did not sign out on this machine, so its account was not changed.",
+                why or "Its sign-out reported no error, but it still says that it is signed in."]
+    return " ".join([*filter(None, said), f"{where}, run {by_hand}, then start the sign-in again."])
+
+
 def runtime_login_command(runtime, exe):
     """The provider's own sign-in, as one window command, from that runtime's own entry (lifecycle.RUNTIMES
     "sign_in"). A runtime whose entry carries none is refused here, and says why itself: Grok needs no sign-in, as
@@ -22818,16 +22898,6 @@ def runtime_login_command(runtime, exe):
     flow = runtime_fact(runtime, "sign_in")
     if not flow:
         raise Refused(f"Founderizer can't sign you in to {runtime}.")
-    return "exec " + shlex.join([exe, *flow["args"]])
-
-
-def runtime_logout_command(runtime, exe):
-    """The provider's own sign-out, as one window command, from that runtime's own entry (lifecycle.RUNTIMES
-    "sign_out"). It exists for one reason: a provider will not start a second sign-in while one is live, so an
-    owner who wants a different account of the same provider needs this half first."""
-    flow = runtime_fact(runtime, "sign_out")
-    if not flow:
-        raise Refused(f"Founderizer can't sign you out of {runtime}.")
     return "exec " + shlex.join([exe, *flow["args"]])
 
 

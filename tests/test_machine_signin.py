@@ -20,7 +20,9 @@ import hashlib
 import http.client
 import json
 import os
+import pwd
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1677,7 +1679,8 @@ class HelperSide(unittest.TestCase):
         """The helper's sign-in against stand-ins, recording the order of its status reports and its sign-in posts.
         posts: a list that gets the body of each sign-in post. look: what the hub says of the sign-in (login_look).
         conf: the agent's settings. own: the runtime's own program on this machine, or None. windows: a list that
-        gets (the name, the command) of each window that the sign-in starts. status: a list of what the runtime's
+        gets (the name, the command) of each window that the sign-in starts, and ("sign-out", the program) of its
+        sign-out. status: a list of what the runtime's
         status command says at its next calls; after the last one, and without a list, it says nothing."""
         order, seq = [], list(signed_in)
         helper = fleet.Helper.__new__(fleet.Helper)
@@ -1706,6 +1709,8 @@ class HelperSide(unittest.TestCase):
                    patch.object(fleet, "tmux", lambda *a, **k: type("R", (), {"returncode": 0})()),
                    patch.object(fleet, "ensure_session", lambda *a, **k: None),
                    patch.object(fleet, "ready_runtime_config", lambda *a, **k: False),
+                   patch.object(fleet, "runtime_sign_out", lambda _runtime, program:
+                                windows is not None and windows.append(("sign-out", program)) or None),
                    patch.object(fleet, "start_window", lambda _session, name, command, **k:
                                 windows is not None and windows.append((name, command))),
                    patch.object(fleet, "login_screen", lambda *a, **k: screen),
@@ -1788,7 +1793,7 @@ class HelperSide(unittest.TestCase):
         self.addCleanup(shutil.rmtree, home, True)
         org = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
         right, wrong = {"email": "pat@example.com", "org": org}, {"email": "sam@example.com", "org": org}
-        for there, looks, names in ((wrong, [True, False, False, True], ["logout", "login"]), (right, [True] * 3, [])):
+        for there, looks, names in ((wrong, [True, False, False, True], ["sign-out", "login"]), (right, [True] * 3, [])):
             now = dict(there, signed_in=True, verified=True, ends=None)
             with self.subTest(there=there["email"]), patch.object(fleet, "HOME", home), \
                     patch.object(fleet, "claude_programs", lambda: ([], False)), \
@@ -1846,9 +1851,8 @@ class HelperSide(unittest.TestCase):
             self.assertIs(fleet.held_sign_in()["chosen"], True)
             begin()
             windows, posts = [], []
-            with patch.object(fleet, "LOGOUT_WAIT", 0):
-                self.run_login(job, [None, None, True, True], typed=True, done_wait=0, windows=windows, posts=posts)
-            self.assertEqual([name for name, _ in windows] + [body["state"] for body in posts], ["logout", "failed"])
+            self.run_login(job, [None, None, True, True], typed=True, done_wait=0, windows=windows, posts=posts)
+            self.assertEqual([name for name, _ in windows] + [body["state"] for body in posts], ["sign-out", "failed"])
             self.assertFalse(fleet.held_sign_in().get("chosen"))
 
     def test_a_sign_in_waits_for_an_account_read_that_came_after_it(self):
@@ -1906,7 +1910,7 @@ class HelperSide(unittest.TestCase):
                     windows = []            # "Use another account": the sign-out is that program's too
                     self.run_login(dict(login, replace=True), [True, False, False], typed=False, done_wait=0,
                                    screen=page, conf=conf, own=own, windows=windows)
-                    self.assertEqual(windows, [("logout", f"exec {program} logout"),
+                    self.assertEqual(windows, [("sign-out", program),
                                                ("login", f"exec {program} login --device-auth")])
             # the screen runtime answers for Codex alone: a sign-in of Claude Code runs Claude Code's own program
             windows = []
@@ -1991,7 +1995,7 @@ class HelperSide(unittest.TestCase):
         self.assertEqual(run(13, None)[1], started)             # and a helper with no collector yet knows nothing
         other = Collector([(0, 0), (1, 1)], fresh=False)        # "Use another account" asks nothing: that sign-in goes
         order, windows = run(14, other, signed_in=[True, False, False], replace=True, another=True)
-        self.assertEqual((windows, other.asked), (["logout", "login"], 0))
+        self.assertEqual((windows, other.asked), (["sign-out", "login"], 0))
         # also where the hub's reading said signed out, so that no sign-out comes first
         self.assertEqual((run(15, other, another=True)[1], other.asked), (started, 0))
         # a helper whose reads cannot say "the provider ended it" has the status command's word, as its reading has
@@ -2079,23 +2083,195 @@ class HelperSide(unittest.TestCase):
             helper.handle({"id": 5, "kind": "status_now", "extra": {}})
         self.assertEqual(calls, ["soon", "/helper/ack/solo"])
 
+    def gone(self, pid):
+        """Whether this process ended, asked for up to ten seconds: a killed one can stand a moment before it goes."""
+        for _ in range(100):
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+            if not state or state.startswith("Z"):
+                return True
+            REAL_SLEEP(0.1)
+        return False
+
+    def stand_in(self, name, body):
+        """A made-up provider's program in a folder of its own, a shell script that runs `body`: (its path, the folder)."""
+        folder = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        program = os.path.join(folder, name)
+        Path(program).write_text(f"#!/bin/sh\nhere={shlex.quote(folder)}\n{body}\n")
+        os.chmod(program, 0o700)
+        return program, folder
+
     def test_the_sign_out_commands_are_the_providers_own_too(self):
-        """One half each, and both the provider's own command: nothing of Fleet touches the credential."""
-        self.assertEqual(fleet.runtime_logout_command("claude", "/home/fleet/.local/bin/claude"),
-                         "exec /home/fleet/.local/bin/claude /logout")
-        self.assertEqual(fleet.runtime_logout_command("codex", "/home/fleet/.local/bin/codex"),
-                         "exec /home/fleet/.local/bin/codex logout")
+        """One half each, and both the provider's own command: nothing of Fleet touches the credential. Each runs in an
+        empty folder with no input, and Claude Code's takes no settings but the fleet's, so no session's map steers it."""
+        for runtime, words in (("claude", ["auth", "logout"]), ("codex", ["logout"])):
+            with self.subTest(runtime=runtime):
+                program, folder = self.stand_in(runtime, 'for w in "$@"; do printf "%s\\n" "$w"; done > "$here/words"\n'
+                                                         'ls -A > "$here/around"\ncat > "$here/input"')
+                self.assertIsNone(fleet.runtime_sign_out(runtime, program))
+                said = Path(folder, "words").read_text().splitlines()
+                self.assertEqual(said[-len(words):], words)
+                if runtime == "claude":
+                    self.assertEqual(said[:3], ["--setting-sources", "", "--settings"])
+                    self.assertEqual(json.loads(said[3])["env"]["ANTHROPIC_API_KEY"], "")
+                    self.assertEqual(len(said), 6)
+                else:
+                    self.assertEqual(said, words)
+                self.assertEqual((Path(folder, "around").read_text(), Path(folder, "input").read_text()), ("", ""))
         for unknown in ("grok", "gemini", "", "llama"):
             with self.assertRaises(fleet.Refused, msg=unknown):
-                fleet.runtime_logout_command(unknown, "/bin/true")
-        for runtime in ("claude", "codex"):
-            command = fleet.runtime_logout_command(runtime, "/bin/" + runtime)
-            for forbidden in ("setup-token", "--api-key", "token", "ANTHROPIC_API_KEY", "export", "rm "):
-                self.assertNotIn(forbidden, command, runtime)
+                fleet.runtime_sign_out(unknown, "/bin/true")
+
+    def helper_of(self, program, said=None):
+        """A helper whose readings are the real ones of this made-up program: its own status command, run as it is.
+        said: a list that gets each line of its log."""
+        helper = fleet.Helper.__new__(fleet.Helper)
+        helper.agent, helper.conf = "solo", {"role": "worker", "runtime": "claude"}
+        life = helper.lifecycle = lifecycle.Lifecycle("/kit", None, helper.conf, post=None, busy=lambda: False)
+        life.which, life.report = (lambda _name: program), lambda **_: True
+        helper.say = (said if said is not None else []).append
+        helper.await_login_code = lambda *_: False
+        return helper
+
+    def switch_account(self, program, said=None):
+        """`Use another account` of Claude Code with this made-up program, a real sign-out and real readings: the
+        bodies of its posts."""
+        posts, helper = [], self.helper_of(program, said)
+        with patch.object(fleet, "http", lambda m, p, d=None, timeout=40: posts.append(d) or (200, {})), \
+             patch.object(fleet, "exe", lambda *a, **k: program), \
+             patch.object(fleet, "tmux", lambda *a, **k: type("R", (), {"returncode": 0})()), \
+             patch.object(fleet, "ensure_session", lambda *a, **k: None), \
+             patch.object(fleet, "ready_runtime_config", lambda *a, **k: False), \
+             patch.object(fleet, "start_window", lambda *a, **k: None), \
+             patch.object(fleet, "login_screen", lambda *a, **k: f"sign in:\n  {CLAUDE_URL}\n"), \
+             patch.object(fleet.time, "monotonic", lambda c=iter(range(0, 1_000_000, 20)): next(c)), \
+             patch.object(fleet.time, "sleep", lambda *_: None):
+            helper.runtime_login({"login": 7, "runtime": "claude", "replace": True})
+        return posts
+
+    # what a made-up Claude Code answers: `account` in its folder is its sign-in
+    STATUS = ('if [ -e "$here/account" ]; then echo \'{"loggedIn": true}\'; '
+              'else echo \'{"loggedIn": false}\'; exit 1; fi')
+
+    def step(self, command="claude auth logout", terminal=None):
+        """The one step that the owner can do, with the user whose sign-in it is."""
+        terminal = terminal or ("Terminal" if sys.platform == "darwin" else "a terminal")
+        return (f"Open {terminal} on this machine as the user {pwd.getpwuid(os.getuid()).pw_name}, run {command}, then "
+                "start the sign-in again.")
+
+    def made_up_claude(self, logout, status=STATUS):
+        """A made-up Claude Code that is signed in: `logout` and `status` are what its two commands do, and nothing
+        else of it ends well. (its path, the file that is its sign-in)"""
+        program, folder = self.stand_in("claude", f'case " $* " in *" auth logout "*) {logout};; '
+                                                  f'*" auth status "*) {status};; *) exit 9;; esac')
+        account = Path(folder, "account")
+        account.write_text("made up")
+        return program, account
+
+    def test_a_question_of_the_whole_program_does_not_stop_a_switch(self):
+        """On 30 December 2026 a switch stood two minutes in its sign-out and failed, with no word why. One way there,
+        seen with Claude Code 2.1.352: `claude /logout` starts the whole program, and at a folder that it does not
+        trust, or at its first run, it asks first. So no window of this stand-in ever signs anything out. The provider's
+        own `auth logout` asks nothing, and the switch goes on. It does so too when the command ends with an error and
+        the account is gone all the same: the status command decides."""
+        for logout in ('rm "$here/account"', 'rm "$here/account"; exit 1'):
+            with self.subTest(logout=logout):
+                program, account = self.made_up_claude(logout)
+                self.assertEqual([p["state"] for p in self.switch_account(program)], ["starting", "needs_owner"])
+                self.assertFalse(account.exists())
+
+    def test_a_switch_goes_on_only_at_a_clear_word_that_the_old_account_is_gone(self):
+        """A status command that says nothing, or nothing of the sign-in, can hide the old account: the hub hears no
+        `starting`, and the owner reads that the machine does not know."""
+        for status in ("echo '{}'", "exit 1", "echo '[]'", """echo '{"loggedIn": null}'""", """echo '{"loggedIn": "no"}'"""):
+            for logout, why in (("exit 0", ""), ("exit 4", "Its sign-out ended with an error (error 4). ")):
+                with self.subTest(status=status, logout=logout):
+                    posts = self.switch_account(self.made_up_claude(logout, status)[0])
+                    self.assertEqual([(p["state"], p["detail"]) for p in posts], [("failed", (
+                        "Claude Code did not say whether it signed out on this machine, so the new sign-in did not "
+                        f"start. {why}{self.step()}"))])
+        # Codex's status has words and no fields: only its "Not logged in" is that word, and an error's words are not
+        for said, reading in (("Not logged in", False), ("Logged in using ChatGPT", True),
+                              ("Error loading config.toml: expected a value", None), ("", None)):
+            with self.subTest(said=said):
+                helper = self.helper_of(self.stand_in("codex", f"echo {shlex.quote(said)} >&2; exit 1")[0])
+                self.assertIs(helper.signed_in_reading("codex"), reading)
+
+    def test_a_sign_out_that_fails_says_why_and_the_one_step(self):
+        """The owner reads at once why the sign-out did not take, and what to do. No word of the provider's program
+        leaves the machine or stands in the log, and no program of the sign-out stays behind."""
+        secrets = ["123456", "/tmp/demo", "sam@example.com", FAKE_TOKEN, CLAUDE_URL, "Enter code"]
+        words = f"Enter code 123456\nFile '/tmp/demo' {secrets[2]} key={FAKE_TOKEN} {FAKE_TOKEN}\n{CLAUDE_URL}\n"
+        for body, why in (
+                (f"printf %s {shlex.quote(words)}; exit 3", "Its sign-out ended with an error (error 3)."),
+                (f"printf %s {shlex.quote(words + 'Credentials may remain in /tmp/demo.')} >&2; exit 1",
+                 "It could not remove the account that it keeps (error 1)."),
+                (f"printf %s {shlex.quote(words + 'EACCES: permission denied, open /tmp/demo')} >&2; exit 1",
+                 "It was not allowed to change its own files (error 1)."),
+                (f"printf %s {shlex.quote(words + 'security: User interaction is not allowed.')} >&2; exit 1",
+                 "The Keychain of this Mac did not let it remove the account (error 1)."),
+                ("exit 0", "Its sign-out reported no error, but it still says that it is signed in."),
+                ('sleep 600 & echo $! > "$here/child"; wait', "Its sign-out was still running after 1 seconds.")):
+            for system, terminal in (("darwin", "Terminal"), ("linux", "a terminal")):
+                with self.subTest(why=why, system=system):
+                    program, account = self.made_up_claude(body)
+                    said, wait = [], 1 if "sleep" in body else fleet.LOGOUT_WAIT
+                    with patch.object(fleet, "LOGOUT_WAIT", wait), patch.object(fleet.sys, "platform", system):
+                        posts = self.switch_account(program, said)
+                    self.assertEqual([p["state"] for p in posts], ["failed"])
+                    detail = posts[0]["detail"]
+                    self.assertEqual(detail, "Claude Code did not sign out on this machine, so its account was not "
+                                             f"changed. {why} {self.step(terminal=terminal)}")
+                    self.assertLessEqual(len(detail), 500)          # hub.login_input
+                    self.assertEqual(said[-1], f"sign-in L-7: {detail}")
+                    for secret in secrets:
+                        self.assertNotIn(secret, json.dumps(posts) + "\n".join(said))
+                    child = account.with_name("child")
+                    if child.exists():
+                        self.assertTrue(self.gone(int(child.read_text())))
+        self.assertIn("could not start", fleet.runtime_sign_out("claude", "/nonexistent/claude"))
+        program, account = self.made_up_claude('rm "$here/account"')        # an `env` map that nobody can read whole
+        os.symlink("/nonexistent", account.with_name(".claude.json"))
+        with patch.dict(os.environ, {"HOME": str(account.parent), "CLAUDE_CONFIG_DIR": ""}):
+            detail = self.switch_account(program)[0]["detail"]
+        self.assertIn("could not read Claude Code's settings file .claude.json, so no sign-out started. Open", detail)
+        self.assertNotIn(str(account.parent), detail)
+        self.assertTrue(account.exists())
+
+    def test_a_program_that_a_sign_out_leaves_behind_does_not_hold_it(self):
+        """One that made a session of its own outlives the sign-out's end and keeps its output open. The sign-out ended,
+        so it is not waited for."""
+        leave = ("import os, subprocess, sys; "
+                 "p = subprocess.Popen(['sleep', '600'], start_new_session=True); "
+                 "open(sys.argv[1], 'w').write(str(p.pid))")
+        program, folder = self.stand_in("codex", f'{shlex.join([sys.executable, "-c", leave])} "$here/child"')
+        begun = time.perf_counter()
+        said = fleet.runtime_sign_out("codex", program)
+        took, child = time.perf_counter() - begun, int(Path(folder, "child").read_text())
+        self.addCleanup(self.gone, child)
+        self.addCleanup(os.kill, child, 9)
+        self.assertIsNone(said)
+        self.assertLess(took, fleet.LOGOUT_WAIT / 2)
+
+    def test_the_sign_out_and_the_status_ask_the_same_folders(self):
+        """A sign-out in another folder than the status command's would remove another sign-in, and on a Mac another
+        item of the Keychain. Both get the helper's own HOME and the provider's own folder, when one is set."""
+        for runtime, name, status in (("claude", "CLAUDE_CONFIG_DIR", "auth status"), ("codex", "CODEX_HOME", "login status")):
+            for own in ("/made/up/folder", ""):
+                with self.subTest(runtime=runtime, own=own):
+                    program, folder = self.stand_in(runtime, f'echo "$HOME|${name}|$*" >> "$here/asked"')
+                    helper = self.helper_of(program)
+                    with patch.dict(os.environ, {"HOME": folder, name: own}):
+                        self.assertIsNone(fleet.runtime_sign_out(runtime, program))
+                        helper.signed_in_reading(runtime)
+                    asked = [line.split("|", 2) for line in Path(folder, "asked").read_text().splitlines()]
+                    self.assertEqual({(home, given) for home, given, _ in asked}, {(folder, own)})
+                    self.assertTrue(asked[0][2].endswith("logout"))
+                    self.assertIn(status, [words for _, _, words in asked[1:]])
 
     def test_another_account_signs_out_and_then_in_from_one_job(self):
         """The machine's half of a replace: the runtime's own sign-out first, the hub told when it took, then the
-        ordinary sign-in in the same window session. Nothing mocks `runtime_login`, so the whole path runs."""
+        ordinary sign-in in its window. Nothing mocks `runtime_login`, so the whole path runs."""
         posts, windows, screen = [], [], f"Use the url below to sign in:\n  {CLAUDE_URL}\n"
         signed_in = [True, True, False]          # it says signed in until its own sign-out has run
         helper = fleet.Helper.__new__(fleet.Helper)
@@ -2111,15 +2287,16 @@ class HelperSide(unittest.TestCase):
              patch.object(fleet, "exe", lambda *a, **k: "/home/solo/.local/bin/claude"), \
              patch.object(fleet, "tmux", lambda *a, **k: type("R", (), {"returncode": 0})()), \
              patch.object(fleet, "ensure_session", lambda *a, **k: None), \
-             patch.object(fleet, "start_window", lambda *a, w=windows, **k: w.append(k or a)), \
+             patch.object(fleet, "runtime_sign_out", lambda *a: windows.append(("sign-out", *a))), \
+             patch.object(fleet, "start_window", lambda *a, w=windows, **k: w.append(a)), \
              patch.object(fleet, "login_screen", lambda *a, **k: screen), \
              patch.object(fleet.time, "sleep", lambda *_: None):
             helper.runtime_login({"login": 7, "runtime": "claude", "replace": True})
 
         self.assertEqual([d["state"] for d in posts], ["starting", "needs_owner"])
         self.assertIn("signed out", posts[0]["detail"])
-        self.assertEqual([w[1] for w in windows], ["logout", "login"], "the sign-out first, then the sign-in")
-        self.assertEqual(windows[0][2], "exec /home/solo/.local/bin/claude /logout")
+        self.assertEqual(windows[0], ("sign-out", "claude", "/home/solo/.local/bin/claude"))
+        self.assertEqual([w[1] for w in windows[1:]], ["login"], "the sign-out first, then the sign-in")
         self.assertEqual(posts[1]["url"], CLAUDE_URL)
 
     # ---- the runtime's own first run, which a sign-out puts back
@@ -2142,12 +2319,13 @@ class HelperSide(unittest.TestCase):
              patch.object(fleet, "tmux", lambda *a, **k: type("R", (), {"returncode": 0})()), \
              patch.object(fleet, "ensure_session", lambda *a, **k: None), \
              patch.object(fleet, "ready_runtime_config", lambda *a, **k: order.append("first-run") or True), \
+             patch.object(fleet, "runtime_sign_out", lambda *a: order.append("sign-out")), \
              patch.object(fleet, "start_window", lambda _s, name, *a, **k: order.append(name)), \
              patch.object(fleet, "login_screen", lambda *a, **k: f"sign in:\n  {CLAUDE_URL}\n"), \
              patch.object(fleet.time, "sleep", lambda *_: None):
             helper.runtime_login({"login": 7, "runtime": "claude", "replace": True})
 
-        self.assertEqual(order, ["logout", "first-run", "login"])
+        self.assertEqual(order, ["sign-out", "first-run", "login"])
 
     def test_a_first_run_question_standing_in_front_of_the_link_is_answered(self):
         """Its own questions, not the provider's. Fleet takes the option the runtime itself has selected, which is
@@ -2321,22 +2499,16 @@ class HelperSide(unittest.TestCase):
         """The runtime still says it is signed in, so the old account is still there and no second sign-in can
         start. It says so and ends, rather than opening a window that cannot work."""
         posts, windows = [], []
-        helper = fleet.Helper.__new__(fleet.Helper)
-        helper.agent, helper.lifecycle = "solo", object()
-        helper.signed_in = lambda _runtime: True
-
-        with patch.object(fleet, "http", lambda m, p, d=None, timeout=40: posts.append(d) or (200, {})), \
-             patch.object(fleet, "exe", lambda *a, **k: "/home/solo/.local/bin/claude"), \
-             patch.object(fleet, "tmux", lambda *a, **k: type("R", (), {"returncode": 0})()), \
-             patch.object(fleet, "ensure_session", lambda *a, **k: None), \
-             patch.object(fleet, "start_window", lambda *a, w=windows, **k: w.append(a)), \
-             patch.object(fleet.time, "monotonic", lambda c=iter(range(0, 10_000, 200)): next(c)), \
-             patch.object(fleet.time, "sleep", lambda *_: None):
-            helper.runtime_login({"login": 7, "runtime": "claude", "replace": True})
-
-        self.assertEqual([d["state"] for d in posts], ["failed"])
-        self.assertIn("did not sign out", posts[0]["detail"])
-        self.assertEqual([w[1] for w in windows], ["logout"], "no sign-in window was ever opened")
+        order = self.run_login({"login": 7, "runtime": "codex", "replace": True}, [True] * 9, typed=True, posts=posts,
+                               windows=windows, own="/home/solo/.local/bin/codex")
+        self.assertEqual((order, windows), (["failed"], [("sign-out", "/home/solo/.local/bin/codex")]),
+                         "no sign-in window was ever opened")
+        self.assertIn("Codex did not sign out on this machine", posts[0]["detail"])
+        self.assertIn("run codex logout", posts[0]["detail"])
+        # a Mac with the ChatGPT app and no `codex` of its own: the step names the program that Terminal can start
+        with patch.object(fleet, "screen_codex", lambda *_: lifecycle.CHATGPT_CODEX):
+            self.run_login({"login": 8, "runtime": "codex", "replace": True}, [True] * 9, typed=True, posts=posts)
+        self.assertIn(self.step(f"{lifecycle.CHATGPT_CODEX} logout"), posts[1]["detail"])
 
     def test_claudes_own_code_carries_its_state_and_is_still_typed(self):
         """What Claude gives the owner is `<code>#<state>`, about 94 characters. The guard used to allow 41 and no
