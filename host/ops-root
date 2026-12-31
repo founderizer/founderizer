@@ -1247,6 +1247,8 @@ CHECKS = {
     "log-filter": lambda a: no_args(a, "log-filter"),
     "billing-ops": check_billing,
     "backup-script-install": lambda a: check_backup(a),
+    "safety-file": lambda a: [check_safety_word(one(a, "safety-file", "a safety file's word"))],
+    "safety-file-install": lambda a: check_safety(a),
 }
 
 
@@ -6304,6 +6306,134 @@ def do_backup(req, data):
             f"in {DRIFT_PINS} holds that hash")
 
 
+# ---- the safety files: what this host's own checks stay silent about, from the owner's repository, read by the door
+
+# Each word that a caller may say, and the one path that it means. The file is there already, first put in its place by
+# the owner's own hand or yes: these forms replace it, and create none, so a host with no such file is no host of them.
+SAFETY_FILES = {"egress-known": "/etc/fleet-tripwire/egress-known.txt",
+                "exposure-policy": "/etc/fleet-public-exposure/policy.tsv"}
+SAFETY_MAX = 128 * 1024     # bytes of one: in base64 it is whole in an answer of LOOK_OUT characters
+SAFETY_BACK = "back"        # in the commit's place: the file that the last install here replaced
+
+
+def check_safety_word(word):
+    if word not in SAFETY_FILES:
+        raise Refused(f"{word!r} is no safety file: {', '.join(SAFETY_FILES)}")
+    return word
+
+
+def check_safety(args):
+    if len(args) != 2:
+        raise Refused(f"safety-file-install takes two words: a safety file ({', '.join(SAFETY_FILES)}) and a commit of "
+                      f"the devops repository, or {SAFETY_BACK}")
+    if args[1] != SAFETY_BACK and not SHA1.fullmatch(args[1]):
+        raise Refused(f"safety-file-install takes one commit of the devops repository, as 40 hex digits, or "
+                      f"{SAFETY_BACK}: it takes no path and no file")
+    return [check_safety_word(args[0]), args[1]]
+
+
+def safety_held(word):
+    """(the bytes, the lstat) of a safety file as it stands here. It stands only as a regular file of root's user and
+    group with one name on the disk, and only root can write it or any folder above it; Refused for anything else."""
+    path, what = SAFETY_FILES[word], "nothing was read or installed"
+    held, folder = roots_alone(path, stat.S_ISREG, what), path
+    while folder != "/":
+        folder = os.path.dirname(folder)
+        roots_alone(folder, stat.S_ISDIR, what)
+    if held.st_gid != os.getegid() or held.st_nlink != 1:
+        raise Refused(f"{path} is not root:root with one name on the disk, so {what}")
+    try:
+        with open(P(path), "rb") as f:
+            data = f.read(SAFETY_MAX + 1)
+    except OSError:
+        raise Refused(f"{path} cannot be read here, so {what}") from None
+    if len(data) > SAFETY_MAX:
+        raise Refused(f"{path} is over {SAFETY_MAX} bytes, so {what}")
+    return data, held
+
+
+def safety_kept(word):
+    """What the last install of this safety file left for `back`: {old: the bytes that it replaced, new: the sha256 of
+    the file that it put there}, or None. It is in STATE, which root alone reads and no form writes."""
+    try:
+        kept = json.loads(read(f"{STATE}/safety-{word}.json", "null"))
+        return {"old": base64.b64decode(kept["old"], validate=True), "new": str(kept["new"])} if kept else None
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def safety_put(word, data, held):
+    """The new bytes in a safety file's place, with the owner and group that the file has, and of its mode the ordinary
+    permissions alone (0o777): no set-user-id, set-group-id or sticky bit."""
+    with look_writes():
+        put_file(SAFETY_FILES[word], data, held.st_uid, held.st_gid, stat.S_IMODE(held.st_mode) & 0o777)
+
+
+@form("safety-file", write=False, help="a safety file as it stands, for the door's own comparison (the door asks it)")
+def do_safety_file(req, data):
+    word = req["args"][0]
+    held, _ = safety_held(word)
+    return json.dumps({"path": SAFETY_FILES[word], "sha256": hashlib.sha256(held).hexdigest(),
+                       "bytes": base64.b64encode(held).decode()})
+
+
+# No window: the host's checks read these files anew each time, so an install restarts nothing.
+@form("safety-file-install",
+      help=f"one safety file ({', '.join(SAFETY_FILES)}) from a signed commit on the main branch of the devops "
+           f"repository: <file> <commit> (the door reads the bytes itself; an install that allows more or watches "
+           f"less waits for the owner's yes), or <file> {SAFETY_BACK} for the file that the last install here replaced "
+           f"(no yes, also when that file allows more)")
+def do_safety_install(req, data):
+    """One of the fixed files of SAFETY_FILES, in the place of the file that is there. The request names no path, and
+    this code writes no other. The host cannot read GitHub: that the bytes are this host's own file of a signed commit
+    on the repository's main branch, and that they allow no more than the file here or have the owner's yes, is the
+    door's word (door_targets.decide_safety). The door compared one file, whose sha256 is the request's `was`: another
+    one here by now takes nothing. What is replaced is kept, once, and `back` puts exactly that in its place again
+    with no commit, while the file here is still the one that this form put there; after it nothing is kept."""
+    word, commit = req["args"]
+    path = SAFETY_FILES[word]
+    if mode() != "fix":
+        raise Refused(f"this host is rule-only: no {path} is installed here through the door")
+    old, held = safety_held(word)
+    was, kept = hashlib.sha256(old).hexdigest(), safety_kept(word)
+    if commit == SAFETY_BACK:
+        if data:
+            raise Refused(f"{SAFETY_BACK} takes no content: this host kept the file that the last install replaced")
+        if kept is None or kept["new"] != was:
+            raise Refused(f"nothing to put back: {path} (sha256 {was}) is not a file that safety-file-install put here "
+                          f"with the file before it kept")
+        try:
+            safety_put(word, kept["old"], held)
+        except OSError as e:
+            raise Failed(f"{path} was not put back ({e}): it is as it was") from None
+        with contextlib.suppress(OSError):
+            os.remove(P(f"{STATE}/safety-{word}.json"))     # one step back, and no step forward again with no yes
+        return f"{path} is the file before the last install again (sha256 {hashlib.sha256(kept['old']).hexdigest()})"
+    if not data or len(data) > SAFETY_MAX:
+        raise Refused(f"safety-file-install takes the file's bytes on stdin (the door's), {SAFETY_MAX} at most")
+    digest = str(req.get("sha256") or "")
+    if not SHA256.fullmatch(digest) or hashlib.sha256(data).hexdigest() != digest:
+        raise Refused("the bytes do not have the request's sha256")
+    if req.get("was") != was:
+        raise Refused(f"{path} is not the file that the door compared (its sha256 is {was} now): nothing was "
+                      f"installed; send the call again")
+    if digest == was:           # and the file before it stays kept
+        return f"{path} holds the bytes of commit {commit} already (sha256 {digest}): nothing was written"
+    try:
+        write_state(f"safety-{word}.json", json.dumps({"old": base64.b64encode(old).decode(), "new": digest}))
+        safety_put(word, data, held)
+    except OSError as e:
+        with contextlib.suppress(OSError):      # the file is as it was, and so is what `back` puts in its place
+            if kept is None:
+                os.remove(P(f"{STATE}/safety-{word}.json"))
+            else:
+                write_state(f"safety-{word}.json",
+                            json.dumps({"old": base64.b64encode(kept["old"]).decode(), "new": kept["new"]}))
+        raise Failed(f"{path} was not installed ({e}): it is as it was") from None
+    return (f"{path} installed from commit {commit} ({len(data)} bytes, sha256 {digest}); the file before it (sha256 "
+            f"{was}) is kept, and `safety-file-install {word} {SAFETY_BACK}` puts it in its place again")
+
+
 # ---- release: a new version of this file, from a signed release only
 
 @form("self-update", help="a new ops-root from a signed release, never an older one (the door sends it)")
@@ -9190,7 +9320,7 @@ def call(req, data=None):
                       f"{FLEET_REFUSED[op]} here")
     if data is not None and op not in ("file", "self-update", "pro-attach", "runner-register", "place", "unit-new",
                                        "review-poster-key", "env-new", "env-add", "runner-new", "vhost-new", "script",
-                                       "run", "look", "backup-script-install"):
+                                       "run", "look", "backup-script-install", "safety-file-install"):
         raise Refused(f"{op} takes nothing on stdin")
     if not f["write"]:
         return f["run"](req, data)
@@ -9508,7 +9638,7 @@ def main(argv):
                 import syslog
                 syslog.syslog(syslog.LOG_ERR, f"fleet SSH hardening timer: {type(error).__name__}: {error}")
         data = None if sys.stdin is None or sys.stdin.isatty() else sys.stdin.buffer.read(FILE_MAX * 2 + 1) or None
-        print(call(req, data)[-(LOOK_OUT if req.get("op") == "look" else OUT_MAX):])
+        print(call(req, data)[-(LOOK_OUT if req.get("op") in ("look", "safety-file") else OUT_MAX):])
         return 0
     except Refused as e:
         print(f"refused: {e}"[:2000])

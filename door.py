@@ -2515,9 +2515,10 @@ class Door:
                 lock.release()
 
     def backup_head(self, access, d):
-        """backup-script-install, right before its bytes go to the host: the branch still has the head that the
-        decision read (door_targets.decide_backup). A call that waited for its host behind another one, while the
-        branch took a newer script or pin, sends nothing: the caller's next call is decided on the new head."""
+        """backup-script-install and safety-file-install, right before the bytes go to the host: the branch still has
+        the head that the decision read (door_targets.devops_source). A call that waited for its host behind another
+        one, while the branch took a newer file or pin, sends nothing: the caller's next call is decided on the new
+        head."""
         repo, head = d.value[2:4]
         branch = door_targets.BACKUP_BRANCH
         try:
@@ -2527,6 +2528,31 @@ class Door:
         if now_head != head:
             raise Refused(f"{branch} of {repo} moved while this call waited ({head[:12]} to {now_head[:12]}): nothing "
                           f"went to {d.host}; send the call again")
+
+    def host_said(self, host, op, out):
+        "Why ops-root refused a form (status 3), in the words for the caller."
+        said = out.strip().removeprefix("refused: ")
+        if said.startswith(f"{op!r} is no form of a host"):    # the door has not updated the host yet
+            said = (f"{host} runs an ops-root older than the door's, which has no form {op}: the door "
+                    f"brings each host the ops-root of its release (update_hosts), so send the same call "
+                    f"again in a few minutes")
+        return said
+
+    def safety_file(self, access, host, word):
+        """The bytes of a host's safety file as it stands there now (door_targets.decide_safety), or why the host gives
+        none, as text: no such file there, or one that root does not hold alone. Stop when the host gives no answer."""
+        op = "safety-file"
+        status, out = self.ssh(access["hosts"][host], {"v": 1, "op": op, "args": [word]}, None)
+        if status == 3:
+            return self.host_said(host, op, out)
+        try:
+            got = json.loads(out) if status == 0 else {}
+            data, path = base64.b64decode(got["bytes"], validate=True), door_targets.OPS_ROOT.SAFETY_FILES[word]
+            if (got["path"], got["sha256"]) == (path, hashlib.sha256(data).hexdigest()):
+                return data
+        except (ValueError, TypeError, KeyError):
+            pass
+        raise door_providers.Stop(f"{host} did not answer what its {word} file is now")
 
     def held(self, table, key):
         with self.lock:
@@ -2542,7 +2568,9 @@ class Door:
             if d.call is not None:      # billing-ops: the app of the owner's entry, never the caller's words
                 req["call"] = d.call
             stdin = content if op in door_targets.HOST_CONTENT else None
-            if d.value and d.value[0] == "bytes":       # backup-script-install: what the decision itself read
+            if d.was is not None:       # safety-file-install: the host's file that the decision compared
+                req["was"] = d.was
+            if d.value and d.value[0] == "bytes":       # what the decision itself read (the forms of devops_source)
                 stdin = d.value[1]
             if stdin is not None:       # ops-root installs only the bytes that have the request's sha256
                 req["sha256"] = hashlib.sha256(stdin).hexdigest()
@@ -2550,17 +2578,12 @@ class Door:
                 stdin = self.runner_input(access, d.value) if d.value[0] == "runner" else self.setting(access, d.value)
             if d.value and d.value[0] == "bytes":       # under the host's lock, after the wait for it (run)
                 self.backup_head(access, d)
-                if d.kind == "approved":
+                if d.kind == "approved" and op == door_targets.BACKUP_FORM:     # a safety file has no such note
                     with backup_note_first("nothing was installed"):
                         self.end_backup_yes(d.value[2], d.value[4])
             status, out = self.ssh(access["hosts"][d.host], req, stdin)
             if status == 3:             # ops-root refused it before it ran, and before a script armed the timer
-                said = out.strip().removeprefix("refused: ")
-                if said.startswith(f"{op!r} is no form of a host"):    # the door has not updated the host yet
-                    said = (f"{d.host} runs an ops-root older than the door's, which has no form {op}: the door "
-                            f"brings each host the ops-root of its release (update_hosts), so send the same call "
-                            f"again in a few minutes")
-                raise Refused(said)
+                raise Refused(self.host_said(d.host, op, out))
             if op in door_targets.TIMED_FORMS:
                 out = out.rstrip("\n") + "\n" + self.timer_off(access["hosts"][d.host], d.host) + "\n"
             if status != 0:
@@ -2763,7 +2786,9 @@ class Door:
                  # hub, door or fleet for a host whose root opens keys of the whole fleet (own_server), else None
                  "own_server": lambda h: own_server(own_servers(access), h),
                  "made_repo": lambda name: self.repo_record("made", name),
-                 # backup-script-install (door_targets.decide_backup): a commit of the caller's devops repository
+                 # backup-script-install and safety-file-install (door_targets.devops_source): a commit of the
+                 # caller's devops repository, and the host's own file, which a new one is compared with
+                 "safety_file": lambda host, word: self.safety_file(access, host, word),
                  "commit_facts": lambda name, sha, branch: GitHub(self, access, name).commit_facts(sha, branch),
                  "file_at": lambda name, path, at: GitHub(self, access, name).file_at_head(path, at, sure=True),
                  "tree_at": lambda name, at: GitHub(self, access, name).head_entries(at),    # the whole tree, or Stop
@@ -2997,7 +3022,8 @@ class Door:
     def ssh_call(self, host, req, stdin):
         """One request through a host's second sshd, as ops-agent with the door's key, pinned to its host key. The
         door reads HOST_OUT_MAX of the answer at most, and a host's help, which answers at once, gets HELP_WAIT: the
-        host sweep asks it of each host in turn, and one host that hangs must not hold the others for an hour."""
+        host sweep asks it of each host in turn, and one host that hangs must not hold the others for an hour. So
+        does its safety-file, which a decision waits for."""
         known = os.path.join(P(STATE), f"known_hosts-{host['address']}-{host.get('port', SSHD_PORT)}")
         line = f"[{host['address']}]:{host.get('port', SSHD_PORT)} {host['host_key']}\n"
         os.makedirs(os.path.dirname(known), mode=0o700, exist_ok=True)
@@ -3007,7 +3033,7 @@ class Door:
                 "-o", "BatchMode=yes", "-o", f"UserKnownHostsFile={known}", "-o", "StrictHostKeyChecking=yes",
                 "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", f"ops-agent@{host['address']}",
                 base64.b64encode(json.dumps(req).encode()).decode()]
-        wait = {"help": HELP_WAIT, "operator-user": PEER_READ_WAIT}.get(req.get("op"), 3600)
+        wait = {"help": HELP_WAIT, "safety-file": HELP_WAIT, "operator-user": PEER_READ_WAIT}.get(req.get("op"), 3600)
         return run_program(argv, stdin, {}, timeout=wait, limit=HOST_OUT_MAX)
 
     # ---- the hub's two rights
@@ -3872,11 +3898,11 @@ class GitHub:
         return sha
 
     def commit_facts(self, sha, branch):
-        """What backup-script-install asks of one commit (door_targets.decide_backup): {verified: GitHub verified its
-        signature, reason: GitHub's word for that, on_main: it is the head of this branch or a commit before
-        it, head: that head}, or None for a hash that GitHub does not know here. GitHub answers for a commit of any
-        fork by its hash, so on_main is the comparison's own word: the head is ahead of or at the commit, and the
-        commit is their merge base. Each other answer is Stop."""
+        """What backup-script-install and safety-file-install ask of one commit (door_targets.devops_source):
+        {verified: GitHub verified its signature, reason: GitHub's word for that, on_main: it is the head of this
+        branch or a commit before it, head: that head}, or None for a hash that GitHub does not know here. GitHub
+        answers for a commit of any fork by its hash, so on_main is the comparison's own word: the head is ahead of or
+        at the commit, and the commit is their merge base. Each other answer is Stop."""
         status, got = self.call("GET", f"/repos/{self.repo}/commits/{urllib.parse.quote(sha, safe='')}")
         if status in (404, 422):
             return None

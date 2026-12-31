@@ -401,10 +401,16 @@ class Door(test_door.DoorCase):
         self.refused(f"and web-1's pin there is {sha(NEW)}")
 
     def test_a_commit_of_before_brings_no_older_script_back(self):
-        self.file("hosts/web-1/access-drift/trust-anchors.tsv", pins(sha(OLD)), HEAD)      # main moved on
-        self.refused("pins another /usr/local/sbin/devops-backup for web-1 than " + COMMIT)
-        del self.answers[("GET", f"{API}/contents/hosts/web-1/access-drift/trust-anchors.tsv?ref={HEAD}")]
-        self.refused("never an older one")
+        path = "hosts/web-1/access-drift/trust-anchors.tsv"
+        why = (f"the door could not confirm that {path} at the head of main of one-org/ops pins the same "
+               f"/usr/local/sbin/devops-backup for web-1 as {COMMIT} does (another pin is there, or none that the door "
+               f"can read): never an older one")
+        self.file(path, pins(sha(OLD)), HEAD)                                               # main moved on
+        self.assertEqual(self.refused(why)["why"], why)
+        self.file(path, pins(sha(NEW), "/usr/local/sbin/other-backup"), HEAD)               # a list with no such line
+        self.assertEqual(self.refused(why)["why"], why)
+        del self.answers[("GET", f"{API}/contents/{path}?ref={HEAD}")]                      # and no list at all
+        self.assertEqual(self.refused(why)["why"], why)
 
     def test_a_host_that_the_repository_does_not_name_is_refused(self):
         self.refused(f"one-org/ops names no host db-1 at {COMMIT}", host="db-1")       # no folder of it there
@@ -810,32 +816,42 @@ class Door(test_door.DoorCase):
         Fix on the host have different devops repositories, when the caller's own entry names the form's repository
         twice, or when any agent's entry lists it as another kind than devops or app, in whatever case of its name."""
         fix = {"web-1": "fix"}
+        two = ("the door would read the backup script of web-1 for ops-one from one-org/ops, and its file also lists "
+               "other devops repositories for agents that hold Fix on web-1 (%s): the backup script of web-1 has one "
+               "source, so nothing is installed until the owner's file names one")
+        kind = ("the door's file lists one-org/ops as another kind than devops or app in an agent's entry, in whatever "
+                "case of its name: nothing is installed until the owner's file lists it as one of these only")
         for name, access, why in (
                 ("two callers with different sources",
                  self.listed(ops_three={"servers": fix, "repos": {"one-org/ops2": {"kind": "devops"}}}),
-                 "different devops repositories"),
+                 two % "one-org/ops2"),
+                ("two other sources, and the caller's own as app",
+                 self.listed(ops_one={"repos": {REPO: {"kind": "app"}}},
+                             ops_three={"servers": fix, "repos": {"one-org/ops3": {"kind": "devops"},
+                                                                  "One-Org/ops2": {"kind": "devops"}}}),
+                 two % "one-org/ops2, one-org/ops3"),
                 ("a caller with two sources of its own",
                  self.listed(ops_three={"servers": fix, "repos": {REPO: {"kind": "devops"},
                                                                  "one-org/ops2": {"kind": "devops"}}}),
-                 "different devops repositories"),
+                 two % "one-org/ops2"),
                 ("another devops repository in the caller's own entry, beside this one as app",
                  self.listed(ops_one={"repos": {REPO: {"kind": "app"}, "one-org/ops2": {"kind": "devops"}}}),
-                 "different devops repositories (one-org/ops, one-org/ops2)"),
+                 two % "one-org/ops2"),
                 ("two names of it in the caller's own entry",
                  self.listed(ops_one={"repos": {REPO: {"kind": "devops"}, "One-Org/OPS": {"kind": "app"}}}),
-                 "under one name"),
+                 "ops-one does not hold the one repository of the backup script, under one name, in the door's file, so "
+                 "the door reads no backup script for it"),
                 ("gitops in another agent's entry, beside the caller's app",
                  self.listed(ops_one={"repos": {REPO: {"kind": "app"}}},
                              ops_three={"repos": {REPO: {"kind": "gitops", "sync": "sync-app.yml"}}}),
-                 "as another kind"),
+                 kind),
                 ("gitops under another case, in another agent's entry",
                  self.listed(ops_three={"repos": {"ONE-ORG/ops": {"kind": "gitops", "sync": "sync-app.yml"}}}),
-                 "as another kind")):
+                 kind)):
             with self.subTest(name):
                 seen, stubs = self.facts()
                 d = door_targets.decide(access, "ops-one", "web-1", OP, [COMMIT], lookups=stubs)
-                self.assertEqual((d.kind, seen), ("refused", []), d)
-                self.assertIn(why, d.why)
+                self.assertEqual((d.kind, seen, d.why), ("refused", [], why))
         # the other direction: one source under one kind, whoever else holds the host or another host
         for name, access in (
                 ("a second caller of the same source", self.listed(ops_three={"servers": fix,

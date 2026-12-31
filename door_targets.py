@@ -34,6 +34,7 @@ import fnmatch
 import hashlib
 import importlib.machinery
 import importlib.util
+import ipaddress
 import json
 import os
 import posixpath
@@ -71,7 +72,7 @@ VENDOR_REPOS = ("founderizer/founderizer", "founderizer/founderizer-apps", "migu
 # (hub.door_full_waiting), so they are one constant.
 NO_BOX = "is a root script with no box"
 # Host forms that only the door sends, with a value of its own on stdin: never an agent's call.
-DOOR_ONLY = {"self-update", "place", "pro-attach", "runner-register"}
+DOOR_ONLY = {"self-update", "place", "pro-attach", "runner-register", "safety-file"}
 # Host forms whose content goes to the host on stdin, with its sha256, and the forms whose value the door itself sends
 # there (new-projects plan N4): never the caller's.
 HOST_CONTENT = ("file", "unit-new", "vhost-new", "script", "run", "look")
@@ -202,6 +203,8 @@ class Decision:
         self.hash_content = more.get("hash_content")
         # what the door sends as the request's call: the app of billing-ops, from the owner's access file (`calls`)
         self.call = more.get("call")
+        # the sha256 of the file on the host that this decision compared: the host replaces that one alone
+        self.was = more.get("was")
         # what the caller hears after the call hash that waits for the owner's yes, beside the words of the card
         self.note = more.get("note") or ""
 
@@ -590,6 +593,8 @@ def decide_host(access, agent, me, host, op, args, never, content=None, lookups=
         value = decide_backup(access, agent, me, host, h, checked[0], content, lookups or {}, common)
         if isinstance(value, Decision):
             return value
+    elif op == SAFETY_FORM:         # so here, and it decides alone: by the file on the host, which it compares
+        return decide_safety(access, agent, me, host, h, checked, content, lookups or {}, common)
     elif op in HOST_CONTENT and not content:
         return refused(f"{op} takes its bytes as the call's content", **common)
     f = OPS_ROOT.FORMS[op]
@@ -623,10 +628,11 @@ def decide_host(access, agent, me, host, op, args, never, content=None, lookups=
 BACKUP_FORM = "backup-script-install"
 BACKUP_SOURCE = "scripts/backup/devops-backup.sh"
 BACKUP_PINS = "hosts/{host}/access-drift/trust-anchors.tsv"
-# The one branch of this form, by name: not what GitHub calls the repository's default branch now, which a person
-# with admin of the repository moves, and which the door keeps for an hour (GitHub.branch).
+# The one branch of this form and of safety-file-install (devops_source), by name: not what GitHub calls the
+# repository's default branch now, which a person with admin of the repository moves, and which the door keeps for an
+# hour (GitHub.branch).
 BACKUP_BRANCH = "main"
-# The one repository of this form, by the SHA-256 of its owner/repo in lower case, as WORKFLOW_FORM_REPOS names its
+# The one repository of both forms, by the SHA-256 of its owner/repo in lower case, as WORKFLOW_FORM_REPOS names its
 # own. The Mac app writes each commit target of an agent as kind app, a devops one too (DoorAccess.operatorGitHub), so
 # the kind of an entry does not tell this repository from another one that the caller holds: this list does (B-668).
 BACKUP_REPOS = frozenset({"2c7a302c21dd3f92af5650a5dca05db885c9a5c19caf5cd22b5c2a03d69a146e"})
@@ -783,6 +789,56 @@ def backup_second_pin(repo, host, digest, ats, lookups):
     return None
 
 
+def devops_source(access, agent, me, host, h, commit, content, lookups, common, form, what):
+    """(the devops repository, the head of its main branch) that a form of this host installs from, or the refusal: the
+    checks of backup-script-install (decide_backup says why each is there) and of safety-file-install, one code for
+    both. what: the thing that the form installs, in the words of a refusal."""
+    if content:
+        return refused(f"{form} takes no content: the door reads the {what.split()[-1]} itself, at the commit",
+                       **common)
+    if h.get("mode") != "fix":
+        return rule_only_refusal(access, host, h, lookups, f"no {what} is installed there through the door", **common)
+    if me.get("business") != h.get("business"):
+        return refused(f"{host} is a server of another business than {agent}'s: no {what} there", **common)
+    repos = [name for name, entry in (me.get("repos") or {}).items()
+             if isinstance(entry, dict) and entry.get("kind") in BACKUP_KINDS and backup_repo(name)]
+    never = {r.lower() for r in (access.get("never") or {}).get("repos") or []}
+    if len(repos) != 1 or not REPO.fullmatch(repos[0]) or vendor(repos[0]) or repos[0].lower() in never:
+        return refused(f"{agent} does not hold the one repository of the {what}, under one name, in the door's "
+                       f"file, so the door reads no {what} for it", **common)
+    repo = repos[0]
+    # One source for the host (T-13943): GitHub reads a name in any case, and the access file's keys are exact text, so
+    # the same repository can stand in it twice.
+    listed = [(name.casefold(), entry.get("kind"), (a.get("servers") or {}).get(host) == "fix")
+              for a in (access.get("agents") or {}).values() if isinstance(a, dict)
+              for name, entry in (a.get("repos") or {}).items() if isinstance(entry, dict)]
+    others = sorted({name for name, kind, holds in listed if kind == "devops" and holds} - {repo.casefold()})
+    if others:                  # the caller's own entry can list one too, beside the repository of this form
+        return refused(f"the door would read the {what} of {host} for {agent} from {repo}, and its file also lists "
+                       f"other devops repositories for agents that hold Fix on {host} ({', '.join(others)}): the {what} "
+                       f"of {host} has one source, so nothing is installed until the owner's file names one", **common)
+    if any(name == repo.casefold() and kind not in BACKUP_KINDS for name, kind, _holds in listed):
+        return refused(f"the door's file lists {repo} as another kind than devops or app in an agent's entry, in "
+                       f"whatever case of its name: nothing is installed until the owner's file lists it as one of "
+                       f"these only", **common)
+    facts, file_at = lookups.get("commit_facts"), lookups.get("file_at")
+    if not facts or not file_at or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", host) or ".." in host:
+        return refused(f"the door reads no {what} of {repo} for {host}", **common)
+    same = sorted(name for name in access.get("hosts") or {} if backup_host(name) == backup_host(host))
+    if len(same) > 1:           # a file there cannot say what two servers hold (BACKUP_SHORT)
+        return refused(f"{' and '.join(same)} of the door's file have one folder in {repo}, "
+                       f"hosts/{backup_host(host)}/: its files are one server's only, so nothing is installed", **common)
+    got = facts(repo, commit, BACKUP_BRANCH)
+    if not isinstance(got, dict):
+        return refused(f"{commit} is no commit of {repo}", **common)
+    if got.get("verified") is not True:
+        return refused(f"{commit} of {repo} has no signature that GitHub verified ({got.get('reason')}): the {what} "
+                       f"comes only from a signed commit", **common)
+    if got.get("on_main") is not True:
+        return refused(f"{commit} is not on {BACKUP_BRANCH} of {repo}: the {what} comes only from there", **common)
+    return repo, str(got.get("head"))
+
+
 def backup_yes_path(path):
     "Whether the door keeps the owner's yes to this file of a commit (door.Door.keep_backup_yes): the script or a list."
     return path == BACKUP_SOURCE or BACKUP_PIN_FILE.fullmatch(path) is not None
@@ -820,51 +876,10 @@ def decide_backup(access, agent, me, host, h, commit, content, lookups, common):
     repository is no host of this form, and neither is one whose folder there pins the script in a second file, or
     cannot be read, at the commit or at the head (backup_second_pin). Two servers of the door's file whose folder there
     has one name get nothing, neither of them: one list cannot say what both hold (BACKUP_SHORT)."""
-    if content:
-        return refused(f"{BACKUP_FORM} takes no content: the door reads the script itself, at the commit", **common)
-    if h.get("mode") != "fix":
-        return rule_only_refusal(access, host, h, lookups, "no backup script is installed there through the door",
-                                 **common)
-    if me.get("business") != h.get("business"):
-        return refused(f"{host} is a server of another business than {agent}'s: no backup script there", **common)
-    repos = [name for name, entry in (me.get("repos") or {}).items()
-             if isinstance(entry, dict) and entry.get("kind") in BACKUP_KINDS and backup_repo(name)]
-    never = {r.lower() for r in (access.get("never") or {}).get("repos") or []}
-    if len(repos) != 1 or not REPO.fullmatch(repos[0]) or vendor(repos[0]) or repos[0].lower() in never:
-        return refused(f"{agent} does not hold the one repository of the backup script, under one name, in the door's "
-                       f"file, so the door reads no backup script for it", **common)
-    repo = repos[0]
-    # One source for the host (T-13943): GitHub reads a name in any case, and the access file's keys are exact text, so
-    # the same repository can stand in it twice.
-    listed = [(name.casefold(), entry.get("kind"), (a.get("servers") or {}).get(host) == "fix")
-              for a in (access.get("agents") or {}).values() if isinstance(a, dict)
-              for name, entry in (a.get("repos") or {}).items() if isinstance(entry, dict)]
-    sources = sorted({name for name, kind, holds in listed if kind == "devops" and holds} | {repo.casefold()})
-    if len(sources) > 1:
-        return refused(f"the door's file gives the agents that hold Fix on {host} different devops repositories "
-                       f"({', '.join(sources)}): the backup script of {host} has one source, so nothing is installed "
-                       f"until the owner's file names one", **common)
-    if any(name == repo.casefold() and kind not in BACKUP_KINDS for name, kind, _holds in listed):
-        return refused(f"the door's file lists {repo} as another kind than devops or app in an agent's entry, in "
-                       f"whatever case of its name: nothing is installed until the owner's file lists it as one of "
-                       f"these only", **common)
-    facts, file_at = lookups.get("commit_facts"), lookups.get("file_at")
-    if not facts or not file_at or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", host) or ".." in host:
-        return refused(f"the door reads no backup script of {repo} for {host}", **common)
-    same = sorted(name for name in access.get("hosts") or {} if backup_host(name) == backup_host(host))
-    if len(same) > 1:           # one list cannot say what two servers hold (BACKUP_SHORT)
-        return refused(f"{' and '.join(same)} of the door's file have one folder in {repo}, "
-                       f"hosts/{backup_host(host)}/: its list pins the backup script of one server only, so nothing "
-                       f"is installed", **common)
-    got = facts(repo, commit, BACKUP_BRANCH)
-    if not isinstance(got, dict):
-        return refused(f"{commit} is no commit of {repo}", **common)
-    if got.get("verified") is not True:
-        return refused(f"{commit} of {repo} has no signature that GitHub verified ({got.get('reason')}): the backup "
-                       f"script comes only from a signed commit", **common)
-    if got.get("on_main") is not True:
-        return refused(f"{commit} is not on {BACKUP_BRANCH} of {repo}: the backup script comes only from there",
-                       **common)
+    source = devops_source(access, agent, me, host, h, commit, content, lookups, common, BACKUP_FORM, "backup script")
+    if isinstance(source, Decision):
+        return source
+    (repo, head), file_at = source, lookups["file_at"]
     data, pins = file_at(repo, BACKUP_SOURCE, commit), BACKUP_PINS.format(host=backup_host(host))
     if not isinstance(data, bytes) or not data or len(data) > OPS_ROOT.FILE_MAX:
         return refused(f"{repo} has no file {BACKUP_SOURCE} at {commit} that the door can send", **common)
@@ -876,11 +891,11 @@ def decide_backup(access, agent, me, host, h, commit, content, lookups, common):
     if pin != digest:
         return refused(f"{BACKUP_SOURCE} at {commit} has the sha256 {digest}, and {host}'s pin there is {pin}: "
                        f"nothing is installed", **common)
-    head = str(got.get("head"))
     now_listed = file_at(repo, pins, head)
     if backup_pin(now_listed) != digest:
-        return refused(f"the head of {BACKUP_BRANCH} of {repo} pins another {OPS_ROOT.BACKUP_SCRIPT} for {host} than "
-                       f"{commit} does: never an older one", **common)
+        return refused(f"the door could not confirm that {pins} at the head of {BACKUP_BRANCH} of {repo} pins the same "
+                       f"{OPS_ROOT.BACKUP_SCRIPT} for {host} as {commit} does (another pin is there, or none that the "
+                       f"door can read): never an older one", **common)
     second = backup_second_pin(repo, host, digest, (commit, head), lookups)
     if second:
         return refused(second, **common)
@@ -901,6 +916,179 @@ def decide_backup(access, agent, me, host, h, commit, content, lookups, common):
                          f"than one server, "
                          f"send the script and their lists as one commit through the door instead: one yes to that "
                          f"commit covers each of them.", **common)
+
+
+# The safety files of a host (ops-root, SAFETY_FILES): what its own checks stay silent about. Each is a file of the
+# host's folder in the one devops repository (BACKUP_REPOS), and the path here is made from the whole name of the call's
+# host alone, so no call brings another host's file (devops_source refuses a name that is another server's folder there,
+# BACKUP_SHORT). A host of this form is one that has the file on its disk already and in its folder of the repository:
+# no list names a host. The rule (T-18938): the install of a file that allows more, or watches less, than the one on the
+# host waits for the owner's yes, and every other install passes. What decides is the file on the host now, not the
+# commit before: what changes there is what the yes is about. An install that puts a file which this code cannot sort,
+# or replaces one, needs the yes too. `back` needs none, also when the file that it puts back allows more: it goes one
+# step, to the file that the last install replaced (ops-root, do_safety_install).
+SAFETY_FORM = "safety-file-install"
+SAFETY_SOURCES = {"egress-known": "hosts/{host}/fleet-tripwire/egress-known.txt",
+                  "exposure-policy": "hosts/{host}/monitoring/fleet-public-exposure.tsv"}
+SAFETY_PORTS = (22, 80, 443, 2222, 5432, 9090)      # what the exposure check tries on each address of the policy
+SAFETY_NO_PORTS = (22, 2222)        # SSH: a policy that allows one is refused whole by the exposure check
+SAFETY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")     # a host's name: the check's metrics take it as it is
+SAFETY_ADDRESSES = 100              # addresses of a policy: the check has two minutes, and each takes it about a second
+SAFETY_SAID = 3000                  # characters of the change that the caller reads for the owner's card (CARD_WORDS)
+
+
+class Unsorted(Exception):
+    "A safety file that this code cannot read as the host's check reads it: to install or replace it needs the yes."
+
+
+def safety_text(data):
+    "A safety file's text with its lines as the host's checks read them (Python's own reading of a text file)."
+    try:
+        return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError:
+        raise Unsorted("it is not UTF-8 text") from None
+
+
+def known_lines(data):
+    """{(user, destination, port)} of a known-address list, as the outbound check reads it: each line with two pipes
+    that does not start with # in its first column. That check passes over any other line in silence; here it is
+    Unsorted."""
+    found = set()
+    for number, line in enumerate(safety_text(data).split("\n"), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        if line.count("|") != 2:
+            raise Unsorted(f"line {number} is not one user, one destination and one port")
+        found.add(tuple(line.strip().split("|")))
+    return found
+
+
+def policy_rows(data):
+    """{host: ((IPv4, IPv6 or None), its allowed ports)} of a port policy, as the exposure check reads it: four columns
+    with tabs between them. That check refuses a file with one bad line whole, and then checks nothing: Unsorted."""
+    found = {}
+    for number, line in enumerate(safety_text(data).split("\n"), 1):
+        columns = [column.strip() for column in line.strip().split("\t")]
+        if columns[0] in ("", "host") or columns[0].startswith("#"):
+            continue
+        try:
+            name, four, six, ports = columns
+            addresses = (ipaddress.IPv4Address(four), None if six == "-" else ipaddress.IPv6Address(six))
+            ports = [] if ports == "-" else [port.strip() for port in ports.split(",")]
+            if not all(port.isdigit() for port in ports):       # int() alone also takes +443 and 4_43
+                raise ValueError
+            allowed = {int(port) for port in ports}
+        except ValueError:          # another number of columns too
+            raise Unsorted(f"line {number} is not a host, its two addresses and its ports") from None
+        if not SAFETY_NAME.fullmatch(name) or name in found:
+            raise Unsorted(f"line {number} has a host name that the check cannot take, or that is there twice")
+        if not allowed <= set(SAFETY_PORTS) - set(SAFETY_NO_PORTS):
+            raise Unsorted(f"line {number} allows a port that the check does not take")
+        found[name] = addresses, allowed
+    if not found:
+        raise Unsorted("it names no host")
+    if sum(1 + (six is not None) for (_four, six), _allowed in found.values()) > SAFETY_ADDRESSES:
+        raise Unsorted(f"it has more than {SAFETY_ADDRESSES} addresses, which the check may not end in its time")
+    return found
+
+
+def known_more(had, has):
+    "What a known-address list keeps silent that the one before it did not, a line for each."
+    return [f"new: {user} to {place} on {port}" for user, place, port in sorted(has - had)]
+
+
+def policy_more(had, has):
+    """What a port policy allows that the one before it did not, and what it checks no more, a line for each. A host
+    with any other address is one of these: the check leaves out a host that has an address of its own machine."""
+    found = []
+    for name in sorted({**had, **has}):
+        if name not in has:
+            found.append(f"no longer checked: {name}")
+            continue
+        (old, before), (new, after) = had.get(name) or (has[name][0], set()), has[name]
+        if old != new:
+            found.append(f"other addresses: {name} from {', '.join(str(a or 'no IPv6') for a in old)} to "
+                         f"{', '.join(str(a or 'no IPv6') for a in new)}")
+        ports = ", ".join(str(port) for port in sorted(after - before))
+        if ports:
+            found.append(f"open to the internet with no alarm: {name}, port {ports}")
+    return found
+
+
+SAFETY_READ = {"egress-known": (known_lines, known_more), "exposure-policy": (policy_rows, policy_more)}
+
+
+def safety_change(word, old, new):
+    """(why, lines): why the change of a safety file is the owner's, or None when it allows nothing more and watches
+    nothing less, and the lines that say it. Of a file that this code cannot sort, each line that is new or gone."""
+    read, compare = SAFETY_READ[word]
+    try:
+        whose = "the file there now"
+        had = read(old)
+        whose = "the new file"
+        has = read(new)
+    except Unsorted as e:
+        # a file of any bytes: no difflib here, whose time can grow with the square of its lines
+        was, now = ({line: None for line in data.decode("utf-8", "backslashreplace").splitlines() if line.strip()}
+                    for data in (old, new))
+        return f"the door cannot sort {whose} ({e})", [f"- {line}" for line in was if line not in now] + \
+            [f"+ {line}" for line in now if line not in was] or ["the same lines in another order or number"]
+    lines = compare(had, has)
+    return "it allows more or watches less than the file there now" if lines else None, lines
+
+
+def decide_safety(access, agent, me, host, h, args, content, lookups, common):
+    """One call of safety-file-install: a rule call, or the owner's (kind full), with the bytes for the door to send.
+    `back` reads nothing here: the host has the one file that it may put back, and its sha256. Else the file is this
+    host's own, at a commit that devops_source takes, and the same at the head of the branch now, so that no commit of
+    before brings an older file back. It is compared with the file that the host has now, which the door reads from
+    the host for this call (lookups' safety_file; a reason in its place refuses). The owner's yes is to the call with
+    the sha256 of both files (hash_content), and the host replaces that file alone (was): when another one is there
+    by then, the call is a new one, which is compared again and asks again."""
+    word, commit = args
+    path, f = OPS_ROOT.SAFETY_FILES[word], OPS_ROOT.FORMS[SAFETY_FORM]
+    more = dict(common, form=SAFETY_FORM, args=args, window=f["window"], write=True)
+    if commit == OPS_ROOT.SAFETY_BACK:
+        if content:
+            return refused(f"{SAFETY_FORM} takes no content", **common)
+        if h.get("mode") != "fix":
+            return rule_only_refusal(access, host, h, lookups, "no safety file is installed there through the door",
+                                     **common)
+        if me.get("business") != h.get("business"):
+            return refused(f"{host} is a server of another business than {agent}'s: no safety file there", **common)
+        return Decision("rule", f"{path} as it was before the last install on {host}", **more)
+    source = devops_source(access, agent, me, host, h, commit, content, lookups, common, SAFETY_FORM, "safety file")
+    if isinstance(source, Decision):
+        return source
+    (repo, head), name, here = source, SAFETY_SOURCES[word].format(host=host), lookups.get("safety_file")
+    data = lookups["file_at"](repo, name, commit)
+    if not isinstance(data, bytes) or not data or len(data) > OPS_ROOT.SAFETY_MAX:
+        return refused(f"{repo} has no file {name} at {commit} that the door can send, so {host} is no host of "
+                       f"{SAFETY_FORM} {word}", **common)
+    if lookups["file_at"](repo, name, head) != data:
+        return refused(f"the door could not confirm that {name} at the head of {BACKUP_BRANCH} of {repo} is the file of "
+                       f"{commit} (another one is there, or none that the door can read): never an older one", **common)
+    old = here(host, word) if here else f"the door cannot read {path} of {host}"
+    if not isinstance(old, bytes):
+        return refused(f"{old}: nothing is installed", **common)
+    old_sha, new_sha = hashlib.sha256(old).hexdigest(), hashlib.sha256(data).hexdigest()
+    more.update(value=("bytes", data, repo, head), was=old_sha,
+                hash_content=f"\nfrom sha256 {old_sha} to sha256 {new_sha}\n".encode())
+    if old == data:
+        return Decision("rule", f"{path} of {host} is the file of {commit} already", **more)
+    why, lines = safety_change(word, old, data)
+    if why is None:
+        return Decision("rule", f"{path} of {host} allows nothing more and watches nothing less than before", **more)
+    said, room = [], SAFETY_SAID
+    for line in lines:
+        line = line.encode("unicode_escape").decode()
+        room -= len(line)
+        if room < 0:
+            said.append(f"and {len(lines) - len(said)} more, in {name} of {commit}")
+            break
+        said.append(line)
+    return Decision("full", f"{path} of {commit} on {host} is the owner's: {why}",
+                    note=" Say on the card, in plain words, what changes:\n" + "\n".join(said), **more)
 
 
 # ---------------------------------------------------------------- workflow files (new-projects plan N5)
