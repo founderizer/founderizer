@@ -369,7 +369,7 @@ messages, any line that they forge and their objects stay. That means:
   of an earlier release again and ends every process of git daemon, connections of before included. A unit that is
   somebody's own (a text that no release wrote, a drop-in file, a link) keeps its text, and so its git daemon reads
   the user's gitconfig: the hub's log says so at each start. The hub's writes are git's plumbing with no clone
-  (hash-object, mktree and commit-tree, then update-ref of the bare repository, or a push to an origin that is no
+  (hash-object and commit-tree, then update-ref of the bare repository, or a push to an origin that is no
   bare repository of this machine), and its undo of a cut write is a commit-tree of the tree before it: each one takes
   the tree and the parent that the hub gives it, reads git's own objects (no ref of `git replace`), and runs no hook.
   So an `ssh` Host alias, a port or a key of `~/.ssh/config`, a credential helper and an `http.proxy` of a

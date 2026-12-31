@@ -1512,7 +1512,7 @@ class ConfigRef(OwnerAPI):
     def test_the_origin_s_own_config_runs_no_program_at_the_hub_s_writes(self):
         """Door's readers of rounds 15 and 16 (SHOULD 1): the second layer compared only the tree, and a hook that keeps
         the tree (prepare-commit-msg or commit-msg adding a Fleet-Given line, a post-commit amend of the author) passed
-        it. Since R15 the write is git's plumbing in the bare origin (hash-object, mktree, commit-tree on the commit
+        it. Since R15 the write is git's plumbing in the bare origin (hash-object, commit-tree on the commit
         that it writes on, and update-ref), whose own config a session of the hub's OS user can write: with
         GIT_OWN_SETTINGS on each call no hook runs at all, the reference-transaction hook of the ref's move too. Reader
         2 of 3 December (MUST 1): the restore over another writer's commit and the set-forward over a set-back push to
@@ -1593,7 +1593,7 @@ class ConfigRef(OwnerAPI):
 
     def test_a_write_packs_the_bare_origin_with_no_program_of_its_config(self):
         """Both readers of 4cdac8cac (SHOULD 2): receive.autogc is off at the hub's pushes, and each write of the hub's
-        adds loose objects to the bare origin (hash-object, mktree and commit-tree): nothing packed it. A move of its
+        adds loose objects to the bare origin (hash-object and commit-tree): nothing packed it. A move of its
         ref packs it as a move of the checkout packs the checkout, with --git-dir, and with no program of its own
         config (hostile_origin)."""
         hub_git_has((2, 42), "gc.recentObjectsHook")

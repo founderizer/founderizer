@@ -935,13 +935,15 @@ class KitWrites(OwnerAPI):
         self.assertEqual(len(git("worktree", "list", "--porcelain", cwd=self.kit).split("\n\n")), 1)
         self.assertEqual(hub.commit_kit_file("profiles/manager.md", b"# Profile: v2\n", "again"), commit)
 
-    def test_the_bare_write_runs_five_git_processes_and_takes_little_more_than_their_starts(self):
+    def test_the_bare_write_runs_one_git_process_for_each_object_and_takes_little_more_than_their_starts(self):
         """The write of the bare repository itself (kit_tree_commit and kit_ref_move, inside commit_kit_file): git
-        cat-file, hash-object, mktree, commit-tree and update-ref, one process each for a write of one file, and no
-        clone and no work tree. Its time is the start of those five processes and 20 ms more: 5 times the middle start
-        of `git --version` here (kit_git's git and its environment: 12 ms on a Mac's /usr/bin/git, 2 ms on Linux), and
-        a clone of before was some 50 processes' worth. The best of 3 tries, each with its own measure of git's
-        start, so a busy machine fails no write that git's own start explains."""
+        cat-file, hash-object for the file and for each folder on its way, cat-file again, which reads them all back
+        (kit_whole), commit-tree and update-ref, one process each, and no clone and no work tree. Its time is the start
+        of those processes and 20 ms more: 8 times the middle start of `git --version` here (kit_git's git and its
+        environment: 12 ms on a Mac's /usr/bin/git, 2 ms on Linux), and a clone of before was some 50 processes' worth.
+        And the time of this disk for the about 15 files and folders that the write forces to it (sync_path, and git's
+        own): 15 times the middle time of one. The best of 3 tries, each with its own measures, so a busy machine fails
+        no write that git's own start or the disk explains."""
         program, env = hub.kit_git()
         ran, real_popen = [], subprocess.Popen
 
@@ -954,29 +956,33 @@ class KitWrites(OwnerAPI):
                                                       "skills/manager/old-job/SKILL.md": None}, "One write")
             hub.kit_ref_move(str(self.origin), hub.CONFIG_BRANCH, commit, rev)
         self.assertEqual([a[a.index(str(self.origin)) + 1] for a in ran],
-                         ["cat-file", "hash-object", "mktree", "commit-tree", "update-ref"])
+                         ["cat-file", "hash-object", *["hash-object"] * 4, "cat-file", "commit-tree", "update-ref"])
         self.assertEqual([a for a in ran if {"clone", "worktree", "--shared"} & set(map(str, a))], [])
         self.assertEqual(self.ref(), commit)
         self.assertIn("profiles/a/b/c.md", self.tree())
         self.assertNotIn("skills/manager/old-job/SKILL.md", self.tree())
         tries = []
         for n in range(3):
-            starts = []
-            for _ in range(5):
+            starts, syncs = [], []
+            for one in range(5):
                 t0 = time.perf_counter()
                 subprocess.run([program, "--version"], capture_output=True, env=env, check=True)
                 starts.append((time.perf_counter() - t0) * 1000)
+                t0 = time.perf_counter()
+                (self.root / f"probe-{n}-{one}").write_bytes(b"x")
+                hub.sync_path(str(self.root / f"probe-{n}-{one}"))
+                syncs.append((time.perf_counter() - t0) * 1000)
             rev = self.ref()
             t0 = time.perf_counter()
             commit = hub.kit_tree_commit(where, rev, {f"profiles/n{n}/x.md": b"%d\n" % n,
                                                       f"profiles/n{n - 1}/x.md": None}, "One write")
             hub.kit_ref_move(str(self.origin), hub.CONFIG_BRANCH, commit, rev)
-            took, start = (time.perf_counter() - t0) * 1000, sorted(starts)[2]
-            tries.append(f"{took:.1f} ms for a start of {start:.1f} ms")
-            if took < 5 * start + 20.0:
+            took, start, sync = (time.perf_counter() - t0) * 1000, sorted(starts)[2], sorted(syncs)[2]
+            tries.append(f"{took:.1f} ms for a start of {start:.1f} ms and a sync of {sync:.1f} ms")
+            if took < 8 * start + 15 * sync + 20.0:
                 break
         else:
-            self.fail(f"the bare write takes more than 5 git starts and 20 ms: {tries}")
+            self.fail(f"the bare write takes more than 8 git starts, 15 syncs and 20 ms: {tries}")
 
     def test_the_ref_moves_only_from_where_the_write_found_it(self):
         """The bug: a write made on an older commit lands over another write that came first (a CAS that does not

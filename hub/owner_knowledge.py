@@ -2296,6 +2296,22 @@ def kit_dir():
     return os.path.dirname(os.path.abspath(team))
 
 
+def git_syncs():
+    """The setting with which git forces what it writes for itself to the disk (sync_path, hub/kit.py). A git before
+    2.36 passes over core.fsync with no word (Ubuntu 22.04 has 2.34): it has an older name, for its objects alone, and
+    a later git prints a warning at each call that gives that one. The git that is asked is the one of the hub's calls,
+    from the system's folders (CODE_PATH, which a later part of the hub sets)."""
+    try:
+        said = subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=30,
+                              stdin=subprocess.DEVNULL, env={"PATH": "/usr/local/bin:/usr/bin:/bin"}).stdout
+    except (OSError, subprocess.SubprocessError):
+        said = ""
+    found = re.search(r"(\d+)\.(\d+)", said)
+    old = found and tuple(int(n) for n in found.groups()) < (2, 36)
+    return "core.fsyncObjectFiles=true" if old else "core.fsync=all"
+
+
+GIT_SYNCS = git_syncs()
 # The settings of each git call of the hub's (git_kit, git_plain_run, git_who and the clones of its commit work),
 # over every gitconfig: no hook runs (a hooks path or a template's hooks: a pre-commit hook added files to the index
 # and prepare-commit-msg a Fleet-Given line to the message of a commit that the hub marks as its own), no fsmonitor
@@ -2315,6 +2331,7 @@ GIT_OWN_SETTINGS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", "
                     "-c", "push.gpgSign=false",
                     "-c", "log.showSignature=false",    # no gpg lines in a -z read (my reader of rounds 15 and 16)
                     "-c", "core.attributesFile=/dev/null",  # read even with no gitconfig (Door's readers, r17-18)
+                    "-c", GIT_SYNCS,
                     "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.alternateRefsCommand=true")
 # git's own objects for a read with no git_kit (no ref of `git replace` in the checkout gives another: Door, round 10),
 # with the hub's own settings, and env=git_who_env() at each call (my reader of rounds 15 and 16)
@@ -2385,7 +2402,7 @@ def git_who_env():
 # command itself, so that it holds whatever the transport passes on: its remote.<name>.uploadpack ran at the parse of
 # the ref's old tip): both readers of 80b8964ed. Not over ssh: a host such as a git service takes git-receive-pack
 # alone, and its hooks are its own.
-GIT_RECEIVE_PACK = ("--receive-pack=GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null "
+GIT_RECEIVE_PACK = (f"--receive-pack=GIT_NO_LAZY_FETCH=1 git -c core.hooksPath=/dev/null -c {GIT_SYNCS} "
                     "-c core.alternateRefsCommand=true -c receive.denyCurrentBranch=refuse -c receive.autogc=false "
                     "receive-pack")
 
@@ -3057,11 +3074,13 @@ def kit_head_served():
         head = config_head()
         code, url, _ = git_kit("remote", "get-url", "origin")
         bare = kit_origin_path(url) if code == 0 else None
-        if head is None or not kit_is_bare(bare):
+        if head is None:
             return None
         program, env = kit_git()
         git = [program, *GIT_OWN_SETTINGS, "--no-replace-objects", "--git-dir", bare]
         try:
+            if not kit_is_bare(bare):
+                return None
             problem = kit_head_cleared(bare, git, env, head)
             if problem:
                 raise KitHeadUnclear(problem)
@@ -3078,7 +3097,7 @@ def kit_head_served():
                     said = next((line.strip() for line in (w.stderr or w.stdout).splitlines() if line.strip()), "")
                     problem = (f"the hub could not point {KIT_HEAD_REF} of {bare} at its own commit {head[:12]}: "
                                f"{said[:300]}")    # git's first line names what stopped it (a lock: its path)
-        except (OSError, subprocess.SubprocessError, KitHeadUnclear) as e:
+        except (OSError, subprocess.SubprocessError, KitHeadUnclear, KitFault) as e:
             problem = f"the hub could not point {KIT_HEAD_REF} of {bare} at its own commit {head[:12]}: {e}"
         said, KIT_HEAD_TOLD["said"] = KIT_HEAD_TOLD["said"], problem
     if problem and problem != said:

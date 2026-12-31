@@ -4,7 +4,7 @@
 
 import atrest, base64, collections, contextlib, datetime, errno, fcntl, google, hashlib, json, lifecycle, math, os, re
 import refusal_words, releases, shutil, signal, sqlite3, stat, subprocess, threading, time, urllib.error, urllib.parse
-import urllib.request, uuid
+import urllib.request, uuid, zlib
 
 
 # ---------------------------------------------------------------- goals and profiles (owner API 1.3)
@@ -1768,6 +1768,537 @@ def kit_floor():
     return CFG.get("release_floor")
 
 
+# A write of the hub's is on the disk when the hub answers, so a power cut takes none (real power cuts on test servers,
+# 25 to 27 December 2026: ext4, git 2.43 and 2.34). A file system can write the bytes of a new file later than its
+# name, and git forces only its packs to the disk by itself. So each git call of the hub's has the setting that forces
+# the rest (GIT_SYNCS), and the hub forces what that setting does not reach:
+#   - the files of the checkout, which git never syncs (sync_kit_move);
+#   - the names of the objects that it wrote, in their folders: that setting is for their bytes (sync_kit_objects);
+#   - each reference and the index of a write and of a move, for a git before 2.36, whose setting is for objects alone;
+#   - what a push of another program's brought to the origin, before the checkout moves onto it (sync_kit_brought).
+# An object of the hub's own write that the disk does not take stops the write before a reference names it. After that,
+# and for what a push of another program's brought, a fault of the disk is a line in the log: the start puts a file of
+# the checkout back from the objects. An update run on the other machines (lifecycle.take) and the first claim of a new
+# hub (hubsetup.py) do not come this way.
+# What a cut in the middle of a write leaves is cleared at the hub's start (kit_cut_settled). Not a branch file that
+# names no commit: the hub puts no branch back by itself, so it then changes nothing and asks a person.
+
+
+def sync_path(path, must=False):
+    """fsync of one file or folder. True when it is there: an object that git holds in a pack is not, and a link counts
+    as none. A disk that refuses it (a fault, or no space) gets one line in the log, and the write goes on: its
+    reference has moved. `must`, for what a reference names next: a KitFault. A file system that knows no fsync of a
+    folder is no fault."""
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        google_sync(fd)         # no part of Google: a file's bytes on the disk itself, also on a Mac
+    except OSError as e:
+        if fd is None and e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return False
+        if fd is None or e.errno not in (errno.EINVAL, errno.ENOTSUP):
+            if must:
+                raise KitFault(500, f"the write failed: the disk did not take the bytes of {path} ({e.strerror}). "
+                                    f"Nothing was saved") from e
+            print(f"The disk did not take the bytes of {path}: {e}. A power cut can leave it empty.", flush=True)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return True
+
+
+def sync_kit_objects(where, ids, must=False):
+    """The loose objects `ids` of the repository that git's arguments `where` name (kit_tree_commit), then the folders
+    that hold their names, and then the folder of those, which can be new, on the disk. must: as sync_path."""
+    store = os.path.join(where[1], *(() if where[0] == "--git-dir" else (".git",)), "objects")
+    held = [one[:2] for one in ids if sync_path(os.path.join(store, one[:2], one[2:]), must)]
+    for folder in set(held):
+        sync_path(os.path.join(store, folder), must)
+    if held:
+        sync_path(store, must)
+
+
+def sync_kit_names(top, *names):
+    """The references `names` of the git folder `top` (or its index), each with the folder that holds its name: one
+    that git keeps in packed-refs alone gets a new file at its next move."""
+    for name in names:
+        if sync_path(os.path.join(top, name)):
+            sync_path(os.path.dirname(os.path.join(top, name)))
+
+
+def sync_kit_start(folder, commit, *names):
+    """ORIG_HEAD of the checkout `folder` at `commit`, on the disk with the references `names`. Where git cannot write it
+    (its lock is there, or the file holds no commit), git's own merge moves nothing either."""
+    git_kit("update-ref", "ORIG_HEAD", commit, folder=folder)
+    sync_kit_names(os.path.join(folder, ".git"), "ORIG_HEAD", *names)
+
+
+KIT_FORCED = {}         # "move": the two commits of the hub's last write, whose objects are on the disk in the origin
+
+
+def sync_kit_brought(folder, old, new):
+    """What a move of the checkout `folder` from commit `old` to `new` is about to name, on the disk: the objects, in
+    the checkout and in its bare origin, with the origin's reference (a push of another program's can have brought them
+    there; the hub's own write forced them). It is before the move: an object that is not whole goes at the hub's start
+    only while the checkout's own commit does not need it (kit_cut_ref), and the origin's branch then holds each write
+    that was answered."""
+    code, out, err = git_kit("rev-list", "--objects", "--no-object-names", new, "^" + old, folder=folder)
+    ids = out.split() if code == 0 else []
+    if code != 0:
+        print(f"git did not say what commit {new[:12]} brings, so its objects are not forced to the disk before the "
+              f"checkout moves onto it: {err[-200:]}", flush=True)
+    code, url, err = git_kit("remote", "get-url", "origin", folder=folder)
+    bare = kit_origin_path(url) if code == 0 else None
+    if code not in (0, 2):              # 2: there is no origin
+        print(f"git did not say which origin the checkout has, so what commit {new[:12]} brings is not forced to the "
+              f"disk there: {err[-200:]}", flush=True)
+    sync_kit_objects(["-C", folder], ids)
+    if bare:                            # (no bare one: the files are not there, and nothing is forced)
+        if KIT_FORCED.get("move") != (old, new):
+            sync_kit_objects(["--git-dir", bare], ids)
+        sync_kit_names(bare, f"refs/heads/{config_branch()}")   # also where kit_ref_move had no answer for its move
+
+
+def sync_kit_move(folder, old, new):
+    """What a move of the checkout `folder` from commit `old` to `new` wrote, on the disk: the checkout's references and
+    its index, then its files, and then each folder on the way to those files. A file that went is a changed folder."""
+    branch = config_branch()
+    sync_kit_names(os.path.join(folder, ".git"), "index", "ORIG_HEAD", f"refs/heads/{branch}",
+                   f"refs/remotes/origin/{branch}")
+    folders = {""}
+    for path, mode in lifecycle.changed_paths(folder, git_plain_run, old, new) or []:
+        if mode != lifecycle.GONE:
+            sync_path(os.path.join(folder, path))
+        while path:
+            path = os.path.dirname(path)
+            folders.add(path)
+    for one in sorted(folders, key=len, reverse=True):
+        sync_path(os.path.join(folder, one))
+
+
+def kit_boot_time():
+    """When the system booted, on the clock that gives files their times, or None where the system does not say it."""
+    clock = getattr(time, "CLOCK_BOOTTIME", getattr(time, "CLOCK_MONOTONIC_RAW", None))     # Linux, macOS
+    return None if clock is None else time.time() - time.clock_gettime(clock)
+
+
+def kit_cut_settled():
+    """At the hub's start, before it reads team.json: what a power cut in the middle of a write left is cleared, so that
+    the hub starts, and its next write goes on with no person as after each other stop. That write had no answer yet,
+    and what it brought to the origin is taken back or taken in as after such a stop too (settle_kit_push, kit_commit).
+
+    First the branches (kit_branches_lost), because the hub never puts one back by itself: where a branch file of the
+    checkout or of its origin names no commit, all stays as it is, team.json too, and a person is asked. The log then
+    names the file and says what to look at (kit_branches_words), main tells the fleet's manager (kit_branches_told),
+    and each save is refused (kit_branches_checked). A read that fails counts as such a file: it proves nothing. No
+    later step writes or removes a branch file either.
+
+    Then only what is from before the system's boot is touched (kit_from_before): what git left in the checkout and in
+    its bare origin (kit_cut_git), the files of a move of the checkout (kit_cut_files), and team.json (kit_cut_team).
+    Each is one line in the log, and a fault in one step skips no other one. Left to a person, and the log says it: what
+    the origin's branch names and that is gone (kit_cut_lost) or not whole, and an object that the checkout's own commit
+    needs and that is not whole in one of the two repositories (kit_cut_ref). With no line in the log: one that this
+    commit needs and that is gone altogether, another branch of the origin's, whose objects with no bytes go, and the
+    files of a move that this start does not find (or their entries in git's index): a write then says "local changes",
+    and a team.json that holds a part of its text stays so. It does not find one onto a commit that is not the fetched
+    reference's (a reload, the end of a server's rename), nor one whose fetched reference or ORIG_HEAD the cut took:
+    move_kit forces both before it moves, another program does not. And it sees no branch file that the cut kept whole
+    at an older commit, which a person's own git in the checkout can leave: git then says that it is behind the origin.
+
+    Returns the branch files that name no commit ({path: why}), or None."""
+    folder, boot = kit_dir(), kit_boot_time()
+    own, branch = os.path.join(folder, ".git"), config_branch()
+    if not os.path.isdir(own):
+        return None
+    code, url, err = git_kit("remote", "get-url", "origin")
+    bare = kit_origin_path(url) if code == 0 else None
+    lost = kit_branches_lost(own, bare)
+    if lost:
+        print(kit_branches_words(own, bare, branch, lost), flush=True)
+        return lost
+    problem = None if code in (0, 2) else f"git did not say which origin the checkout has: {err[-200:]}"     # 2: none
+    try:
+        bare = bare if kit_is_bare(bare) else None
+    except KitFault as e:
+        problem = e
+    if problem:
+        print(f"The hub's start left {folder} as it is, and what a power cut left in it too: {problem}", flush=True)
+        return None
+    if boot is None:
+        return None
+
+    def index():
+        if not os.path.lexists(os.path.join(own, "index")):
+            git_kit("read-tree", "HEAD")    # an index with no bytes went (kit_cut_git), and each write reads it
+    steps = [lambda: kit_cut_git(own, f"refs/remotes/origin/{branch}", boot), index]
+    if bare:
+        steps += [lambda: kit_cut_git(bare, f"refs/heads/{branch}", boot),
+                  lambda: kit_cut_lost(bare, f"refs/heads/{branch}")]
+    for step in (*steps, lambda: kit_cut_files(folder, boot), lambda: kit_cut_team(folder, bare, boot)):
+        try:
+            step()
+        except Exception:
+            print_fault()
+    return None
+
+
+def kit_branch_lost(path):
+    """What is wrong with the branch file `path`, in a few words, or None: it names a commit or another reference, or
+    there is no such file (git then takes the branch's line in packed-refs). git replaces the file whole, so one with no
+    commit is no moment of a move: a power cut leaves it, of a git before 2.36, and of a git of any version without the
+    hub's settings (GIT_SYNCS), as a person's own."""
+    try:
+        with open(path, "rb") as f:
+            text = f.read(256)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return None
+    except OSError as e:
+        return f"cannot be read ({e.strerror})"
+    if re.match(rb"ref:|(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})(?:[\s\0]|\Z)", text):
+        return None
+    return "names no commit" if text.strip(b"\0") else "is empty"
+
+
+def kit_branches_lost(own, bare):
+    """{path: what is wrong with it} of each branch file that names no commit (kit_branch_lost), in the checkout's git
+    folder `own` and in its origin `bare`, if that is a path. A folder that cannot be read is one too. Not the names
+    that git takes for no branch: its lock files, and those that start with a dot."""
+    lost = {}
+
+    def fault(e):
+        if e.errno not in (errno.ENOENT, errno.ENOTDIR):
+            lost[e.filename] = f"cannot be read ({e.strerror})"
+    for top in filter(None, (own, bare)):
+        for at, folders, names in os.walk(os.path.join(top, "refs", "heads"), onerror=fault):
+            folders[:] = [one for one in folders if not one.startswith(".")]
+            for path in [os.path.join(at, one) for one in names if not one.startswith(".") and one[-5:] != ".lock"]:
+                why = kit_branch_lost(path)
+                if why:
+                    lost[path] = why
+    return lost
+
+
+def kit_branches_words(own, bare, branch, lost):
+    """What the log says of the branch files `lost` (kit_branches_lost): that nothing was changed, what the names that
+    are left hold, how far each is to be trusted, and what a person looks at before they write one. It proposes no
+    commit, because nothing proves the last answer: the origin's branch is on the disk before the checkout moves
+    (kit_ref_move, sync_kit_brought), so it holds each save that was answered, and maybe one that was not."""
+    def held(where, name):              # also a commit that is not there, or not whole
+        if not (where and os.path.isdir(where)):
+            return "is not on this machine"
+        return "holds " + (git_kit("--git-dir", where, "rev-parse", "--verify", "--quiet", name)[1] or "nothing")
+
+    def gone(top):                      # its file, or a folder on the way to it
+        at = os.path.join(top or "", "refs", "heads", branch or "")
+        return bool(top and branch) and any(at == path or at.startswith(path + os.sep) for path in lost)
+    mine, theirs = gone(own), gone(bare)
+    said = [f"{' and '.join(f'{path} {why}' for path, why in lost.items())}. The hub changed nothing in the two "
+            f"repositories, and it puts no branch back by itself. Until a person has written the right commit there, each "
+            f"save is refused{', and no machine can fetch from the origin' if theirs else ''}."]
+    if mine or theirs:
+        fetched, name = f"refs/remotes/origin/{branch}", f"refs/heads/{branch}"
+        said.append(f"The origin's branch {held(bare, name)}, the checkout's branch {held(own, name)}, {fetched} "
+                    f"{held(own, fetched)}, ORIG_HEAD {held(own, 'ORIG_HEAD')} and the origin's {KIT_HEAD_REF} "
+                    f"{held(bare, KIT_HEAD_REF)}.")
+        said.append("With both branches gone, each of the others can be older than the last save." if mine and theirs else
+                    "Unless somebody set it back, the origin's branch has each save that the hub answered, and it can "
+                    "end with one that had no answer. Each of the others can be older than the last save." if mine else
+                    "The checkout's branch has each save that the hub answered, but no later push of another program's; "
+                    "whoever pushed one still has it. Each of the others can be older than the last save.")
+        # the origin has each commit of the checkout's too, and a cut can come before the fetch of its last one
+        git = f"git --git-dir {bare}" if mine and bare and os.path.isdir(bare) else f"git -C {own[:-5]}"
+        said.append(f"Look before anybody writes a commit there, as the hub's user; these two change nothing: `{git} log "
+                    f"--stat -5 <commit>` shows the last saves up to one, and `{git} show <commit>:team.json` its "
+                    f"team.json, to compare with the file in the checkout and with the last saves that you know.")
+    if len(lost) > mine + theirs:
+        said.append("The commit of a branch that the hub does not write is known to whoever made or pushed it.")
+    if any(why.startswith("cannot") for why in lost.values()):
+        said.append("Of what cannot be read, look at its rights and at the disk first.")
+    said.append(f"Then write the whole id of the commit into {'each file' if len(lost) > 1 else 'that file'}, and start "
+                f"the hub again: that start clears what else a power cut left.")
+    with contextlib.suppress(OSError), open(os.path.join(own[:-5], "team.json"), "rb") as f:
+        if not f.read().strip(b"\0"):
+            said.append("team.json of the checkout is empty too, so the hub does not start before that.")
+    return "\n  ".join(said)
+
+
+def kit_branches_told(lost):
+    """One note to the fleet's manager of the branch files `lost` that this start found (kit_cut_settled), once the hub
+    has its records: one for each time that a file lost its commit, and none again at a later start."""
+    def since(path):
+        with contextlib.suppress(OSError):
+            return os.lstat(path).st_mtime_ns
+    try:
+        kit_outside_tell("no commit " + " ".join(f"{path} {since(path)}" for path in sorted(lost)),
+                         f"[hub] {' and '.join(f'{path} {why}' for path, why in lost.items())}. That file says which "
+                         f"commit a branch of the fleet's configuration is at. The hub changed nothing, and it puts no "
+                         f"branch back by itself, so each save is refused until a person has looked at it on the hub's "
+                         f"machine. The hub's log says at what to look before anybody writes that file: a commit taken "
+                         f"without that look can be older than the last save. Ask the owner with raise_needs_you.")
+    except Exception:
+        print_fault()
+
+
+def kit_branches_checked(bare):
+    """A Refusal that names the file where a branch of the checkout or of its origin `bare` names no commit
+    (kit_branches_lost), before anything of a save is written: git's own status calls each file a local change there, or
+    the fetch after the move of the origin fails. A KitFault where one cannot be read, which can pass by itself."""
+    for path, why in kit_branches_lost(os.path.join(kit_dir(), ".git"), bare).items():
+        raise (KitFault if why.startswith("cannot") else Refusal)(
+            409, f"Nothing was saved, and nothing was changed: {path} {why}. A person has to look at it "
+                 f"first, on the machine where Founderizer runs. Its log says at what, from the last start.")
+
+
+def kit_from_before(st, boot):
+    """True for a file whose time is from before the boot. A time that is still to come is one too: a machine with no
+    clock of its own starts with an earlier time than the one it had."""
+    return st.st_mtime < boot or st.st_mtime > time.time()
+
+
+def kit_cut_gone(path):
+    """Remove `path`, which a power cut left, with a line in the log. One that does not go stays, as before."""
+    with contextlib.suppress(OSError):
+        at = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(os.lstat(path).st_mtime))
+        os.remove(path)
+        print(f"The hub removed {path}, written at {at} UTC, which a power cut in the middle of a write left.",
+              flush=True)
+
+
+def kit_cut_git(where, name, boot):
+    """One repository's part of kit_cut_settled. git's lock files go, but for one that a process has open: git makes
+    one, writes it and renames it soon after, and one that stays refuses each later write. So do references with no
+    bytes, at which each fetch stops, but never a branch: a fetch and the hub write the others anew. So does an index
+    with no bytes. So do loose objects that are not whole and that neither the checkout nor `name` needs any more
+    (kit_cut_ref), because git takes an object that is there for a whole one and a second try of the same write could
+    never go on."""
+    objects, found, left, lost = os.path.join(where, "objects"), [], [], {}
+    for at, folders, names in os.walk(where):
+        if at == where:
+            folders[:] = [one for one in folders if one in ("refs", "objects")]
+        elif at == objects:
+            folders[:] = [one for one in folders if len(one) == 2]      # the loose ones; kit_pack_leftovers has pack/
+        for path in [os.path.join(at, one) for one in names]:
+            with contextlib.suppress(OSError):
+                st = os.lstat(path)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and kit_from_before(st, boot):
+                    found.append((path, st))
+    last = max((st.st_mtime for _, st in found if st.st_mtime < boot), default=0)
+
+    def empty(path, st):
+        """No bytes, or, of a file from the last minute before the cut, its length with bytes of zero: git writes none
+        that starts with one."""
+        if not st.st_size or st.st_mtime < last - 60:
+            return not st.st_size
+        with contextlib.suppress(OSError), open(path, "rb") as f:
+            return f.read(1) == b"\0"
+        return False
+
+    def broken(path, st, name):
+        """An object with no bytes, or, of one from the last minute before the cut, with other bytes than its name
+        says: its start alone, or its start and then bytes of zero."""
+        if not st.st_size or st.st_mtime < last - 60:
+            return not st.st_size
+        try:
+            with open(path, "rb") as f:
+                data = zlib.decompress(f.read())
+        except zlib.error:
+            return True
+        except OSError:
+            return False
+        return (hashlib.sha1 if len(name) == 40 else hashlib.sha256)(data).hexdigest() != name
+    for path, st in found:
+        kind, *rest = os.path.relpath(path, where).split(os.sep)
+        if path.endswith(".lock") or (kind == "index" or kind == "refs" and rest[0] != "heads") and empty(path, st):
+            left.append(path)
+        elif kind == "objects" and len(rest) == 2 and broken(path, st, "".join(rest)):
+            lost["".join(rest)] = path
+    held = kit_files_held(left) if left else ()
+    if held is None:        # git's lock files stay where the system can tell who holds one, and did not
+        held = [path for path in left if path.endswith(".lock") and os.path.isdir(KIT_PROC)]
+    for path in left:
+        if path not in held:
+            kit_cut_gone(path)
+    if lost and kit_cut_ref(where, name, lost):
+        for path in lost.values():
+            kit_cut_gone(path)
+
+
+def kit_cut_ref(where, name, lost):
+    """True when neither the checkout's commit nor the reference `name` needs one of `lost` any more, a repository's
+    objects that are not whole, so that they can go. The fetched reference goes back to the checkout's commit where it
+    needs one, else each later fetch stops at it: it is a copy, which the next fetch writes anew. The origin's branch
+    never does (a push of another program's, whose git has none of the hub's settings, can need one). Then, and when the
+    checkout's commit needs one itself, when the reference does not move and when git says neither, all stays as it is,
+    and the log says so at each start. No other reference and no commit of before is asked for."""
+    def git(*args):
+        return git_kit("--git-dir", where, *args)
+
+    def needs(*commits):
+        code, out, err = git("rev-list", "--objects", "--no-object-names", *commits)
+        said = out if code == 0 else err.replace("/", "")       # git names the object that it stopped at by its path
+        # (a pack can have it whole: git reads all of it, because its kind alone is in the first bytes of a part)
+        needed = any(one in said and git_kit("--git-dir", where, "cat-file", "-p", one, errors="replace")[0]
+                     for one in lost)
+        return needed, "" if code == 0 else err or "git ended with a fault"
+    head, at = git_kit("rev-parse", "--verify", "--quiet", "HEAD")[1], git("rev-parse", "--verify", name)[1]
+    own, why = needs("--no-walk", head)
+    if own:
+        why = f"the checkout's own commit {head[:12]} needs one of them, and a person has to put it back from the " \
+              f"other one of the two repositories"
+    elif at and not why:
+        theirs, why = needs(at, "^" + head)
+        if theirs and name.startswith("refs/heads/"):
+            why = f"{name} names {at}, which needs one of them, and the hub moves no branch back by itself. " + \
+                  KIT_CUT_LOOK.format(head)
+        elif theirs:
+            code, _, err = git("update-ref", "-m", "Fleet hub start", name, head, at)
+            why = err or "git moved nothing" if code else ""
+            if not why:
+                print(f"The hub put {name} of {where} back from {at} to {head[:12]}, the checkout's commit: a power "
+                      f"cut took what it named. The next fetch writes it anew.", flush=True)
+    if why:
+        print(f"A power cut left {len(lost)} objects that are not whole in {where}, and they stay there, so a save "
+              f"can be refused: {' '.join(why.split())[:1000]}", flush=True)
+    return not why
+
+
+# What a person does where the origin's branch names a commit that is not whole there (kit_cut_ref, kit_cut_lost)
+KIT_CUT_LOOK = ("A person looks first at what that commit brought: whoever pushed it still has it. Then they set the "
+                "branch by hand (the checkout is at {}) and start the hub again, and the push can come once more.")
+
+
+def kit_cut_lost(bare, name):
+    """One line in the log where the origin's reference `name` names a commit of which a part is not there at all, so
+    that git refuses each later save: a cut can take what another program's push brought, names and all. Nothing is
+    repaired here."""
+    def git(*args):
+        return git_kit("--git-dir", bare, *args)
+    head, at = git_kit("rev-parse", "--verify", "--quiet", "HEAD")[1], git("rev-parse", "--verify", "--quiet", name)[1]
+    if not head or at in ("", head) or git("cat-file", "-e", head + "^{commit}")[0] != 0:
+        return
+    code, _, err = git("rev-list", "--objects", "--quiet", at, "^" + head)
+    if code != 0:
+        print(f"{name} of {bare} names {at}, and git does not find all of that commit there, so each save can be "
+              f"refused. {KIT_CUT_LOOK.format(head)} git said: {err[-200:]}", flush=True)
+
+
+def kit_cut_files(folder, boot):
+    """The files' part of kit_cut_settled. A move of the checkout (move_kit) writes ORIG_HEAD, takes each old file away,
+    writes the new one, and moves git's index and branch after that. So a cut leaves a file that is gone, that holds
+    nothing or a part of its new text, or that holds all of it while the branch is at the commit before. Each file of
+    the last move that stands so gets what the checkout's commit gives it (also one that a person took away or cut
+    short: the two look the same). A file that differs in another way is a person's change: it stays, and a write says
+    so, as before. So does one whose entry in git's index is of neither commit: a person staged it. An entry that is of
+    one of the two goes back to the checkout's commit, also where a person staged that text (or that removal): the start
+    cannot tell it from what the cut left, and the text is still in its commit. A move that brings program code (a
+    release) is left alone here: the hub that starts can be of either commit."""
+    def commit(name):
+        return git_kit("rev-parse", "--verify", "--quiet", name + "^{commit}")[1]
+    orig = os.path.join(folder, ".git", "ORIG_HEAD")
+    try:
+        if not kit_from_before(os.lstat(orig), boot):
+            return
+        with open(orig, "rb") as f:
+            text = f.read()
+    except OSError:                     # no move yet
+        return
+    if not text.strip(b"\0"):           # the first move of a git before 2.36: git refuses each later one with it
+        kit_cut_gone(orig)
+    head, tip = commit("HEAD"), commit(f"refs/remotes/origin/{config_branch()}")
+    old, new = (commit("ORIG_HEAD") or commit("HEAD^"), head) if tip in ("", head) else (head, tip)
+    if not (old and new) or git_kit("merge-base", "--is-ancestor", old, new)[0] != 0:
+        return
+    moved = lifecycle.changed_paths(folder, git_plain_run, old, new)
+    if not moved or not all(lifecycle.data_move(path, mode) for path, mode in moved):
+        return
+    # each path of that move, with its mode in the checkout's commit
+    modes = dict(moved if head == new else lifecycle.changed_paths(folder, git_plain_run, new, head) or [])
+
+    def differ(rev, *how):
+        code, out, err = git_kit("--literal-pathspecs", "diff-index", *how, "-z", "--name-only", rev, "--", *modes,
+                                 errors="surrogateescape")
+        if code != 0:
+            raise KitFault(500, f"git did not compare the files with commit {rev[:12]}: {err[-200:]}")
+        return set(out.split("\0"))
+    files, index, back = differ(head), differ(head, "--cached"), []
+    staged = index & differ(old if head == new else new, "--cached")
+    for path, mode in modes.items():
+        at = os.path.join(folder, path)
+        there = os.path.lexists(at)
+        if path not in files and path not in index and not (there and mode == lifecycle.GONE):
+            continue                    # it stands as the commit has it
+        if path in staged:
+            continue
+        if there:
+            st = os.lstat(at)
+            if not stat.S_ISREG(st.st_mode) or not kit_from_before(st, boot):
+                continue
+            with open(at, "rb") as f:
+                mine = f.read()
+            if mine == kit_blob(f"{head}:{path}"):
+                if path not in index:
+                    continue            # its bytes, with a time that git's index does not have
+            elif not kit_cut_part(mine, kit_blob(f"{new}:{path}") or b""):
+                continue
+            if mode == lifecycle.GONE:
+                os.remove(at)           # the new commit brings it again
+        back.append(path)
+    if back:
+        git_kit("--literal-pathspecs", "reset", "-q", "HEAD", "--", *back)      # the index can be the new commit's
+        put = [path for path in back if modes[path] != lifecycle.GONE]
+        code, _, err = git_kit("--literal-pathspecs", "checkout", "-q", "HEAD", "--", *put) if put else (0, "", "")
+        for path in back:
+            sync_path(os.path.join(folder, path))
+            sync_path(os.path.dirname(os.path.join(folder, path)))
+            print(f"The hub {'put' if code == 0 else 'could not put'} {path} of its checkout back to commit "
+                  f"{head[:12]}: a power cut in a move of the checkout, or a person, had taken its text." +
+                  (f" git said: {err[-200:]}" if code else ""), flush=True)
+
+
+def kit_cut_team(folder, bare, boot):
+    """team.json's part of kit_cut_settled, after the rest: one that is gone, or that holds no bytes or only bytes of
+    zero, gets what the checkout's commit gives it, also where kit_cut_files did not find the move that took it (its
+    reference went back in this start). Any other byte in it can be a person's. So can its entry in git's index, which
+    stays, unless it is the one of a commit of the move: that is what the cut left, each write would stop at it, and it
+    goes back to the checkout's commit too. Where there is no entry, none is made. The log says where one stays: a
+    person's, or that of a move onto another commit than the fetched reference's (kit_cut_settled)."""
+    at = os.path.join(folder, "team.json")
+    try:
+        if not stat.S_ISREG(os.lstat(at).st_mode) or not kit_from_before(os.lstat(at), boot):
+            return
+        with open(at, "rb") as f:
+            if f.read().strip(b"\0"):
+                return
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
+    branch = config_branch()
+
+    def entry(name, *where):            # the text of team.json at `name`; "" is git's index
+        return git_kit(*where, "rev-parse", "--verify", "--quiet", name + ":team.json")[1]
+    moves = [entry(name) for name in ("HEAD", "HEAD^", "ORIG_HEAD", f"refs/remotes/origin/{branch}")]
+    if bare:                            # the cut can take the fetched reference
+        moves.append(entry(f"refs/heads/{branch}", "--git-dir", bare))
+    # (`git checkout` writes the index too, and makes one of this file alone where there is none)
+    how = ["checkout", "-q", "HEAD"] if entry("") in filter(None, moves) else \
+        ["restore", "-q", "--worktree", "--source=HEAD"]
+    code, _, err = git_kit(*how, "--", "team.json")
+    sync_path(at)
+    sync_path(folder)
+    print(f"The hub {'could not put' if code else 'put'} team.json of its checkout back to its commit: a power cut "
+          f"left none." + (f" git said: {err[-200:]}" if code else ""), flush=True)
+    if entry("") != moves[0] and os.path.lexists(os.path.join(folder, ".git", "index")):
+        print(f"git's index of {folder} keeps another team.json than that commit's, which the cut or a person left, and "
+              f"each save is refused while it is there. `git restore --staged team.json` ends it.", flush=True)
+
+
+def kit_cut_part(mine, whole):
+    """True when `mine` is what a power cut leaves of `whole`: nothing, its start, or bytes of zero where the file had
+    its length on the disk before its bytes."""
+    return len(mine) <= len(whole) and all(one in (0, its) for one, its in zip(mine, whole))
+
+
 def move_kit(target):
     """Fast-forward the hub checkout onto `target` under the one check of every move (lifecycle.may_take), with the
     hub user's floor raised after it. None, or the reason the checkout stays where it is."""
@@ -1777,20 +2308,27 @@ def move_kit(target):
     if problem:
         return problem
     before = git_kit("rev-parse", "HEAD", folder=folder)[1]
+    if COMMIT_ID.fullmatch(before):
+        sync_kit_brought(folder, before, target)
+        # what the start needs after a cut in this move to find its files (kit_cut_files): where it began, and what the
+        # fetch brought. The merge leaves an ORIG_HEAD that is right as it is
+        sync_kit_start(folder, before, f"refs/remotes/origin/{config_branch()}")
     code, out, err = git_kit("merge", "-q", "--ff-only", target, folder=folder)
     if code != 0:
         return "the fast-forward failed: " + (err or out)[-200:]
-    if COMMIT_ID.fullmatch(before):     # a pair's kept name, which a Mac's disk lost with the other (Door, round 8)
+    if COMMIT_ID.fullmatch(before):
+        # a pair's kept name, which a Mac's disk lost with the other (Door, round 8)
         lifecycle.restore_folded(folder, git_plain_run, before, target)
+        sync_kit_move(folder, before, target)
     keep_floor(folder, floor, run=git_plain_run)
-    kit_head_served()       # root's vault program reads the commit that the hub runs now
+    kit_head_served()           # root's vault program reads the commit that the hub runs now
     kit_pack_later(["-C", folder], os.path.join(folder, ".git"))
     return None
 
 
 # The hub packs its checkout and its bare origin itself: git's automatic gc and maintenance are off at each git call of
 # the hub's (GIT_OWN_SETTINGS) and at its pushes (GIT_RECEIVE_PACK's receive.autogc), so the loose objects of the
-# fetches and of the writes (hash-object, mktree and commit-tree in the bare origin) and the packs would only grow, and
+# fetches and of the writes (hash-object and commit-tree in the bare origin) and the packs would only grow, and
 # each read of git looks in each pack. A move of the checkout looks at the checkout, a move of the bare origin's ref
 # (kit_ref_move) at the origin (kit_pack_later). When git's own count says that one wants a pack (kit_pack_due: git's
 # own defaults of its automatic gc, gc.auto and gc.autoPackLimit, as a follow packs a helper's repository:
@@ -2121,12 +2659,18 @@ def kit_pack_gone(path):
 
 def _kit_unreadable_non_git(name):
     """True when PID `name` in KIT_PROC has a readable comm that is neither git nor python (e.g. a non-dumpable
-    same-uid runner or daemon whose /proc/<pid>/fd denies readlink). Fails closed (False) if comm cannot be read."""
-    comm = ""
-    with contextlib.suppress(OSError):
-        with open(os.path.join(KIT_PROC, name, "comm"), "r", encoding="utf-8", errors="replace") as f:
-            comm = f.read().strip()
-    return bool(comm) and comm != "git" and not comm.startswith(("git-", "python"))
+    same-uid runner or daemon whose /proc/<pid>/fd denies readlink), or when it ends, a git too: its memory is gone
+    then (a vsize of 0 in its stat, field 23 of proc(5)), so it writes no file any more, and its fd folder is root's
+    until it is gone itself. Fails closed (False) if comm cannot be read."""
+    folder, comm = os.path.join(KIT_PROC, name), ""
+    with contextlib.suppress(OSError, IndexError), open(os.path.join(folder, "stat"), "rb") as f:
+        if f.read().rpartition(b")")[2].split()[20] == b"0":
+            return True
+    with contextlib.suppress(OSError), open(os.path.join(folder, "comm"), encoding="utf-8", errors="replace") as f:
+        comm = f.read().strip()
+    if not comm:
+        return not os.path.isdir(folder)
+    return comm != "git" and not comm.startswith(("git-", "python"))
 
 
 def kit_files_held(paths):
@@ -2148,7 +2692,7 @@ def kit_files_held(paths):
             if os.stat(os.path.join(KIT_PROC, name)).st_uid != mine:
                 continue
             numbers = os.listdir(fds)
-        except FileNotFoundError:           # it ended
+        except (FileNotFoundError, ProcessLookupError):         # it ended
             continue
         except PermissionError:
             if _kit_unreadable_non_git(name):
@@ -2159,7 +2703,7 @@ def kit_files_held(paths):
         for number in numbers:
             try:
                 link = os.readlink(os.path.join(fds, number))
-            except FileNotFoundError:       # a file that it closed meanwhile
+            except (FileNotFoundError, ProcessLookupError):     # a file that it closed meanwhile, or it ended
                 continue
             except PermissionError:
                 if _kit_unreadable_non_git(name):
@@ -2350,7 +2894,10 @@ def undo_kit_push(remote):
         branch = config_ref()
         code, url, _ = git_kit("remote", "get-url", "origin")
         url = kit_origin_path(url) if code == 0 else url
-        bare = url if code == 0 and kit_is_bare(url) else None
+        try:
+            bare = url if code == 0 and kit_is_bare(url) else None
+        except KitFault as e:
+            return str(e)
         program, env = kit_git()
 
         def git(*args, data=None):
@@ -2375,6 +2922,7 @@ def undo_kit_push(remote):
                                 data=kit_message(f'Revert "{subject}"\n\nThis reverts commit {remote}.'))
             if code != 0 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", undo):
                 return f"the hub could not prepare the commit that undoes {remote[:12]}"
+            sync_kit_objects(["--git-dir", bare] if bare else ["-C", kit_dir()], [undo], must=True)
             kit_mark_own(remote)        # the write that it undoes is the hub's own too, with no mark from here on
             kit_mark_own(undo)          # and so is the commit that undoes it, which the next write takes in (hub_made)
             if bare:
@@ -2401,6 +2949,8 @@ def undo_kit_push(remote):
                     return f"the push of the commit that undoes {remote[:12]} failed: " + kit_push_failed(status)
         except subprocess.TimeoutExpired:
             return "git did not answer in time"
+        except KitFault as e:
+            return f"the commit that undoes {remote[:12]} did not reach the disk: {e}"
         with area("quiet"):
             q("DELETE FROM kv WHERE k=? AND v=?", (KIT_PUSHED, remote))
         print(f"The hub undid its own commit {remote[:12]} on the configuration ref: the hub checkout never took it "
@@ -2707,7 +3257,10 @@ def kit_ref_lacks(url, branch, commit):
     .git: `--git-dir` of its work tree exited 128, so a refused push to it kept its marks (reader 1 of 80b8964ed)."""
     if not os.path.isdir(url):
         return False
-    url = url if kit_is_bare(url) else os.path.join(url, ".git")
+    try:
+        url = url if kit_is_bare(url) else os.path.join(url, ".git")
+    except KitFault:                    # a disk that gives no answer is no such word either
+        return False
     # A known limit (Door's NIT of round 15): cat-file -e also exits 1 when git cannot open a pack (EMFILE). It is read
     # here only after the push itself ended with git's refusal line of this branch, so the push and this check would
     # both have to fail in that one way for a push that landed to read as refused.
@@ -3987,6 +4540,15 @@ def kit_tree_entries(body, width):
     return entries
 
 
+def kit_tree_body(entries):
+    """The raw tree object of `entries` (kit_tree_entries, the other way round), in git's order: a folder's name counts
+    as one that ends with a slash. An entry that no write touched goes back as it was, also with a mode or a name that a
+    later git takes from nobody (`hash-object --literally`): the ref holds it already."""
+    rows = [(name.encode("utf-8", "surrogateescape"), *entry) for name, entry in entries.items()]
+    return b"".join(mode.lstrip("0").encode() + b" " + name + b"\0" + bytes.fromhex(oid) for name, mode, _, oid in
+                    sorted(rows, key=lambda row: row[0] + b"/" * (row[2] == "tree")))
+
+
 def kit_trees(git, rev, folders):
     """({folder: its entries (kit_tree_entries), {} for a folder that commit `rev` does not have, None for one that is
     a file there}, the id of rev's top tree), of `folders` ("" for the top), in one `git cat-file --batch`. A KitFault
@@ -4031,14 +4593,34 @@ def kit_message(message):
     return ("\n".join(kept) + "\n").encode("utf-8")
 
 
+def kit_whole(git, put):
+    """A KitFault unless git reads each object of `put` ({its id: its kind}) whole, in one `git cat-file --batch`. `git
+    hash-object -w` takes one that is there for a whole one, also one that lost its bytes, and it asks for nothing that
+    a folder names: a reference moved onto such a commit, and then each later save was refused, not that one alone."""
+    r = git("cat-file", "--batch", data="".join(one + "\n" for one in put).encode())
+    said = r.stderr.decode("utf-8", "replace").strip().splitlines() or ["git ended with a fault"]
+    at, lost = 0, said[-1][-200:] if r.returncode else ""
+    for one, kind in put.items() if not lost else ():
+        head = re.compile(rb"([0-9a-f]+) ([a-z]+) ([0-9]+)\n").match(r.stdout, at)      # or "<id> missing"
+        at = head.end() + int(head[3]) + 1 if head else 0       # its bytes, and a new line after them
+        if not head or (head[1].decode(), head[2].decode()) != (one, kind) or r.stdout[at - 1:at] != b"\n":
+            lost = one
+            break
+    if lost:
+        raise KitFault(500, f"the write failed: a part that it needs is on the disk already, and lost some of its "
+                            f"bytes ({lost}). Nothing was saved")
+
+
 def kit_tree_commit(where, rev, writes, message, author=None, named=False):
     """The commit of `writes` ({path: bytes, or None for a removal}) on top of commit `rev`, made in the repository
     that git's arguments `where` name (--git-dir of the bare origin, or -C of the hub checkout) with git's plumbing
     alone, and no clone, no work tree and no index (R15 slice 4): `git cat-file --batch` reads the folders on the way to
-    the files, `git hash-object -w --stdin` writes each file, `git mktree --batch` each folder that changes, from the
-    deepest up, and `git commit-tree` the commit. (the new commit, or None when its tree is rev's own: the ref holds
-    these bytes already). Nothing moves a ref here (kit_ref_move). A Refusal for a name that git would not keep as it
-    is given (kit_names), and for a file whose place is a folder, or a folder whose place is a file."""
+    the files, `git hash-object -w --stdin` writes each file, and with `-t tree` each folder that changes, from the
+    deepest up, and `git commit-tree` the commit. git gives none of them its name before the disk has its bytes
+    (GIT_SYNCS), so a write that the disk refused leaves nothing that a second try takes for whole; `git mktree` reads
+    no such setting. (the new commit, or None when its tree is rev's own: the ref holds these bytes already). Nothing
+    moves a ref here (kit_ref_move). A Refusal for a name that git would not keep as it is given (kit_names), and for a
+    file whose place is a folder, or a folder whose place is a file."""
     program, env = kit_git()
     # the hub's own settings (no hook, no signing) and git's own objects, as each git call of the hub's
     # (GIT_OWN_SETTINGS, kit_ref_lacks: a ref of `git replace` on the origin gives no other tree for `rev`)
@@ -4055,6 +4637,7 @@ def kit_tree_commit(where, rev, writes, message, author=None, named=False):
     kit_names({f: set(e) for f, e in trees.items() if e}, {}, [one for one, data in writes.items() if data is not None],
               False)
     after = {f: dict(e or {}) for f, e in trees.items()}
+    put = {}                                # what this write makes ({id: kind}), on the disk before a ref names it
     for one, data in sorted(writes.items()):
         steps = one.split("/")
         on_the_way = ["/".join(steps[:n]) for n in range(1, len(steps))]
@@ -4074,6 +4657,7 @@ def kit_tree_commit(where, rev, writes, message, author=None, named=False):
         oid = r.stdout.decode("ascii", "replace").strip()
         if r.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid):
             raise Refusal(500, f"the hub could not commit {one}")
+        put[oid] = "blob"
         after[folder][name] = ("100644", "blob", oid)
         for n, f in enumerate(on_the_way):  # each folder on the way is one, also a new one
             parent = "/".join(steps[:n])
@@ -4082,45 +4666,32 @@ def kit_tree_commit(where, rev, writes, message, author=None, named=False):
               [one for one, data in writes.items() if data is not None], named)
     if not after[""]:
         raise Refusal(409, "the write would leave the configuration ref with no file")
-    maker = subprocess.Popen([*program, *where, "mktree", "--batch", "-z"], stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     made = None
-    try:
-        for folder in sorted(after, key=lambda f: -(f.count("/") + bool(f))):
-            if trees[folder] is None:
-                continue                    # a file at a folder's place, which no write went through: it stays
-            entries = after[folder]
-            parent, _, name = folder.rpartition("/")
-            if folder and not entries:
-                after[parent].pop(name, None)   # a folder that the write left empty goes, as git rm leaves none
-                continue
-            if any(oid is None for _, _, oid in entries.values()):
-                continue                    # never: each new folder is made before its parent (deepest first)
-            maker.stdin.write(b"".join(f"{mode} {kind} {oid}\t".encode() + entry.encode("utf-8", "surrogateescape")
-                                       + b"\0" for entry, (mode, kind, oid) in sorted(entries.items())) + b"\0")
-            maker.stdin.flush()
-            oid = maker.stdout.readline().decode("ascii", "replace").strip()
-            if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid):
-                raise Refusal(500, f"the hub could not commit {next(iter(sorted(writes)))}")
-            if folder:
-                after[parent][name] = ("040000", "tree", oid)
-            else:
-                made = oid
-    finally:
-        with contextlib.suppress(OSError):
-            maker.stdin.close()
-        try:
-            maker.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            maker.kill()
-            maker.wait()
-        for pipe in (maker.stdout, maker.stderr):
-            with contextlib.suppress(OSError):
-                pipe.close()
+    for folder in sorted(after, key=lambda f: -(f.count("/") + bool(f))):
+        if trees[folder] is None:
+            continue                    # a file at a folder's place, which no write went through: it stays
+        entries = after[folder]
+        parent, _, name = folder.rpartition("/")
+        if folder and not entries:
+            after[parent].pop(name, None)   # a folder that the write left empty goes, as git rm leaves none
+            continue
+        if any(oid is None for _, _, oid in entries.values()):
+            continue                    # never: each new folder is made before its parent (deepest first)
+        r = git("hash-object", "-t", "tree", "-w", "--literally", "--stdin", data=kit_tree_body(entries))
+        oid = r.stdout.decode("ascii", "replace").strip()
+        if r.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid):
+            raise Refusal(500, f"the hub could not commit {next(iter(sorted(writes)))}")
+        put[oid] = "tree"
+        if folder:
+            after[parent][name] = ("040000", "tree", oid)
+        else:
+            made = oid
     if made is None:
         raise Refusal(500, f"the hub could not commit {next(iter(sorted(writes)))}")
     if made == top:
         return None
+    sync_kit_objects(where, put, must=True)     # before the commit, whose own fsync puts their names on the disk
+    kit_whole(git, put)
     name, mail = (f"Fleet agent {author}", f"{author}@fleet.invalid") if author else \
         ("Fleet owner", "owner@fleet.invalid")
     r = git("commit-tree", "--no-gpg-sign", made, "-p", rev, "-F", "-", data=kit_message(message),
@@ -4129,14 +4700,24 @@ def kit_tree_commit(where, rev, writes, message, author=None, named=False):
     commit = r.stdout.decode("ascii", "replace").strip()
     if r.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
         raise KitFault(500, "git gave no id of the new commit, so nothing was written")
+    sync_kit_objects(where, [commit], must=True)
+    KIT_FORCED["move"] = rev, commit
     return commit
 
 
 def kit_is_bare(path):
     """True when `path` is a folder of this machine that holds a bare git repository: its HEAD and its objects, and no
-    work tree's .git."""
-    return isinstance(path, str) and os.path.isfile(os.path.join(path, "HEAD")) and \
-        os.path.isdir(os.path.join(path, "objects")) and not os.path.exists(os.path.join(path, ".git"))
+    work tree's .git. A KitFault where the disk does not say it: a fault read as "no" left out, with no word, what the
+    hub does for a bare origin alone."""
+    def kind(name):                     # 0: there is none
+        try:
+            return stat.S_IFMT(os.stat(os.path.join(path, name)).st_mode)
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            return 0
+        except OSError as e:
+            raise KitFault(500, f"The disk did not say what {os.path.join(path, name)} is ({e.strerror}).") from e
+    return isinstance(path, str) and kind("HEAD") == stat.S_IFREG and kind("objects") == stat.S_IFDIR and \
+        not kind(".git")
 
 
 def kit_ref_read(bare, branch):
@@ -4173,6 +4754,7 @@ def kit_ref_move(bare, branch, commit, old):
                         f"refs/heads/{branch}", commit, old], capture_output=True, text=True, timeout=60,
                        stdin=subprocess.DEVNULL, env=env)
     if r.returncode == 0:
+        sync_kit_names(bare, f"refs/heads/{branch}")
         kit_pack_later(["--git-dir", bare], bare)   # its loose objects of the hub's writes (both readers, SHOULD 2)
         return
     told = (r.stderr or r.stdout).strip()
@@ -4352,10 +4934,11 @@ def kit_commit(writes, message, author, allow, check, pushing):
             flown, FLIGHT["thread"] = FLIGHT["thread"], threading.get_ident()
     try:
         rev = first = kit_revision(fresh=True)  # no write moves the checkout outside its turn: LOCK adds nothing
-        if git_kit("status", "--porcelain", "--untracked-files=no")[1]:
-            raise Refusal(409, "the hub checkout has local changes")
         code, url, _ = git_kit("remote", "get-url", "origin")
         url = kit_origin_path(url) if code == 0 else url     # as config_kit_origin reads it
+        kit_branches_checked(url if code == 0 else None)
+        if git_kit("status", "--porcelain", "--untracked-files=no")[1]:
+            raise Refusal(409, "the hub checkout has local changes")
         branch = config_ref()
         bare = url if code == 0 and kit_is_bare(url) else None
         remote = kit_ref_read(bare, branch) if bare else None

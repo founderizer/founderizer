@@ -84,6 +84,12 @@ def start_sleeps(sleep):
     return patch.object(hub, "time", types.SimpleNamespace(**{**vars(time), "sleep": sleep}))
 
 
+def start_sleeps(sleep):
+    """`sleep` in the place of the hub's own waits (once_the_disk_does), and not of the short ones in which subprocess
+    looks whether git has ended."""
+    return patch.object(hub, "time", types.SimpleNamespace(**{**vars(time), "sleep": sleep}))
+
+
 # What a used hub holds in `~/.fleet`, and what no copy of it may ever carry. Every one of these is the shape of
 # a real credential, and `HubOnly.test_no_value_of_the_hub_s_own_files_reaches_the_copy` asks the zip, member by
 # member, whether it carries one. A later change that decided to be helpful and put these in the copy fails there.

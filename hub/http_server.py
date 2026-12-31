@@ -3671,6 +3671,11 @@ def main():
         CFG["cloud_hub_config"] = args.cloud_hub_config
     if args.parent_pipe is None and not args.no_cloud_config:
         cloud_load_config()
+    branches_lost = None
+    try:                        # what a power cut in the middle of a write left, team.json with no bytes among it
+        branches_lost = kit_cut_settled()
+    except Exception:           # it stops no start: the file is read as it is
+        print_fault()
     with open(args.team, encoding="utf-8") as f:
         TEAM.update(json.load(f))
     # The file the hub starts with has passed no check of its own: it is read, never validated. So read the rules
@@ -3767,6 +3772,8 @@ def main():
     chat_tokens_before_confirmed()      # UI-API.md 1.395: the tokens of before count as confirmed, once
     settle_stopped_calls(restored)
     settle_pings()
+    if branches_lost:
+        kit_branches_told(branches_lost)        # a branch file that names no commit: the hub changed nothing
     kit_leftovers_ended(replaced_push if restored else None, bool(restored))    # a stop's push and clones, before
     #                                                                             the ref is read
     settle_kit_push()           # before the release asks the machines, so they follow the commit that undoes it
