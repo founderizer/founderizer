@@ -22067,12 +22067,34 @@ def cmd_install_pinned(args):
     print(path)
 
 
+def start_watch(results, wait=100):
+    """The last result of an update's check: the watch over the hub's start (checks/start-watch), or nothing where it is
+    not for this update, which is every update but the one from its frozen version. It comes last and only when every
+    other check is good, because it puts something beside the hub, and the rest of `verify` changes nothing. A watch
+    that is not there is a failed check: then the hub keeps its version."""
+    import verify
+    if any(one["state"] == verify.FAIL and one["check"] not in verify.OWNER_STEPS for one in results):
+        return []
+    try:
+        done = subprocess.run([sys.executable, "-I", os.path.join(KIT, "checks", "start-watch"), "arm", KIT, HUB],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=wait)
+        if done.returncode == 0 and not done.stdout:
+            return []
+        said = json.loads(done.stdout.splitlines()[-1])
+        return [{name: said[name] for name in ("check", "state", "says", "fix")}]
+    except (OSError, subprocess.TimeoutExpired, ValueError, LookupError, TypeError) as e:
+        return [{"check": "start_watch (no answer)", "state": verify.FAIL, "fix": "",
+                 "says": f"The watch over the start did not answer: {type(e).__name__}"}]
+
+
 def cmd_verify(args):
     """PRODUCT.md 4.1: is this machine of the fleet healthy? Read-only, no root, Linux and macOS. The installers
     end with it, the app shows it as the owner's checklist, and the support duty runs it from a heartbeat."""
     import verify
     results = verify.checks(KIT, TEAM, HUB, agent=AGENT or os.environ.get("FLEET_AGENT") or None,
                             skip=("selftest",) if getattr(args, "no_selftest", False) else ())
+    if args.json and getattr(args, "no_selftest", False):       # the form in which an update asks (releases.Update)
+        results += start_watch(results)
     print(json.dumps(results, indent=2) if args.json else verify.report(results))
     sys.exit(1 if verify.failed(results) else 0)
 

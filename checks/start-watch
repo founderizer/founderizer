@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+"""A watch over the first start of a hub that leaves one frozen version, which can put that version back.
+
+    checks/start-watch arm <the update's clone> <the hub's address>     what `fleet.py verify` asks for (start_watch)
+    checks/start-watch watch <plan.json>                                the watch itself, a unit of its own
+
+The version of before is `FROM`, and no other. Its update takes a new release in a clone, runs `fleet.py verify` there
+as its last check, and moves the hub only when that check is good. So the check is the place from which the new release
+can put a watch beside the hub while the hub still runs the old code: `arm` starts it and answers `ok` only when it
+works. No watch is a check that fails, and then nothing moves.
+
+`arm` prints NOTHING when this is not such an update: another version before, a fresh install, an agent's checkout, a
+hub's checkout read by hand. The first line `here` says that it is one; from there on every doubt is a `fail`.
+
+The watch is a user unit of its own (systemd-run), because the hub's restart ends what the hub started. It waits until
+the hub's checkout holds the release, then looks every LOOK seconds at the hub's own `/health` and at its unit:
+
+    good      it answered for GOOD seconds without a gap: the watch ends
+    loop      its process ended CRASHES times: it goes back
+    dead      its unit stands still for DEAD seconds and nothing answers: it goes back
+    silent    one process lives and nothing answers for SILENT seconds: it goes back
+    unclear   none of these in START_WAIT seconds: the watch ends and touches nothing
+
+**No** is a unit that systemd gives as failed or inactive at this look, whatever the address says, or an address that
+is on this machine and gives no good answer. **Unknown** is a systemctl that gave nothing, an address that is not on
+this machine now (its private network is down), or a look for the address that failed. No way back begins on an unknown:
+after the try on the copy (below) a fresh no is needed, or in a loop one more end of the process. Without it the hub is
+left alone and the watch goes on. A hub that answers after that try is left alone too, in a loop only once. One
+exception: while the address is clearly not on this machine an end of the process is not counted, because a hub of any
+version ends then: it cannot open its address. When the look for the address failed, the end counts.
+
+SILENT is long on purpose: a release that changes the records takes its time before it answers, and a hub that is
+stopped in the middle of that would be harmed by the help. A good start on records of 6.8 GB took 4 seconds at most
+(measured), so this is 300 times that, and still less than the 30 minutes after which systemd itself ends a start.
+
+**Going back** first proves the way on a copy: the old code must read the records as the new code left them
+(`hub --check-schema`). No room for the copy, or a refusal, and nothing is touched. Then the hub stops, what it leaves
+is kept under refs/founderizer/kept/, its checkout and the configuration ref go to the commit before the release, the
+automatic updates go off, one message to the manager says what happened, and the hub starts. A file named after the
+release stays, so that the same release is not taken again (`arm` fails on it).
+
+What was changed in the checkout is saved before anything moves: when that fails, the checkout stays as it is and the
+hub starts again. Every step can run twice: a watch that ends in the middle starts again (Restart=on-failure) and goes
+on; once the version before is back it only starts the hub, and a refused start is tried until systemd takes it.
+"""
+import contextlib
+import errno
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+FROM = "e5e0d96ba414c5287c607525917caec69c4d5678"       # the only version whose update gets a watch
+CHECK = "start_watch"                                   # its name among the results of `fleet.py verify`
+UNIT, HUB_UNIT = "founderizer-start-watch", "fleet-hub"
+FOLDER = os.path.join("~", ".fleet", "start-watch")
+RECORDS = os.path.join("~", ".fleet", "pilot.db")
+BRANCH, KEPT = "refs/heads/config", "refs/founderizer/kept/"
+GIT = ("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", "-c", "user.name=Founderizer",
+       "-c", "user.email=hub@fleet.invalid")
+
+LOOK = 2                # seconds between two looks
+MOVE_WAIT = 3600        # seconds for the checks and the move, from the arming
+GONE = 30               # seconds without the update's clone, and with no move, that say "it was not taken"
+START_WAIT = 3600       # seconds for the whole start
+START_TRIES = 10        # with 5 s after each: a run of the watch is then too long for systemd's limit of 20 in 900 s
+AGE = 4 * 3600          # seconds after the arming at which a watch that failed and starts again gives up
+CRASHES = 4             # ends of the hub's process that are a loop
+DOWN = ("failed", "inactive")       # the unit's states that say: no process
+DEAD = 180              # seconds with no process and no answer
+SILENT = 1200           # seconds with a living process and no answer
+GOOD = 1200             # seconds of answers without a gap (the old process can answer for the first 300 of them)
+ROOM = 2 << 30          # bytes that stay free beside the copy of the records
+CHECK_WAIT = 600        # seconds for the old code's look at the copy
+READY_WAIT = 20         # seconds until a new watch says that it works
+SETTLE = 4              # seconds that it must live after that word
+
+
+class Stop(Exception):
+    """Why the watch cannot be armed, or why it cannot go back: one short plain line."""
+
+
+class End(Exception):
+    """The watch is over: its case, and what it says about it."""
+
+    def __init__(self, case, says):
+        super().__init__(says)
+        self.case = case
+
+
+def run(*argv, timeout=60, cwd=None, env=None):
+    """(exit code, output, error output); None is a program that did not start or did not end in time."""
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                              timeout=timeout, cwd=cwd, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, "", str(e)
+    return done.returncode, done.stdout.strip(), done.stderr.strip()
+
+
+def git(where, *args, timeout=60):
+    return run(*GIT, "-C", where, *args, timeout=timeout)
+
+
+def read_git(where, *args, timeout=60):
+    """What git says there, or Stop."""
+    code, out, err = git(where, *args, timeout=timeout)
+    if code != 0:
+        raise Stop(f"git {args[0]} failed: {(err or str(code)).splitlines()[-1][:120]}")
+    return out
+
+
+def release_at(where, commit="HEAD"):
+    """The revision of the release that a commit runs, "" for one with no release, None when it was not read."""
+    code, out, _ = git(where, "show", f"{commit}:release.json")
+    if code != 0:
+        return "" if git(where, "ls-tree", "--name-only", commit, "release.json")[:2] == (0, "") else None
+    try:
+        return str(json.loads(out)["revision"])
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def holds(where, revision, tip="HEAD"):
+    """Does this repository's tip descend from the release?"""
+    return git(where, "merge-base", "--is-ancestor", revision, tip)[0] == 0
+
+
+def unit(name):
+    """What systemd says of a user unit, or {} when it was not read."""
+    code, out, _ = run("systemctl", "--user", "show", name, "-p",
+                       "ActiveState,SubState,MainPID,NRestarts,WorkingDirectory", timeout=15)
+    return dict(line.partition("=")[::2] for line in out.splitlines()) if code == 0 else {}
+
+
+def restarts(said):
+    return int(said["NRestarts"]) if said.get("NRestarts", "").isdigit() else None
+
+
+class Straight(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def address(hub):
+    """Is the hub's address on this machine now? False: clearly not (its private network is down). None: no word."""
+    try:
+        host = urllib.parse.urlsplit(hub).hostname
+        family, kind, proto, _, where = socket.getaddrinfo(host, 0, type=socket.SOCK_STREAM)[0]
+        with socket.socket(family, kind, proto) as here:
+            here.bind(where)
+        return True
+    except OSError as e:
+        return False if e.errno == errno.EADDRNOTAVAIL else None
+
+
+def answers(hub):
+    """True: the hub answered that it is well. False: it did not. None: its address was not found on this machine, so
+    its silence says nothing about it."""
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), Straight)
+        with opener.open(hub.rstrip("/") + "/health", timeout=5) as said:
+            return said.status == 200 and json.loads(said.read(65536)).get("ok") is True
+    except (OSError, ValueError, AttributeError):
+        pass
+    return False if address(hub) else None
+
+
+def size(records):
+    """The bytes of the records and of their log, which can be away; records that are not there are an error."""
+    return os.path.getsize(records) + (os.path.getsize(records + "-wal") if os.path.exists(records + "-wal") else 0)
+
+
+def room(records):
+    """Stop when the disk does not hold a copy of the records and ROOM beside it."""
+    need, free = size(records) + ROOM, shutil.disk_usage(os.path.dirname(records)).free
+    if free < need:
+        raise Stop(f"no room on the disk: a copy needs {need >> 20} MB and {free >> 20} MB are free")
+
+
+# ---------------------------------------------------------------- the arming, inside the update's last check
+
+
+def told(clone):
+    """(the hub's checkout, the released revision, the commit before it) for the one update that gets a watch, else
+    None. It reads and changes nothing."""
+    if not os.path.isdir(os.path.join(clone, ".git")):
+        return None
+    commits = read_git(clone, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    if len(commits) != 3:
+        return None
+    was = release_at(clone, commits[1])
+    if was is None:
+        raise Stop("the release of before was not read")        # a doubt here is no "not such an update"
+    if was != FROM:
+        return None
+    kit = read_git(clone, "config", "--default", "", "--get", "remote.origin.url")
+    if not (os.path.isabs(kit) and os.path.isdir(os.path.join(kit, ".git"))):
+        return None             # an agent's checkout, and the hub's own: their origin is a bare repository or an address
+    if holds(kit, commits[0]):
+        return None             # a clone of a hub that moved already
+    takes = release_at(clone)
+    if not takes:
+        raise Stop("the release to take was not read")
+    if takes != commits[2]:
+        return None
+    return kit, commits[2], commits[1]
+
+
+def bare_of(kit, base):
+    """The folder of the repository whose configuration ref the hub's machines read, or Stop."""
+    said = read_git(kit, "ls-remote", "origin", BRANCH, timeout=30).split()
+    for folder in (git(kit, "config", "--get", "remote.origin.url")[1], kit.rstrip("/") + ".git"):
+        folder = folder[len("file://"):] if folder.startswith("file://") else folder
+        if os.path.isabs(folder) and git(folder, "rev-parse", "--is-bare-repository")[1] == "true":
+            tip = read_git(folder, "rev-parse", "--verify", BRANCH)
+            if said and tip == said[0] and holds(folder, base, BRANCH):
+                return folder
+    raise Stop("the repository of the configuration ref was not found on this machine")
+
+
+def went(revision):
+    """The file that says that the hub came back from this release."""
+    return os.path.join(os.path.expanduser(FOLDER), "went-" + revision[:12])
+
+
+def arm(clone, hub):
+    about = told(os.path.abspath(clone))
+    if about is None:
+        return 0
+    print("here", flush=True)
+    try:
+        says = start(os.path.abspath(clone), hub, *about)
+        said = {"check": CHECK, "state": "ok", "says": says, "fix": ""}
+    except (Stop, OSError, sqlite3.Error, ValueError) as e:
+        why = " ".join(str(e).split())[:200]
+        said = {"check": f"{CHECK} ({why})", "state": "fail", "says": f"The watch over the start is not there: {why}",
+                "fix": "Nothing was changed. The next update tries again."}
+    print(json.dumps(said), flush=True)
+    return 0
+
+
+def start(clone, hub, kit, revision, base):
+    """Put the watch beside the hub, and say so only once it works."""
+    records, folder = os.path.expanduser(RECORDS), os.path.expanduser(FOLDER)
+    if os.path.lexists(went(revision)):
+        raise Stop(f"this hub came back from release {revision[:12]} before")
+    service = unit(HUB_UNIT)
+    if service.get("ActiveState") != "active":
+        raise Stop(f"{HUB_UNIT} is not an active user unit")
+    if os.path.realpath(service.get("WorkingDirectory", "")) != os.path.realpath(kit):
+        raise Stop(f"{HUB_UNIT} runs from another folder than {kit}")
+    if not holds(kit, base):
+        raise Stop("the hub's checkout does not hold the commit before the release")
+    bare = bare_of(kit, base)
+    if answers(hub) is not True:
+        raise Stop("the hub does not answer now")
+    room(records)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    os.chmod(folder, 0o700)
+    run("systemctl", "--user", "stop", UNIT + ".service", timeout=30)        # one watch at a time
+    run("systemctl", "--user", "reset-failed", UNIT + ".service", timeout=15)
+    program, plan, ready = (os.path.join(folder, name) for name in ("start-watch", "plan.json", "ready"))
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(ready)
+    shutil.copyfile(os.path.abspath(__file__), program)
+    nonce = os.urandom(12).hex()
+    write(plan, {"nonce": nonce, "clone": clone, "hub": hub, "kit": kit, "bare": bare, "revision": revision,
+                 "base": base, "records": records, "armed": time.time()})
+    keep = [f"--setenv={name}={os.environ[name]}" for name in ("PATH", "FLEET_TEAMS_DIR") if os.environ.get(name)]
+    code, _, err = run("systemd-run", "--user", "--quiet", "--collect", "--unit=" + UNIT, "-p", "Restart=on-failure",
+                       "-p", "RestartSec=5", "-p", "StartLimitIntervalSec=900", "-p", "StartLimitBurst=20", *keep,
+                       sys.executable, "-I", program, "watch", plan, timeout=30)
+    if code != 0:
+        raise Stop(f"its unit did not start: {(err or str(code)).splitlines()[-1][:120]}")
+    try:
+        end = time.monotonic() + READY_WAIT
+        while read(ready).get("nonce") != nonce:
+            if time.monotonic() > end:
+                raise Stop("its unit started and did not say that it works")
+            time.sleep(0.2)
+        time.sleep(SETTLE)
+        now = unit(UNIT + ".service")
+        if now.get("ActiveState") != "active" or now.get("MainPID") != str(read(ready).get("pid")):
+            raise Stop("its unit started and ended at once")
+    except Stop:
+        run("systemctl", "--user", "stop", UNIT + ".service", timeout=30)
+        raise
+    return f"A watch waits for the hub's start on release {revision[:12]} (unit {UNIT})."
+
+
+def write(path, what):
+    with open(path + ".new", "w", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+        json.dump(what, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".new", path)
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            said = json.load(f)
+        return said if isinstance(said, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+# ---------------------------------------------------------------- the watch
+
+
+class Judge:
+    """What the looks at a start say, with the clock given to it: no word, or the case."""
+
+    def __init__(self, now, count):
+        self.began = self.answered = now
+        self.since = self.down = None
+        self.count, self.ends, self.spared = count, 0, False
+
+    def look(self, now, ok, state, count, away=False):
+        """ok: `answers`; state: the unit's ActiveState or None; count: its restarts or None; away: the address is clearly
+        not on this machine, and then no end is counted. What was not read says nothing: without a word on the address
+        the time of `silent` begins again, without the unit's state the time of `dead` does and `silent` waits."""
+        if count is not None:
+            if self.count is not None and count > self.count and not away:
+                self.ends += count - self.count
+            self.count = count
+        if ok is not False:
+            self.answered = now
+        self.since = (now if self.since is None else self.since) if ok else None
+        if ok or state not in DOWN:
+            self.down = None
+        elif self.down is None:
+            self.down = now
+        if self.ends >= CRASHES:
+            return "loop"
+        if self.down is not None and now - self.down >= DEAD:
+            return "dead"
+        if now - self.answered >= SILENT and state is not None:
+            return "silent"
+        if self.since is not None and now - self.since >= GOOD:
+            return "good"
+        return "unclear" if now - self.began >= START_WAIT else None
+
+    def stands(self, case, ok, state, more):
+        """Does the case hold by this one look after the try on the copy? more: its process ended again since."""
+        if state is None:
+            return False
+        if ok or ok is None and state not in DOWN:
+            return case == "loop" and (more or bool(ok) and self.spared)
+        return state in DOWN or case != "dead"
+
+    def again(self, case):
+        """The watch goes on. An answer spares a loop once (case "loop"; None: no answer, only no word against it): the
+        next end of its process is a loop again, and then an answer between two ends is no way out of it."""
+        self.spared = self.spared or case == "loop"
+        self.ends = min(self.ends, CRASHES - 1)
+        self.down = None
+
+
+class Watch:
+    def __init__(self, plan):
+        self.plan, self.folder = plan, os.path.expanduser(FOLDER)
+        self.kit, self.bare, self.records = plan["kit"], plan["bare"], plan["records"]
+        self.revision, self.base = plan["revision"], plan["base"]
+
+    def say(self, text):
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC {' '.join(str(text).split())}"
+        print(line, flush=True)
+        with contextlib.suppress(OSError), open(os.path.join(self.folder, "log.txt"), "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    def look(self):
+        said, ok = unit(HUB_UNIT), answers(self.plan["hub"])
+        return ok, said.get("ActiveState"), restarts(said), ok is None and address(self.plan["hub"]) is False
+
+    def run(self):
+        """Until the case is known. The exit code is 0 for each of them: only a fault of its own starts it again."""
+        try:
+            if time.time() - self.plan["armed"] >= AGE:
+                raise End("too old", f"armed more than {AGE} s ago; nothing more is touched")
+            if os.path.exists(went(self.revision)):         # this watch ended in the middle of its way back
+                self.say("goes on with the way back that it began")
+                raise self.put_back(read(went(self.revision)))
+            self.watch_start(self.wait_for_move())
+        except End as e:
+            self.say(f"END {e.case}: {e}")
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(self.folder, "ready"))
+        return 0
+
+    def wait_for_move(self):
+        """Until the hub's checkout holds the release. The count of the unit's restarts at that moment. A watch that
+        failed and started again asks no healthy hub any more: the hub's silence can be the case that it is for."""
+        ok, state, count, _ = self.look()
+        ready = os.path.join(self.folder, "ready")
+        if read(ready).get("nonce") != self.plan["nonce"]:
+            if ok is not True or state != "active" or count is None:
+                raise RuntimeError(f"the first look failed: answers {ok}, unit {state}, restarts {count}")
+            write(ready, {"nonce": self.plan["nonce"], "pid": os.getpid()})
+            self.say(f"armed for release {self.revision[:12]}; the hub runs {self.base[:12]}")
+        else:
+            self.say("the watch started again after a fault of its own")
+        gone = None
+        while not holds(self.kit, self.revision):
+            if time.time() - self.plan["armed"] >= MOVE_WAIT:
+                raise End("not moved", f"the hub did not take the release in {MOVE_WAIT} s; nothing was touched")
+            if os.path.isdir(self.plan["clone"]) or holds(self.bare, self.revision, BRANCH):
+                gone = None
+            else:
+                gone = time.monotonic() if gone is None else gone
+                if time.monotonic() - gone >= GONE:
+                    raise End("not taken", "the update ended without this release; nothing was touched")
+            time.sleep(LOOK)
+            now = restarts(unit(HUB_UNIT))
+            count = count if now is None else now
+        self.say("the hub's checkout holds the release: the start is watched from now on")
+        return count
+
+    def watch_start(self, count):
+        judge = Judge(time.monotonic(), count)
+        said, read_at = None, 0
+        while True:
+            ok, state, count, away = self.look()
+            now = time.monotonic()
+            case = judge.look(now, ok, state, count, away)
+            line = f"answers {'yes' if ok else 'not read' if ok is None else 'no'}, unit {state}, ends {judge.ends}"
+            if line != said:
+                self.say(line)
+                said = line
+            if now - read_at >= 30:
+                read_at = now
+                runs = release_at(self.kit)
+                if runs is not None and runs != self.revision:
+                    raise End("another release", f"the hub's checkout runs {runs[:12] or 'no release'} now; nothing was "
+                                                 f"touched")
+            if case == "good":
+                raise End("good", f"the hub answered for {GOOD} s without a gap; nothing was touched")
+            if case == "unclear":
+                raise End("unclear", f"no clear word in {START_WAIT} s; nothing was touched")
+            if case:
+                self.go_back(case, judge)
+            time.sleep(LOOK)
+
+    # ------------------------------------------------------------ the way back
+
+    def go_back(self, case, judge):
+        """End, or back to the watching when the hub is there after all."""
+        self.say(f"case {case}: the way back is tried on a copy first")
+        ends = judge.ends
+        try:
+            taken = self.taken()
+            shape = self.try_copy(taken)
+        except Stop as e:
+            raise End("no way back", f"{case}, and {e}; nothing was touched") from None
+        ok, state, count, away = self.look()
+        judge.look(time.monotonic(), ok, state, count, away)
+        if not judge.stands(case, ok, state, judge.ends > ends):
+            why = "the hub answers again" if ok else f"what was read just now does not say {case}"
+            self.say(f"{why}: nothing was touched, the watch goes on")
+            judge.again(case if ok else None)
+            return
+        about = {"case": case, "began": time.time(), "shape": shape, "taken": taken,
+                 "stamp": time.strftime("%Y%m%d-%H%M%S", time.gmtime())}
+        write(went(self.revision), about)
+        raise self.put_back(about)
+
+    def taken(self):
+        """The hub's own commit that took the release; its first parent is what the hub ran before."""
+        for line in read_git(self.kit, "rev-list", "--first-parent", "--parents", "-n", "50", "HEAD").splitlines():
+            commits = line.split()
+            if len(commits) == 3 and commits[2] == self.revision:
+                if release_at(self.kit, commits[1]) != FROM:
+                    raise Stop("the commit before the release is another version")
+                return commits[0]
+        raise Stop("the commit that took the release was not found")
+
+    def try_copy(self, taken):
+        """The old code reads a copy of the records as they are now. It gives the shape of the records that it read."""
+        room(self.records)
+        work = os.path.join(self.folder, "work")
+        shutil.rmtree(work, ignore_errors=True)
+        os.mkdir(work, 0o700)
+        try:
+            copy, code = os.path.join(work, "records.db"), os.path.join(work, "code")
+            os.close(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            address = "file:" + urllib.parse.quote(self.records) + "?mode=ro"
+            with contextlib.closing(sqlite3.connect(address, uri=True, timeout=60)) as source, \
+                    contextlib.closing(sqlite3.connect(copy)) as target:
+                shape = source.execute("PRAGMA schema_version").fetchone()[0]
+                target.execute("PRAGMA journal_mode=OFF")
+                target.execute("PRAGMA synchronous=OFF")
+                source.backup(target)
+            with open(copy, "r+b") as f:
+                if f.read(20)[18:20] == b"\x02\x02":        # a copy is no file with a log beside it
+                    f.seek(18)
+                    f.write(b"\x01\x01")
+            read_git(self.folder, "clone", "-q", "--shared", "--template=", "--no-checkout", self.kit, code, timeout=300)
+            read_git(code, "checkout", "-q", "--detach", taken + "^1", timeout=300)
+            ended, out, err = run(sys.executable, "-m", "hub", "--check-schema", copy, timeout=CHECK_WAIT, cwd=code,
+                                  env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+            if ended != 0 or not re.search(r"schema check: 0 steps refused\.$", out):
+                last = (out or err or "no word").splitlines()[-1][:160]
+                raise Stop(f"the old code does not read the records ({last})")
+            self.say(f"the old code reads a copy of the records ({size(copy) >> 20} MB)")
+            return shape
+        except (OSError, sqlite3.Error) as e:
+            raise Stop(f"no copy of the records could be made ({e})") from None
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def put_back(self, about):
+        """The End of a way back. Each step is done already or done now: it can run again from its first line."""
+        taken, case = about["taken"], about["case"]
+        base = read_git(self.kit, "rev-parse", "--verify", taken + "^1")
+        if about.get("moved"):      # a watch that ended after the move: the hub can run already, and nothing stops it
+            return self.back(about, base)
+        self.stop_hub()
+        tip = read_git(self.kit, "rev-parse", "--verify", "HEAD")
+        try:
+            if self.shape() != about["shape"]:              # the new code changed them after the copy
+                self.say("the records changed their shape since the copy: the old code reads them again")
+                about["shape"] = self.try_copy(taken)
+                write(went(self.revision), about)
+            self.unlock()
+            saved = dict(about, kept=sorted({*about.get("kept", []), *self.keep(about, tip, base)}))
+            write(went(self.revision), saved)
+            about = saved
+            self.move(tip, base)
+        except (Stop, OSError, sqlite3.Error) as e:
+            says = f"{case}, and {e}; the hub was started again as it was"
+            if "kept" in about:     # else nothing moved, and the checkout can hold the only copy of a change
+                git(self.kit, "reset", "-q", "--hard", tip, timeout=300)
+                says += f" (kept: {', '.join(about['kept']) or 'nothing'})"
+            self.start_hub()
+            return End("no way back", says)
+        self.note(about, ", ".join(about["kept"]) or "nothing", base)
+        with contextlib.suppress(OSError):          # not written: a watch that ends from here on stops the hub once more
+            write(went(self.revision), dict(about, moved=True))
+        return self.back(about, base)
+
+    def back(self, about, base):
+        """The End of a way back whose version of before is in place: the hub's start, and its answer."""
+        case, kept = about["case"], ", ".join(about["kept"]) or "nothing"
+        self.start_hub()
+        end = time.monotonic() + 600
+        while answers(self.plan["hub"]) is not True:
+            if time.monotonic() > end:
+                return End("went back", f"{case}; the hub is on {base[:12]} again and does not answer yet")
+            time.sleep(LOOK)
+        return End("went back", f"{case}; the hub answers on {base[:12]} again, {time.time() - about['began']:.0f} s after "
+                                f"the word to go back; what it left is kept as {kept}")
+
+    def shape(self):
+        address = "file:" + urllib.parse.quote(self.records) + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(address, uri=True, timeout=60)) as records:
+            return records.execute("PRAGMA schema_version").fetchone()[0]
+
+    def stop_hub(self):
+        for _ in range(3):
+            run("systemctl", "--user", "stop", HUB_UNIT, timeout=90)
+            if unit(HUB_UNIT).get("ActiveState") in ("inactive", "failed"):
+                self.say("the hub is stopped")
+                return
+            time.sleep(LOOK)
+        raise RuntimeError("the hub does not stop")
+
+    def start_hub(self):
+        """Until systemd takes the start. Else this watch fails, and its next run (Restart=on-failure) goes on here."""
+        for _ in range(START_TRIES):
+            run("systemctl", "--user", "reset-failed", HUB_UNIT, timeout=15)
+            code, _, err = run("systemctl", "--user", "start", "--no-block", HUB_UNIT, timeout=30)
+            self.say("the hub starts" if code == 0 else f"the hub's start was refused: {err}")
+            if code == 0:
+                return
+            time.sleep(5)
+        raise RuntimeError("the hub's start was refused each time")
+
+    def unlock(self):
+        """No git can save the checkout under a lock. The hub that held it is stopped: after 30 s it has no owner."""
+        lock = os.path.join(self.kit, ".git", "index.lock")
+        for _ in range(6):
+            if not os.path.lexists(lock):
+                return
+            time.sleep(5)
+        with contextlib.suppress(OSError):
+            os.remove(lock)
+
+    def keep(self, about, tip, base):
+        """A name for each commit that the way back leaves, and for what was changed in the checkout with no commit: this
+        one only before the first move, because a move that ended in the middle looks like a change."""
+        names, stamp = [], about["stamp"]
+        for where, ref in ((self.kit, "HEAD"), (self.bare, BRANCH)):
+            left = read_git(where, "rev-parse", "--verify", ref)
+            if left != base:
+                read_git(where, "update-ref", f"{KEPT}{stamp}-{left[:12]}", left)
+                names.append(f"{KEPT}{stamp}-{left[:12]}")
+        if tip != base and "kept" not in about:
+            loose = read_git(self.kit, "stash", "create", timeout=120)          # Stop, when it was not saved
+            if loose:
+                read_git(self.kit, "update-ref", f"{KEPT}{stamp}-loose", loose)
+                names.append(f"{KEPT}{stamp}-loose")
+        return names
+
+    def move(self, tip, base):
+        """The checkout and the configuration ref to the commit before the release."""
+        for turn in range(12):
+            code, _, err = git(self.kit, "reset", "-q", "--hard", base, timeout=300)
+            if code == 0:
+                break
+            if turn == 6:           # the hub that held it is stopped: a lock that is still there has no owner
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(self.kit, ".git", "index.lock"))
+            time.sleep(5)
+        else:
+            raise Stop(f"the checkout did not go back: {(err or str(code)).splitlines()[-1][:120]}")
+        left = read_git(self.bare, "rev-parse", "--verify", BRANCH)
+        if left != base:
+            read_git(self.bare, "update-ref", BRANCH, base, left)
+        self.say(f"the checkout and the configuration ref are on {base[:12]} (from {tip[:12]})")
+
+    def note(self, about, kept, base):
+        """Automatic updates off, and one message to the manager: the only writes in the records. Without them the hub
+        starts all the same: the file of the release already keeps it from being taken again."""
+        began = time.strftime("%H:%M:%S", time.gmtime(about["began"]))
+        text = (f"[hub] The start on release {self.revision[:12]} failed ({about['case']}). At {began} UTC the watch put "
+                f"the version before back ({base[:12]}). Automatic updates are off. What it left is kept as "
+                f"{kept}. Its log: {os.path.join(FOLDER, 'log.txt')}")
+        try:
+            with open(os.path.join(self.kit, "team.json"), encoding="utf-8") as f:
+                agents = json.load(f)["agents"]
+            who = next((name for name, one in agents.items() if one.get("role") == "manager"), "manager")
+            with contextlib.closing(sqlite3.connect(self.records, timeout=60)) as records, records:
+                if records.execute("SELECT 1 FROM events WHERE text=?", (text,)).fetchone():
+                    return
+                now = time.time()
+                records.execute("INSERT INTO kv(k,v) VALUES('releases_auto','0') ON CONFLICT(k) DO UPDATE SET v='0'")
+                records.execute("INSERT INTO log(ts,agent,what) VALUES(?,'hub',?)", (now, text[len("[hub] "):][:400]))
+                records.execute("INSERT INTO events(agent,kind,task,text,created,extra) VALUES(?,'say',NULL,?,?,'{}')",
+                                (who, text, now))
+            self.say("the records: automatic updates off, one message to the manager")
+        except (OSError, ValueError, KeyError, AttributeError, sqlite3.Error) as e:
+            self.say(f"the note in the records was not written: {e}")
+
+
+def main(argv):
+    if len(argv) == 3 and argv[0] == "arm":
+        return arm(argv[1], argv[2])
+    if len(argv) == 2 and argv[0] == "watch":
+        os.umask(0o077)
+        return Watch(read(argv[1])).run()
+    print("usage: start-watch arm <clone> <hub address> | start-watch watch <plan.json>", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
