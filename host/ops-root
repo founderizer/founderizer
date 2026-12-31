@@ -3891,11 +3891,12 @@ LOOK_KEYS = tuple(p for p in HIDDEN if p not in ("/var/www", "/srv", "/opt", "/h
 LOOK_NAMES = (
     ".env", ".env.*", ".env-*", "env.*", "*.env", ".envrc", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore",
     "*.ppk", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", ".npmrc", ".netrc", ".pgpass", ".my.cnf",
-    ".git-credentials", ".htpasswd", ".dockercfg", "auth.json", "credentials*", ".credentials*", "*-credentials.json",
+    ".git-credentials", "*htpasswd*", ".dockercfg", "auth.json", "credentials*", ".credentials*", "*-credentials.json",
     "service-account*.json", "secrets.*", "kubeconfig", "*.kubeconfig", "terraform.tfstate*", "*.tfvars",
     "wp-config.php", "appsettings*.json", "web.config", "database.yml", "application.properties", "application*.yml",
     "application*.yaml", "parameters.yml", "local_settings*", "acme.json", "alertmanager.yml", "alertmanager.yaml",
-    "grafana.ini", "*.sqlite", "*.sqlite3", "*.db", "*.sql", "*.sql.gz", "*.dump")
+    "grafana.ini", "*.sqlite", "*.sqlite3", "*.db", "*.sql", "*.sql.gz", "*.dump", "pass", "*[-_.]pass",
+    "*[-_.]passwd", "*pass.txt", "*passwd.txt", "sasl_passwd*")
 # A folder with one of these names is hidden whole and not walked: a store of keys, or a mass of files that the
 # agent has in its repository, whose test keys would fill the list. A Python cache folder is not one of them: it
 # holds no key file, each one costs the unit a path (803 of the 1,180 paths of one real server), and the compiled
@@ -3908,6 +3909,16 @@ LOOK_DIRS = frozenset(("secrets", ".ssh", ".aws", ".gnupg", ".docker", ".kube", 
 # the walk of a server with 118,000 entries took 6 to 13 seconds for each look, and under 1 second without them
 # (14 November 2026).
 LOOK_NAME = re.compile("|".join(fnmatch.translate(pattern) for pattern in LOOK_NAMES))
+# And a name with one of these words anywhere in it, as restic-password, the password file of a server's backups: it
+# is hidden with any ending that is not in LOOK_PASSWORD_CODE, and in any folder that is not in LOOK_PASSWORD_RULES.
+# "passwd" is no such word: /etc/passwd and the package files of the program passwd hold no password.
+LOOK_PASSWORD_WORDS = ("password", "passphrase")
+LOOK_PASSWORD_RULES = ("/etc/pam.d", "/var/lib/pam")    # the system's rules for passwords (common-password)
+# An app's code and pages (forgot-password.tsx), and units, which look_units hides when they hold a value themselves.
+# ".map" alone is no ending of code: a mail server's table of passwords can have it (sasl_password.map).
+LOOK_PASSWORD_CODE = (".php", ".py", ".rb", ".erb", ".go", ".rs", ".java", ".kt", ".cs", ".swift", ".js", ".mjs", ".cjs",
+                      ".jsx", ".ts", ".tsx", ".vue", ".svelte", ".html", ".css", ".scss", ".sass", ".less", ".js.map",
+                      ".mjs.map", ".cjs.map", ".css.map", ".service", ".socket", ".timer", ".path")
 # A folder whose name starts so is hidden whole too: a runner's folder is named after its repository.
 LOOK_DIR_STARTS = ("actions-runner",)
 LOOK_DATA = frozenset(("PG_VERSION", "ibdata1"))        # a file of a database's own folder, wherever that folder is
@@ -4031,6 +4042,15 @@ def look_hideable(path):
     if any(norm == t or norm.startswith(t + "/") for t in LOOK_SYSTEM_TREES):
         return False
     return True
+
+
+def look_secret_name(low, folder):
+    """True for a file or a link that a look hides for its name (in lower case) in this folder."""
+    if LOOK_NAME.match(low):
+        return True
+    if any(word in low for word in LOOK_PASSWORD_WORDS):
+        return folder not in LOOK_PASSWORD_RULES and not low.endswith(LOOK_PASSWORD_CODE)
+    return low == "config.php" and folder.endswith("/bootstrap/cache")
 
 
 def look_secret_inode(path, entry=None):
@@ -4313,8 +4333,8 @@ def look_names(known, seed_inodes=()):
                 continue
             low = e.name.lower()
             if e.is_symlink():
-                if not in_certs and (low in LOOK_DIRS or low.startswith(LOOK_DIR_STARTS) or LOOK_NAME.match(low) or
-                                     (low == "config.php" and folder.endswith("/bootstrap/cache"))):
+                if not in_certs and (low in LOOK_DIRS or low.startswith(LOOK_DIR_STARTS) or
+                                     look_secret_name(low, folder)):
                     target = look_realpath(path)        # canonical os.path.realpath target bounded inside ROOT
                     if target and look_hideable(target):
                         linked.append(target)
@@ -4336,8 +4356,9 @@ def look_names(known, seed_inodes=()):
                 pair = look_secret_inode(path, e)
                 if pair is not None:
                     secret_inodes.add(pair)
-            elif (("." in low or low.startswith(("id_", "credentials", "kubeconfig", "local_settings"))) and
-                  (LOOK_NAME.match(low) or (low == "config.php" and folder.endswith("/bootstrap/cache")))):
+            elif (("." in low or "pass" in low or
+                   low.startswith(("id_", "credentials", "kubeconfig", "local_settings"))) and
+                  look_secret_name(low, folder)):
                 matches.append(path)
                 ext = low.rpartition(".")[2]
                 endings[ext] += 1
@@ -5051,7 +5072,7 @@ class LookFuse:
                             if e.is_symlink() or e.name in subfolders:
                                 continue
                             el = e.name.lower()
-                            if LOOK_NAME.match(el) or (el == "config.php" and folder.endswith("/bootstrap/cache")):
+                            if look_secret_name(el, folder):
                                 matches += 1
                                 ext = el.rpartition(".")[2]
                                 endings[ext] += 1
@@ -5084,7 +5105,7 @@ class LookFuse:
             if os.path.isdir(P(target)) and not os.path.islink(P(target)):
                 if self._dynamic_dir_hidden(target):
                     return True
-            elif LOOK_NAME.match(low) or (low == "config.php" and folder.endswith("/bootstrap/cache")):
+            elif look_secret_name(low, folder):
                 return True
         try:
             st = os.lstat(P(target))
@@ -5160,8 +5181,7 @@ class LookFuse:
         if stat.S_ISLNK(st.st_mode):
             target = look_realpath(path)
             if not in_certs and not skipped and (low in LOOK_DIRS or low.startswith(LOOK_DIR_STARTS) or
-                                                 LOOK_NAME.match(low) or
-                                                 (low == "config.php" and folder.endswith("/bootstrap/cache"))):
+                                                 look_secret_name(low, folder)):
                 if target and look_hideable(target):
                     self._add_hidden_path(target)
                     pair = look_secret_inode(target)
@@ -5179,7 +5199,7 @@ class LookFuse:
         if stat.S_ISREG(st.st_mode):
             if (st.st_dev, st.st_ino) in self.hidden_inodes and look_hideable(path):
                 return "EMPTY_FILE", None
-            if not skipped and (LOOK_NAME.match(low) or (low == "config.php" and folder.endswith("/bootstrap/cache"))):
+            if not skipped and look_secret_name(low, folder):
                 self._add_hidden_inode((st.st_dev, st.st_ino))
                 return "EMPTY_FILE", None
             return "REG", st

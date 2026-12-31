@@ -3226,6 +3226,97 @@ class Look(HostCase):
             self.assertEqual(bool(ROOT.LOOK_NAME.match(low)),
                              any(fnmatch.fnmatchcase(low, pattern) for pattern in ROOT.LOOK_NAMES), repr(name))
 
+    PASSWORD_FILES = (
+        "/etc/backup/restic-password", "/etc/backup/a/restic_password", "/etc/backup/b/RESTIC-PASSWORD.txt",
+        "/etc/backup/c/restic-password.bak", "/etc/backup/d/.restic-password.swp", "/etc/backup/e/borg-passphrase",
+        "/etc/nginx/htpasswd", "/etc/sync/rsync.passwd", "/opt/db/db-passwd", "/srv/tool/restic.pass",
+        "/srv/tool/a/restic-pass", "/srv/tool/b/.vault_pass", "/srv/tool/c/vault_pass.txt", "/srv/tool/d/password",
+        "/srv/tool/e/passwords.json", "/srv/tool/f/pass.txt", "/srv/tool/g/passwd.txt", "/usr/local/etc/restic-password",
+        "/usr/local/sbin/print-password", "/var/cache/debconf/passwords.dat", "/srv/tool/h/pass",
+        "/etc/postfix/sasl_password.map", "/etc/postfix/sasl/sasl_passwd.lmdb",
+        # a harmless folder or ending takes back the words for a password only, and no other name of the list
+        "/etc/pam.d/common-password.key", "/srv/web/password.env", "/srv/web/credentials-password.js")
+    PASSWORD_CODE = (               # each ending of code, of a page or of a unit that takes back the words
+        ".php .py .rb .erb .go .rs .java .kt .cs .swift .js .mjs .cjs .jsx .ts .tsx .vue .svelte .html .css .scss .sass "
+        ".less .js.map .mjs.map .cjs.map .css.map .service .socket .timer .path").split()
+    PASSWORD_WORDS_ONLY = (         # the exceptions: each one holds no password, and a look shows it
+        "/etc/pam.d/common-password", "/etc/pam.d/common-password.dpkg-dist", "/var/lib/pam/password",
+        "/etc/pam.d/passwd", "/etc/pam.d/chpasswd", "/etc/passwd", "/etc/cron.daily/passwd",
+        "/etc/systemd/system/rotate-password.service", "/etc/systemd/system/rotate-password.timer",
+        "/srv/web/app/PasswordController.php", "/srv/web/app/reset_password.py", "/srv/web/app/forgot-password.tsx",
+        "/srv/web/app/forgot-password.html", "/srv/web/app/bypass", "/srv/web/app/compass.md",
+        "/var/lib/dpkg/info/base-passwd.list", *("/srv/web/code/reset-password" + ending for ending in PASSWORD_CODE))
+
+    def test_a_password_file_is_hidden_by_its_name_on_a_host_with_no_list_of_its_own(self):
+        """24 December 2026: a look could read the password file of a server's backups, because no name of the list
+        fits restic-password. The list of the walk and the live view each hide it alone, and neither hides a file that
+        only has the word in its name: the system's own rules for passwords, and an app's code."""
+        self.tree({"/proc/self/mounts": "/dev/sda1 / ext4 rw 0 0\n"})
+        self.tree({path: "made-up text\n" for path in self.PASSWORD_FILES + self.PASSWORD_WORDS_ONLY
+                   if path != "/etc/passwd"})
+        self.tree({"/etc/passwd": "deploy:x:1001:1001::/home/deploy:/bin/bash\n"})
+        self.assertEqual(ROOT.hidden_paths(), sorted(ROOT.HIDDEN))      # nobody hid a path here by hand
+        deny = ROOT.look_deny()
+        _fuse, _call, _node, _names, content = self.fuse_wire(roots=("/etc", "/opt", "/srv", "/usr", "/var"))
+        for path in self.PASSWORD_FILES:
+            with self.subTest("hidden", path=path):
+                self.assertIn(path, deny["paths"])
+            with self.subTest("hidden in the live view", path=path):
+                self.assertEqual(len(content(path)), 0)
+        for path in self.PASSWORD_WORDS_ONLY:
+            with self.subTest("shown", path=path):
+                self.assertFalse(any(path == p or path.startswith(p + "/") for p in deny["paths"]))
+            with self.subTest("shown in the live view", path=path):
+                self.assertEqual(content(path), open(self.tmp + path, "rb").read())
+        self.assertEqual(deny["whole"], [])
+        self.assertEqual(sorted(ROOT.LOOK_PASSWORD_CODE), sorted(self.PASSWORD_CODE))   # each exception is named here
+
+    def test_a_link_with_a_password_s_name_hides_what_it_leads_to(self):
+        self.tree({"/proc/self/mounts": "/dev/sda1 / ext4 rw 0 0\n", "/etc/passwd": "",
+                   "/srv/store/first": "made-up text\n", "/srv/store/second": "made-up text\n",
+                   "/srv/store/mail-password": "made-up text\n"})
+        os.makedirs(self.tmp + "/srv/web")
+        os.symlink("../store/mail-password", self.tmp + "/srv/web/mail")
+        os.symlink("../store/first", self.tmp + "/srv/web/db-password")
+        os.symlink("../store/second", self.tmp + "/srv/web/password.php")
+        paths = ROOT.look_deny()["paths"]
+        self.assertIn("/srv/store/first", paths)
+        self.assertNotIn("/srv/store/second", paths)
+        fuse, _call, _node, _names, content = self.fuse_wire(roots=("/srv",))
+        self.assertEqual(fuse._classify("/srv/web/mail")[0], "EMPTY_FILE")      # a plain name, by what it leads to
+        self.assertEqual(fuse._classify("/srv/web/password.php")[0], "SYMLINK")
+        self.assertEqual(len(content("/srv/web/db-password")), 0)
+        self.assertEqual(len(content("/srv/store/first")), 0)
+        self.assertEqual(content("/srv/store/second"), b"made-up text\n")
+
+    def test_a_folder_with_many_password_files_is_hidden_whole_and_a_folder_of_code_is_not(self):
+        many = range(ROOT.LOOK_ALIKE + 1)
+        self.tree({"/proc/self/mounts": "/dev/sda1 / ext4 rw 0 0\n", "/etc/passwd": ""})
+        self.tree({f"/srv/store/user{i}-password.txt": "made-up text\n" for i in many})
+        self.tree({f"/srv/web/app/password-{i}.tsx": "made-up text\n" for i in many})
+        self.tree({"/srv/store/readme": "made-up text\n", "/srv/web/app/index.tsx": "made-up text\n"})
+        self.assertEqual(ROOT.look_deny()["whole"], ["/srv/store"])
+        _fuse, _call, _node, names, content = self.fuse_wire(roots=("/srv",))
+        self.assertEqual(names("/srv/store"), set())
+        self.assertEqual(content("/srv/web/app/password-1.tsx"), b"made-up text\n")
+
+    def test_each_name_of_the_list_is_hidden_by_the_walk_and_by_the_live_view(self):
+        """The walk matches only a name that passes a quick check first. A name in the list that this check does not
+        know would be hidden nowhere without /dev/fuse, and nothing would say so."""
+        self.tree({"/proc/self/mounts": "/dev/sda1 / ext4 rw 0 0\n", "/etc/passwd": ""})
+        paths = {}
+        for i, pattern in enumerate(ROOT.LOOK_NAMES):
+            plain = re.sub(r"\[(.)[^]]*\]", r"\1", pattern)
+            for j, star in enumerate(("", "x")):
+                paths[f"/srv/n{i}/s{j}/{plain.replace('*', star)}"] = pattern
+        self.tree({path: "made-up text\n" for path in paths})
+        hidden = set(ROOT.look_deny()["paths"])
+        _fuse, _call, _node, _names, content = self.fuse_wire(roots=("/srv",))
+        for path, pattern in paths.items():
+            with self.subTest(pattern=pattern, path=path):
+                self.assertIn(path, hidden)
+                self.assertEqual(len(content(path)), 0)
+
     def test_a_runner_s_folder_by_any_name_and_a_container_engine_s_folder_anywhere_are_hidden_and_not_walked(self):
         """Two more masses of the first real servers (14 November 2026): each runner's folder is named after its
         repository, actions-runner-<name>, and a second Docker daemon kept 1.4 million entries in a data folder of

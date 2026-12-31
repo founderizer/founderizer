@@ -774,6 +774,12 @@ class Base(unittest.TestCase):
     def journal_files(self):
         return [n for n in os.listdir(self.journal) if n.endswith(".json")]
 
+    def files_forgotten(self):
+        """The bridge keeps nothing of a message that left the journal. It deletes the entry first and forgets its files
+        right after, so an empty journal alone is no proof yet: a look between the two saw what goes next."""
+        self.wait_for(lambda: (self.bridge.files_seen, self.bridge.file_held) == ({}, None),
+                      "the bridge to forget the files of a message that left the journal")
+
     def config_reads(self):
         with self.hub.lock:
             return self.hub.calls.count(("GET", "/bridge/config"))
@@ -979,8 +985,7 @@ class DiscordTests(Base):
         self.assertEqual([(token, agent) for _, token, agent in self.cdn.requests], [(None, channels.USER_AGENT)] * 2,
                          "no bot token goes to the CDN")
         self.wait_for(lambda: not self.journal_files(), "an empty journal")
-        self.assertEqual((self.bridge.files_seen, self.bridge.file_held), ({}, None),
-                         "the bridge keeps nothing of a message that left the journal")
+        self.files_forgotten()
 
     def test_a_screenshot_that_discord_names_webp_goes_up_as_the_png_that_it_is(self):
         """14 December 2026: Discord names a screenshot image.png as image/webp and its CDN serves PNG bytes (as
@@ -1176,7 +1181,7 @@ class DiscordTests(Base):
         self.assertEqual(self.order(), ["/bridge/files?check"] * 2 + ["/bridge/files"] * 2 +
                          ["/bridge/files?check", "/bridge/files"] + ["/bridge/inbound"] * 2)
         self.assertEqual([e.get("missed") for e in self.hub.posted], [None, None])
-        self.assertEqual((self.bridge.files_seen, self.bridge.file_held), ({}, None))
+        self.files_forgotten()
         self.assertIn("inbound discord-studio 1641: the hub did not take file 2 (503); kept", self.log.getvalue())
 
     def test_a_file_that_the_hub_does_not_take_holds_its_message_three_attempts_at_most(self):
@@ -1937,7 +1942,7 @@ class WhatsAppTests(Base):
         self.assertEqual([d["media"] for d in downloads], specs, "wa-link gets its own description back")
         self.assertTrue(all(re.fullmatch(r"[0-9a-f]{32}", d["id"]) and 0 < d["seconds"] <= 60 for d in downloads))
         self.assertEqual(os.listdir(os.path.join(self.folder, "inbox")), [])
-        self.assertEqual((self.bridge.files_seen, self.bridge.file_held), ({}, None))
+        self.files_forgotten()
 
     def test_a_groups_an_own_and_a_strangers_media_is_never_downloaded(self):
         """The rule of the design: no byte of a sender whose message the hub would not store is fetched. A group's

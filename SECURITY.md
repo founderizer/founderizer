@@ -632,7 +632,10 @@ approves a look. The box is the boundary, so this section says what it stops and
   to hide that are there are more than 600 with no folders of its apps that can be hidden whole in their place.
 - **A hidden file, its canonical symlink target and its hard links:** a file that a systemd unit names as its
   settings or its credentials, a unit file written on the server that holds a value itself, a file with one of the
-  usual names of a file with secrets (`.env`, a private key, a database's settings file of a common framework),
+  usual names of a file with secrets (`.env`, a private key, a database's settings file of a common framework, and
+  a password file such as `restic-password`; not the system's own rules for passwords in `/etc/pam.d` and
+  `/var/lib/pam`, and not a file that only has the word in its name and has a usual ending of an app's code or
+  pages, such as `.php` or `.ts`, or of a unit),
   the dot entries of each account's home, the canonical target (`look_realpath`) of any symlink with such a secret
   name, unit reference or home dot-entry, and any sibling hard link sharing `(st_dev, st_ino)` with a hidden secret
   file or fixed key file (`/etc/shadow`, `/etc/mysql/debian.cnf`). A hidden file is an empty file for the script.
