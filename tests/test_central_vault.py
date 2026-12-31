@@ -9,13 +9,17 @@ against a stand-in machine that writes into a temporary root and runs nothing.
 """
 import base64
 import contextlib
+import ctypes
+import errno
 import functools
 import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sqlite3
@@ -23,6 +27,7 @@ import sys
 import stat
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 import zipfile
@@ -2932,6 +2937,17 @@ class Install(unittest.TestCase):
         pin = statement(kind="pin", fleet=FLEET, machine="vps", recipient="age1" + "m" * 58)
         return vault.owner_signed(json.loads(self.file(hubsetup.CENTRAL_CONF)), pin, test_vault.owner_sign(d, pin))
 
+    def test_an_empty_program_is_never_installed(self):
+        """An empty vault.py runs, ends well and does nothing: the vault that runs keeps its program and its files."""
+        self.install()
+        before, asked = (self.box.root / hubsetup.CENTRAL_LIB.lstrip("/") / "vault.py").read_bytes(), len(self.box.ran)
+        for nothing in (b"", b"\n"):
+            (self.kit / "vault.py").write_bytes(nothing)
+            with self.assertRaisesRegex(hubsetup.Stop, "vault.py is empty, .*Nothing changed"):
+                self.install()
+        self.assertEqual(self.writes(asked), [])
+        self.assertEqual((self.box.root / hubsetup.CENTRAL_LIB.lstrip("/") / "vault.py").read_bytes(), before)
+
     def test_a_hub_machine_with_no_central_vault_gets_one(self):
         """The program that it installs is the clone's vault.py as the run read and hashed it, also when a kit-clone
         of another Mac changes the clone meanwhile (the believable bug: the run hashes one file and installs the
@@ -3325,6 +3341,9 @@ class KitClone(unittest.TestCase):
     hub's signed release.json and never older, with real git and a release key of this test. Root's own steps (the
     owner and the modes of the files) are the one part a test cannot take, so `own` stands in for them."""
 
+    on_linux = unittest.skipUnless(sys.platform == "linux", "two folders change places in one step on Linux alone, "
+                                   "where every hub runs")
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="fleet-kit-clone-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -3333,9 +3352,11 @@ class KitClone(unittest.TestCase):
         self.git("init", "-q", "-b", "main", str(self.published))
         self.revisions = [self.commit(f"release {n}", n) for n in (1, 2)]
         self.owned = []
-        quiet = patch.object(hubsetup, "say", lambda text: None)
-        quiet.start()
-        self.addCleanup(quiet.stop)
+        # No words, and no sync of the whole server for each clone: the test of that step puts its own there
+        for quiet in (patch.object(hubsetup, "say", lambda text: None),
+                      patch.object(hubsetup.os, "sync", lambda: None)):
+            quiet.start()
+            self.addCleanup(quiet.stop)
 
     def git(self, *args, cwd=None):
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t.invalid", *args], cwd=cwd,
@@ -3354,9 +3375,17 @@ class KitClone(unittest.TestCase):
         signature = base64.b64encode(releases.sign(seed, releases.signed_text(body))).decode()
         (self.hub / "release.json").write_text(json.dumps(dict(body, signature=signature)))
 
-    def clone(self):
+    def give(self, path):
+        """Root's step for the owner of the clone, which a test cannot take. The clone is given to root where it is
+        made: in a folder of its own beside its place, or in its place. `owned` has one name for both."""
+        if Path(path) != self.root_kit:
+            self.assertEqual(Path(path).parent.parent, self.root_kit.parent)
+            self.assertRegex(Path(path).parent.name, r"^root-kit\.next-[a-z0-9_]{8}$")
+        self.owned.append(str(self.root_kit))
+
+    def clone(self, **more):
         return hubsetup.kit_clone(checkout=str(self.hub), source=str(self.published), root_kit=str(self.root_kit),
-                                  own=self.owned.append, keys=(releases.public_key(SEED),))
+                                  **{"own": self.give, "keys": (releases.public_key(SEED),), **more})
 
     def head(self):
         return self.git("rev-parse", "HEAD", cwd=self.root_kit)
@@ -3394,8 +3423,944 @@ class KitClone(unittest.TestCase):
         self.release(self.revisions[1], seed=OTHER_SEED)
         with self.assertRaises(hubsetup.Stop):
             hubsetup.kit_clone(checkout=str(self.hub), source=str(self.published), root_kit=str(self.root_kit),
-                               own=self.owned.append, keys=(releases.public_key(OTHER_SEED),))
+                               own=self.give, keys=(releases.public_key(OTHER_SEED),))
         self.assertEqual(self.head(), self.revisions[0])
+
+    def cut_off(self, how):
+        """What a checkout leaves that was killed (its time ended, the memory was full) or that lost the power."""
+        inside = self.root_kit / ".git"
+        if how == "while it wrote the files":
+            (inside / "index.lock").write_bytes(b"")
+            (self.root_kit / "hubsetup.py").write_text("# the inst")
+        elif how == "before it named the revision":
+            (inside / "HEAD.lock").write_text("")
+            (self.root_kit / "hubsetup.py").write_text("# the installer of release 2\n")
+        elif how == "with the list of its files not on the disk":
+            (inside / "index").write_bytes(b"")
+
+    CUTS = ("while it wrote the files", "before it named the revision", "with the list of its files not on the disk")
+
+    @on_linux
+    def test_a_move_that_was_cut_off_is_ended_by_the_next_run(self):
+        """Nobody can sign in to a Cloud hub to remove a file that git left, so the next run of root's timer does."""
+        for how in self.CUTS:
+            with self.subTest(how):
+                shutil.rmtree(self.root_kit, True)
+                self.release(self.revisions[0])
+                self.clone()
+                self.cut_off(how)
+                self.release(self.revisions[1], version="2026.11.201")
+                self.assertEqual(self.clone()["state"], "moved")
+                self.assertEqual(self.head(), self.revisions[1])
+                self.assertEqual((self.root_kit / "hubsetup.py").read_text(), "# the installer of release 2\n")
+                self.assertEqual(self.git("status", "--porcelain", cwd=self.root_kit), "")
+                self.assertEqual(self.clone()["state"], "there")
+
+    @on_linux
+    def test_a_clone_whose_files_cannot_be_compared_is_not_said_to_be_there(self):
+        """git's answer to "what is changed here" is empty also when git could not look: that is no clean clone."""
+        self.release(self.revisions[0])
+        self.clone()
+        self.cut_off("with the list of its files not on the disk")
+        (self.root_kit / "hubsetup.py").write_text("# the inst")
+        self.assertEqual(self.clone()["state"], "moved")
+        self.assertEqual((self.root_kit / "hubsetup.py").read_text(), "# the installer of release 1\n")
+        self.assertEqual(self.owned, [str(self.root_kit)] * 2)
+        self.assertEqual(self.clone()["state"], "there")
+
+    def test_a_clone_that_cannot_be_moved_says_what_git_said_and_stays(self):
+        """A fault of git stops the run, with git's words, and the clone stays at its release."""
+        self.release(self.revisions[0])
+        self.clone()
+        self.release(self.revisions[1], version="2026.11.201")
+        asked = []
+
+        def git(*args, **more):
+            asked.append(args[0])
+            return (128, "", "fatal: no room") if args[0] == "checkout" else hubsetup.git_root(*args, **more)
+
+        with self.assertRaises(hubsetup.Stop) as stop:
+            hubsetup.kit_clone(checkout=str(self.hub), source=str(self.published), root_kit=str(self.root_kit),
+                               own=self.give, git=git)
+        self.assertIn("could not take release 2026.11.201", str(stop.exception))
+        self.assertIn("fatal: no room", str(stop.exception))
+        self.assertEqual((asked.count("checkout"), self.head(), self.owned),
+                         (1, self.revisions[0], [str(self.root_kit)]))
+        self.assertEqual(self.clone()["state"], "moved")                # and the run after it takes the release
+
+    @on_linux
+    def test_what_git_writes_for_root_is_on_the_disk_before_it_goes_on(self):
+        """git leaves its single objects, its list of files and its names to the system by default, so a server that
+        loses its power a moment after a move can have an empty object, which no later run gets again."""
+        self.assertEqual(hubsetup.git_root("config", "--get", "core.fsync")[:2], (0, "all"))
+        self.release(self.revisions[0])
+        self.clone()
+        self.release(self.revisions[1], version="2026.11.201")
+        seen, folder = [], hubsetup.cloud_fsync_dir
+
+        def kept(path=None, dir_fd=None):
+            seen.append(("the folder above", self.head(), str(path) == os.path.realpath(self.tmp), self.beside()))
+            folder(path, dir_fd)
+
+        with patch.object(hubsetup.os, "sync", lambda: seen.append(("all of it", self.head(), len(self.owned)))), \
+                patch.object(hubsetup, "cloud_fsync_dir", kept):
+            self.assertEqual(self.clone()["state"], "moved")
+        self.assertEqual(seen[:1], [("all of it", self.revisions[0], 2)], "the new clone, whole and root's own, is on "
+                         "the disk while the one of before is still in its place")
+        self.assertEqual([one[:3] for one in seen[1:]], [("the folder above", self.revisions[1], True)])
+        self.assertEqual(len(seen[1][3]), 1, "the files of before go only after that")
+
+    def test_a_first_clone_is_on_the_disk_before_it_is_in_its_place(self):
+        self.release(self.revisions[0])
+        seen = []
+        with patch.object(hubsetup.os, "sync", lambda: seen.append((len(self.owned), self.root_kit.exists()))):
+            self.assertEqual(self.clone()["state"], "made")
+        self.assertEqual(seen, [(1, False)], "all of it, root's own already, before its place has it")
+
+    def test_a_clone_that_changed_in_its_own_place_is_on_the_disk_before_the_run_ends(self):
+        self.release(self.revisions[0])
+        self.clone()
+        self.release(self.revisions[1], version="2026.11.201")
+        seen = []
+        with patch.object(hubsetup, "_change_places", lambda one, other: "Invalid argument"), \
+                patch.object(hubsetup.os, "sync", lambda: seen.append((len(self.owned), self.head()))):
+            self.assertEqual(self.clone()["state"], "moved")
+        self.assertEqual(seen, [(2, self.revisions[1])])
+
+    @on_linux
+    def test_a_checkout_that_did_not_reach_the_release_is_not_put_in_place(self):
+        """git says that all went well, and the new folder still stands at another commit."""
+        self.release(self.revisions[0])
+        self.clone()
+        self.release(self.revisions[1], version="2026.11.201")
+
+        def git(*args, **kw):
+            return (0, "", "") if args[0] == "checkout" else hubsetup.git_root(*args, **kw)
+
+        with self.assertRaises(hubsetup.Stop) as stop:
+            self.clone(git=git)
+        self.assertIn("could not take release 2026.11.201", str(stop.exception))
+        self.assertIn("The clone that is there did not change", str(stop.exception))
+        self.assertEqual((self.head(), self.beside()), (self.revisions[0], []))
+        self.assertEqual((self.root_kit / "hubsetup.py").read_text(), "# the installer of release 1\n")
+
+    @on_linux
+    def test_a_file_that_stays_in_the_new_folder_is_not_put_in_place(self):
+        self.release(self.revisions[0])
+        self.clone()
+        self.release(self.revisions[1], version="2026.11.201")
+        said = "warning: failed to remove stray: Operation not permitted"
+
+        def git(*args, **kw):
+            return (1, "", said) if args[0] == "clean" else hubsetup.git_root(*args, **kw)
+
+        with self.assertRaises(hubsetup.Stop) as stop:
+            self.clone(git=git)
+        self.assertIn(said, str(stop.exception))
+        self.assertIn("The clone that is there did not change", str(stop.exception))
+        self.assertEqual((self.head(), self.beside()), (self.revisions[0], []))
+
+    # ---- a stop in the middle: the next clone is made beside, and takes its place in one step
+
+    def beside(self):
+        """The folders beside root's clone that a run made for its work."""
+        return sorted(one.name for one in self.tmp.iterdir() if one.name.startswith("root-kit."))
+
+    def pair(self, n):
+        """A release of two files, as the real program is of many: one that starts only with the other of its own
+        release. `works` starts it as root's timer does."""
+        (self.published / "part.py").write_text(f"N = {n}\n")
+        (self.published / "hubsetup.py").write_text(
+            "import os, sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\nimport part\n"
+            f"assert part.N == {n}, 'files of two releases'\nprint('release', part.N)\n")
+        self.git("add", "-A", cwd=self.published)
+        self.git("commit", "-q", "-m", f"release {n} of two files", cwd=self.published)
+        return self.git("rev-parse", "HEAD", cwd=self.published)
+
+    def works(self, said, because):
+        """Root's clone is whole: its own program starts by itself, its files are those of its commit, and git left
+        nothing there that stops a later run."""
+        r = subprocess.run([sys.executable, "-I", "-B", str(self.root_kit / "hubsetup.py")], cwd="/",
+                           capture_output=True, text=True)
+        self.assertIn((r.returncode, r.stdout.strip()), [(0, one) for one in said], f"{because}: {r.stderr[-300:]}")
+        self.assertEqual(self.git("--no-optional-locks", "status", "--porcelain", cwd=self.root_kit), "", because)
+        self.assertEqual([one.name for one in (self.root_kit / ".git").glob("*.lock")], [], because)
+        return r.stdout.strip()
+
+    def killed(self, at, **more):
+        """kit-clone in a process of its own that is killed (SIGKILL, as the memory's guard and a lost power do it)
+        at its step number `at`. The steps are the moment before and after each call of git, the middle of each clone
+        and each checkout, and the moment before and after each step that hubsetup.py takes itself. Returns the name of
+        that step, or None when the run had fewer steps and ended."""
+        read, write = os.pipe()
+        child = os.fork()
+        if child:
+            os.close(write)
+            with os.fdopen(read) as said:
+                name = said.read()
+            code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+            self.assertIn(code, (0, -signal.SIGKILL), name)
+            self.assertEqual(code == 0, name == "", name)
+            return name or None
+        ended = 1
+        try:
+            os.close(read)
+            left = [at]
+
+            def step(name):
+                left[0] -= 1
+                if left[0] < 0:
+                    os.write(write, name.encode())
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+            def git(*args, cwd=None, **kw):
+                what = next((one for one in args if not one.startswith("-")), args[0])
+                step(f"before git {what}")
+                if what == "checkout" and left[0] == 0:         # what a checkout has done when it is killed half-way
+                    (Path(cwd) / ".git" / "index.lock").write_bytes(b"")
+                    (Path(cwd) / "part.py").write_text("N = 2\n")
+                    (Path(cwd) / "hubsetup.py").write_text("import os, sy")
+                if what == "clone" and left[0] == 0:
+                    hubsetup.git_root("init", "-q", args[-1])
+                step(f"in the middle of git {what}")
+                answer = hubsetup.git_root(*args, cwd=cwd, **kw)
+                step(f"after git {what}")
+                return answer
+
+            def between(name, real):
+                def call(*args, **kw):
+                    step(f"before {name}")
+                    answer = real(*args, **kw)
+                    step(f"after {name}")
+                    return answer
+                return call
+
+            for name in ("_change_places", "cloud_fsync_dir", "kit_empty"):
+                if hasattr(hubsetup, name):
+                    setattr(hubsetup, name, between(name, getattr(hubsetup, name)))
+            for module, name in ((hubsetup.os, "sync"), (hubsetup.os, "rename"), (hubsetup.shutil, "rmtree"),
+                                 (hubsetup.shutil, "copytree")):        # and in it, each folder of what is copied
+                setattr(module, name, between(name, getattr(module, name)))
+            self.clone(git=git, own=between("own", lambda path: None), **more)
+            ended = 0
+        finally:
+            os._exit(ended)
+
+    def cuts(self, every=1, **more):
+        """Kills a run at each of its steps in turn, each time from the clone as it is now, and gives the name of each
+        step. The last run is not killed (None). With `every`, at one step of so many. `more` goes to kit-clone."""
+        start = self.tmp / "start"
+        if self.root_kit.exists():
+            shutil.copytree(self.root_kit, start, symlinks=True)
+        for at in range(0, 200, every):
+            shutil.rmtree(self.root_kit, True)
+            if start.exists():
+                shutil.copytree(start, self.root_kit, symlinks=True)
+            where = self.killed(at, **more)
+            yield at, where
+            if where is None:
+                return
+        self.fail("the run never ended")
+
+    def every_cut(self, said, ends):
+        """After each cut the clone works, as one of `said`, and the next run ends what the cut one began."""
+        for at, where in self.cuts():
+            if where is None:
+                self.assertEqual(self.beside(), [])
+                return at
+            with self.subTest(where, step=at):
+                now = self.works(said, where) if self.root_kit.exists() else None
+                self.assertIn(now, said)
+                self.assertIn(self.clone()["state"], ends if now != said[-1] else ("there",), where)
+                self.works(said[-1:], where)
+                self.assertEqual(self.beside(), [], where)
+
+    @on_linux
+    def test_a_move_that_is_killed_at_any_step_leaves_a_clone_that_works(self):
+        """Root's timer starts the program that is in this clone, so a clone of two halves cannot help itself: at each
+        moment it is the release of before or the new one, whole, and the next run ends the move."""
+        one, two = self.pair(1), self.pair(2)
+        self.release(one)
+        self.clone()
+        self.release(two, version="2026.11.201")
+        self.assertGreater(self.every_cut(("release 1", "release 2"), ("moved",)), 12)
+
+    def test_a_first_clone_that_is_killed_at_any_step_is_whole_or_not_there(self):
+        one = self.pair(1)
+        self.release(one)
+        self.assertGreater(self.every_cut((None, "release 1"), ("made",)), 8)
+
+    @on_linux
+    def test_a_repair_that_is_killed_at_any_step_is_made_by_the_next_run(self):
+        """A clone whose files were changed gets them again in the same way. Until then it is as it was."""
+        self.release(self.pair(1))
+        self.clone()
+        (self.root_kit / "stray.py").write_text("# not of the release\n")
+        for at, where in self.cuts():
+            with self.subTest(where, step=at):
+                stray = (self.root_kit / "stray.py").exists()
+                self.assertEqual((self.root_kit / "part.py").read_text(), "N = 1\n", where)
+                self.assertEqual(self.clone()["state"], "moved" if stray else "there", where)
+                self.works(("release 1",), where)
+                self.assertEqual(self.beside(), [], where)
+        self.assertFalse(stray)
+        self.assertGreater(at, 8)
+
+    @on_linux
+    def test_a_git_that_outlives_its_run_writes_in_no_clone_of_roots(self):
+        """A run whose time is over is killed alone, and its git goes on. That git still holds its lock and still
+        writes, so the next run neither waits for it nor takes its lock away: it works in a folder of its own."""
+        (self.published / ".gitattributes").write_text("part.py filter=slow\n")
+        one, two = self.pair(1), self.pair(2)
+        self.release(one)
+        self.clone()
+        self.release(two, version="2026.11.201")
+        started, go, ended = (self.tmp / name for name in ("started", "go", "ended"))
+        slow = f"touch {started}; while test -e {started} && ! test -e {go}; do sleep 0.05; done; cat"
+        self.addCleanup(go.touch)       # and it ends with this test's folder, also when the test is red
+        child = os.fork()
+        if not child:
+            try:
+                def git(*args, cwd=None, **kw):
+                    if args[0] != "checkout":
+                        return hubsetup.git_root(*args, cwd=cwd, **kw)
+                    subprocess.Popen(["/bin/sh", "-c", 'git -c "filter.slow.smudge=$0" "$@"; touch "$ENDED"', slow,
+                                      *args], cwd=cwd, env=dict(os.environ, ENDED=str(ended)), start_new_session=True,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    while not started.exists():
+                        time.sleep(0.02)
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+                self.clone(git=git)
+            finally:
+                os._exit(1)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), -signal.SIGKILL)
+        self.assertFalse(ended.exists(), "git is still at work")
+        self.works(("release 1",), "while that git holds its lock")
+        self.assertEqual(self.clone()["state"], "moved")
+        self.works(("release 2",), "beside that git")
+        go.touch()
+        for _ in range(500):
+            if ended.exists():
+                break
+            time.sleep(0.02)
+        self.assertTrue(ended.exists())
+        self.works(("release 2",), "after that git ended")
+        self.assertEqual(self.clone()["state"], "there")
+        self.assertEqual(self.beside(), [])
+
+    @on_linux
+    def test_nothing_writes_in_the_clone_that_is_there(self):
+        """Neither a look nor a move changes one file of it, git's own included: the next clone takes its place."""
+        self.release(self.revisions[0])
+        self.clone()
+
+        def files():
+            return {str(one.relative_to(self.root_kit)): (one.lstat().st_ino, one.lstat().st_mtime_ns)
+                    for one in self.root_kit.rglob("*") if one.is_file()}
+
+        os.utime(self.root_kit / "hubsetup.py")             # a plain `git status` would write its list again
+        first, changed = files(), []
+        self.assertEqual(self.clone()["state"], "there")
+        self.assertEqual(files(), first)
+        self.release(self.revisions[1], version="2026.11.201")
+
+        def change(one, other):
+            if other == str(self.root_kit):
+                changed.append(files())
+            return real(one, other)
+
+        real = getattr(hubsetup, "_change_places", None)
+        self.assertIsNotNone(real, "the clone is changed in its own place")
+        with patch.object(hubsetup, "_change_places", change):
+            self.assertEqual(self.clone()["state"], "moved")
+        self.assertEqual(changed, [first])
+        self.assertEqual(self.head(), self.revisions[1])
+
+    @on_linux
+    def test_no_room_costs_the_run_and_never_the_clone(self):
+        """A full disk, wherever the run meets it: the clone stays whole, and the run says what was wrong and that the
+        clone is as it was."""
+        one, two = self.pair(1), self.pair(2)
+        self.release(one)
+        self.clone()
+        self.release(two, version="2026.11.201")
+        no_room = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        def git(fails):
+            def call(*args, **kw):
+                if args[0] == fails:
+                    return 128, "", "fatal: write error: No space left on device"
+                return hubsetup.git_root(*args, **kw)
+            return call
+
+        cases = {name: dict(git=git(name)) for name in ("clone", "fetch", "checkout")}
+        cases["the folder beside it"] = patch.object(hubsetup.tempfile, "mkdtemp", side_effect=no_room)
+        cases["a folder in it"] = patch.object(hubsetup.os, "mkdir", side_effect=no_room)
+        for name, case in cases.items():
+            with self.subTest(name):
+                with (contextlib.nullcontext() if isinstance(case, dict) else case), \
+                        self.assertRaises(hubsetup.Stop) as stop:
+                    self.clone(**(case if isinstance(case, dict) else {}))
+                self.assertIn("No space left on device", str(stop.exception))
+                self.assertIn("The clone that is there did not change", str(stop.exception))
+                self.works(("release 1",), name)
+                self.assertEqual((self.head(), self.beside()), (one, []))
+        self.assertEqual(self.clone()["state"], "moved")                # and with room again it goes on
+
+    @on_linux
+    def test_two_folders_change_places_in_one_step_or_not_at_all(self):
+        one, other = self.tmp / "one", self.tmp / "other"
+        for folder in (one, other):
+            folder.mkdir()
+            (folder / "name").write_text(folder.name)
+        self.assertIsNone(hubsetup._change_places(str(one), str(other)))
+        self.assertEqual([(folder / "name").read_text() for folder in (one, other)], ["other", "one"])
+        with self.assertRaises(FileNotFoundError):          # no word about the system: see the next test
+            hubsetup._change_places(str(one), str(self.tmp / "not there"))
+        self.assertEqual(hubsetup._change_places("/proc/self", str(one)), os.strerror(errno.EXDEV))
+        self.assertEqual((one / "name").read_text(), "other")
+        with patch("ctypes.CDLL", lambda *args, **kw: SimpleNamespace()):       # a system that has no such call
+            self.assertEqual(hubsetup._change_places(str(one), str(other)), os.strerror(errno.ENOSYS))
+
+    def answering(self, code, only=None):
+        """The system's own call, which refuses with the error `code`: each exchange, or the one of the folder `only`."""
+        real = ctypes.CDLL(None, use_errno=True).renameat2
+
+        def renameat2(here, one, there, other, flags):
+            if only is None or os.fsdecode(other) == only:
+                ctypes.set_errno(code)
+                return -1
+            return real(here, one, there, other, flags)
+        return patch("ctypes.CDLL", lambda *args, **kw: SimpleNamespace(renameat2=renameat2))
+
+    @on_linux
+    def test_only_a_system_that_cannot_do_the_step_changes_the_clone_in_its_own_place(self):
+        """In its own place a cut leaves half a clone, so a run goes there only for the four answers of a system that
+        can never do the step. No memory, no space or a fault of the disk stops the run, for the two empty folders and
+        for the clone itself, and the clone stays as it is."""
+        def files():
+            return {str(one.relative_to(self.root_kit)): one.lstat().st_mtime_ns
+                    for one in self.root_kit.rglob("*") if one.is_file()}
+
+        can_not = (errno.EINVAL, errno.ENOSYS, errno.EXDEV, errno.EBUSY)
+        for code in can_not + (errno.ENOMEM, errno.ENOSPC, errno.EIO, errno.EDQUOT, errno.EACCES, errno.EPERM):
+            for only in (None, str(self.root_kit)):
+                with self.subTest(errno.errorcode[code], the_clone=bool(only)):
+                    shutil.rmtree(self.root_kit, True)
+                    self.release(self.revisions[0])
+                    self.clone()
+                    self.release(self.revisions[1], version="2026.11.201")
+                    before, place, said = files(), self.root_kit.stat().st_ino, []
+                    with self.answering(code, only), patch.object(hubsetup, "say", said.append):
+                        if code in can_not:
+                            self.assertEqual(self.clone()["state"], "moved")
+                        else:
+                            with self.assertRaises(hubsetup.Stop) as stop:
+                                self.clone()
+                    lines = [one for one in said if "cannot exchange" in one]
+                    self.assertEqual(self.beside(), [])
+                    if code in can_not:
+                        self.assertEqual((len(lines), self.root_kit.stat().st_ino), (1, place), said)
+                        self.assertIn(os.strerror(code), lines[0])
+                        self.assertEqual(self.head(), self.revisions[1])
+                        continue
+                    self.assertIn(os.strerror(code), str(stop.exception))
+                    self.assertIn("The clone that is there did not change", str(stop.exception))
+                    self.assertEqual((lines, self.root_kit.stat().st_ino, files()), ([], place, before))
+                    self.assertEqual(self.clone()["state"], "moved")            # and the run after it goes on
+
+    @on_linux
+    def test_a_server_that_cannot_exchange_two_folders_changes_the_clone_as_before(self):
+        """A file system without that step, and a clone that is a mount point: such a hub still gets its releases, in
+        the clone's own place, and one line says so. The first is known before any work."""
+        real, ran = hubsetup._change_places, []
+
+        def git(*args, cwd=None, **kw):
+            ran.append((next(one for one in args if not one.startswith("-")), cwd == str(self.root_kit)))
+            return hubsetup.git_root(*args, cwd=cwd, **kw)
+
+        def nothing(one, other):
+            return "Invalid argument"
+
+        def not_the_clone(one, other):
+            return "Device or resource busy" if other == str(self.root_kit) else real(one, other)
+
+        for change, before in ((nothing, 0), (not_the_clone, 1)):
+            with self.subTest(change.__name__), patch.object(hubsetup, "_change_places", change), \
+                    patch.object(hubsetup, "say", ran.append):
+                shutil.rmtree(self.root_kit, True)
+                self.release(self.revisions[0])
+                self.assertEqual(self.clone(git=git)["state"], "made")
+                place = self.root_kit.stat().st_ino
+                (self.root_kit / "stray").write_text("no file of a release")
+                self.release(self.revisions[1], version="2026.11.201")
+                ran.clear()
+                self.assertEqual(self.clone(git=git)["state"], "moved")
+                lines = [one for one in ran if isinstance(one, str) and "cannot exchange" in one]
+                self.assertEqual(len(lines), 1, ran)
+                self.assertIn(change("", str(self.root_kit)), lines[0])
+                self.assertEqual(ran[:ran.index(lines[0])].count(("checkout", False)), before, "work before the answer")
+                self.assertEqual(ran[ran.index(lines[0]):].count(("checkout", True)), 1)
+                self.assertEqual((self.head(), self.root_kit.stat().st_ino), (self.revisions[1], place))
+                self.assertEqual((self.root_kit / "hubsetup.py").read_text(), "# the installer of release 2\n")
+                self.assertEqual(self.git("status", "--porcelain", cwd=self.root_kit), "")
+                self.assertEqual(self.beside(), [])
+                ran.clear()
+                self.assertEqual(self.clone(git=git)["state"], "there")
+                self.assertFalse([one for one in ran if isinstance(one, str) and "cannot exchange" in one])
+        self.assertEqual(hubsetup.kit_there(str(self.root_kit)), True)
+
+    def test_roots_maintenance_says_that_the_clone_changed_in_its_own_place(self):
+        """Bug, seen on a server whose clone was a mount point: kit-clone said it, and root's maintenance
+        dropped the words of a run that went well."""
+        conf, installed, line = self.tmp / "vault.json", self.tmp / "vault.py", (
+            "this server cannot exchange two folders in one step")
+        conf.write_text(json.dumps({"central": True, "hub_uid": os.getuid(), "owner_keys": ["one"]}))
+        done = "the central vault runs the program of the hub's release"
+        stopped = "the central vault keeps its program: its update stopped: no room"
+        (self.published / "vault.py").write_text("the vault of release 3")
+        newest = self.commit("release 3", 3)
+
+        def run(argv):
+            if argv[3] == "central-vault":
+                return answer
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    patch.object(hubsetup, "say", lambda text: print("Founderizer: " + text)):
+                print(json.dumps(self.clone()))
+            return 0, out.getvalue().strip()
+
+        def maintenance():
+            return hubsetup.maintain_central_vault(run=run, kit=str(self.root_kit), conf=str(conf),
+                                                   installed=str(installed), owned=lambda path: True)
+
+        for same, answer, after in ((True, None, ""), (False, (0, '{"ok": true}'), "; " + done),
+                                    (False, (1, "no room"), "; " + stopped)):
+            with self.subTest(after), patch.object(hubsetup, "_change_places", lambda one, other: "Invalid argument"):
+                shutil.rmtree(self.root_kit, True)
+                self.release(self.revisions[0])
+                self.clone()
+                self.release(newest, version="2026.11.202")
+                installed.write_text("the vault of release 3" if same else "the vault of release 1")
+                said = maintenance()
+                self.assertRegex(said or "nothing", "^" + line + r" \(Invalid argument\), [^;\n]*" + after + "$")
+                if same:
+                    self.assertIsNone(maintenance(), "the clone is there: nothing changes and nothing is said")
+
+    def test_a_program_that_says_nothing_counts_as_nothing_done(self):
+        """An empty hubsetup.py is a program that ends well, with no word, and an empty vault.py is the same as an
+        installed one that is empty too: root's maintenance took both as done."""
+        kit, conf, installed = self.tmp / "kit", self.tmp / "vault.json", self.tmp / "vault.py"
+        (kit / ".git").mkdir(parents=True)
+        conf.write_text(json.dumps({"central": True, "hub_uid": os.getuid(), "owner_keys": ["one"]}))
+        word, ok = "Founderizer: root's own clone is at release 2026.11.200 already", '{"ok": true}'
+        full, empty = "the vault of the release", ""
+
+        def maintenance(source, there, kit_clone, central_vault):
+            (kit / "vault.py").write_text(source)
+            installed.write_text(there)
+            ran, answers = [], {"kit-clone": kit_clone, "central-vault": central_vault}
+
+            def run(argv):
+                ran.append(argv[3])
+                return (0, answers[argv[3]]) if isinstance(answers[argv[3]], str) else answers[argv[3]]
+
+            return ran, hubsetup.maintain_central_vault(run=run, kit=str(kit), conf=str(conf),
+                                                        installed=str(installed), owned=lambda path: True)
+
+        ran, said = maintenance(full, "the vault of before", "", ok)
+        self.assertEqual(ran, ["kit-clone"], "nothing is installed from a clone that did not say what it is")
+        self.assertRegex(said, "^the central vault keeps its program: .*hubsetup.py ended without a word")
+        ran, said = maintenance(full, "the vault of before", word, "")
+        self.assertRegex(said, "^the central vault keeps its program: .*hubsetup.py ended without a word")
+        refused = (1, "vault.py is empty")
+        for there in (empty, "the vault of before"):
+            ran, said = maintenance(empty, there, word, refused)
+            self.assertEqual(ran, ["kit-clone", "central-vault"])
+            self.assertEqual(said, "the central vault keeps its program: its update stopped: vault.py is empty")
+        self.assertEqual(maintenance(full, "the vault of before", word, ok)[1],
+                         "the central vault runs the program of the hub's release")
+        self.assertEqual(maintenance(full, full, word, ok), (["kit-clone"], None))
+
+    def test_a_program_file_that_is_empty_says_nothing_and_a_run_of_kit_clone_always_does(self):
+        """The two sides of that sign, with the system's own Python and the real steps."""
+        empty = self.tmp / "hubsetup.py"
+        empty.write_bytes(b"")
+        self.assertEqual(hubsetup.root_program([sys.executable, "-I", str(empty), "kit-clone"]), (0, ""))
+        for n in (None, 0, 1):
+            for again in (False, True):
+                said = []
+                if n is not None:
+                    self.release(self.revisions[n], version=f"2026.11.20{n}")
+                elif not again:
+                    self.release(self.revisions[0])
+                    self.clone()
+                    (self.hub / "release.json").unlink()
+                with self.subTest(release=n, again=again), patch.object(hubsetup, "say", said.append):
+                    self.clone()
+                    self.assertTrue([one for one in said if one.startswith("root's own clone ")], said)
+
+    @on_linux
+    def test_a_clone_on_a_file_system_of_its_own_changes_in_its_own_place(self):
+        """Bug, seen on a server whose clone was a mount point: git may not link the clone's objects into a folder on
+        another file system, and the run stopped there, so that server took no release any more."""
+        if not os.path.isdir("/dev/shm") or os.stat("/dev/shm").st_dev == os.stat(self.tmp).st_dev:
+            self.skipTest("this system has no second file system to write in")
+
+        @contextlib.contextmanager
+        def elsewhere(root_kit):
+            with tempfile.TemporaryDirectory(dir="/dev/shm") as room:
+                yield room
+
+        one, two = self.pair(1), self.pair(2)
+        self.release(one)
+        self.clone()
+        place, said = self.root_kit.stat().st_ino, []
+        self.release(two, version="2026.11.201")
+        with patch.object(hubsetup, "kit_room", elsewhere, create=True), patch.object(hubsetup, "say", said.append):
+            self.assertEqual(self.clone(own=lambda path: None)["state"], "moved")
+        self.assertEqual(len([one for one in said if "cannot exchange" in one and os.strerror(errno.EXDEV) in one]), 1, said)
+        self.assertEqual(self.root_kit.stat().st_ino, place)
+        self.works(("release 2",), "in its own place")
+
+    @contextlib.contextmanager
+    def mounted(self):
+        """Root's clone as a mount point: the system then puts no other folder there and exchanges none with it."""
+        rename, change, words = os.rename, hubsetup._change_places, os.strerror(errno.EBUSY)
+
+        def renamed(one, other, **kw):
+            if str(self.root_kit) in (str(one), str(other)):
+                raise OSError(errno.EBUSY, words, str(one), None, str(other))
+            return rename(one, other, **kw)
+
+        with patch.object(hubsetup.os, "rename", renamed), \
+                patch.object(hubsetup, "_change_places", lambda one, other: words if other == str(self.root_kit) else
+                             change(one, other)), \
+                patch.object(hubsetup, "kit_mounted", lambda path: path == str(self.root_kit), create=True):
+            yield
+
+    @on_linux
+    def test_an_empty_mount_point_gets_its_first_clone_in_its_own_place(self):
+        """No folder can be put in the place of a mount point, so each run stopped there and that server never got a
+        clone. It is made there, from the one that is whole beside it, and nothing is fetched a second time."""
+        for first in (False, True):
+            with self.subTest(first=first), self.mounted():
+                shutil.rmtree(self.root_kit, True)
+                self.root_kit.mkdir()
+                place, said, (git, sources) = self.root_kit.stat().st_ino, [], self.counting()
+                if not first:
+                    self.release(self.revisions[0])
+                synced = []
+                with patch.object(hubsetup, "say", said.append), \
+                        patch.object(hubsetup.os, "sync", lambda: synced.append(
+                            ((self.root_kit / "hubsetup.py").exists(), (self.root_kit / ".git").exists()))):
+                    self.assertEqual((self.first(self.installer(), git=git) if first else self.clone(git=git))["state"],
+                                     "made")
+                self.assertEqual(synced, [(False, False), (True, False)], "on the disk before it counts as a clone")
+                self.assertEqual(len([one for one in said if "is made in its own place" in one and
+                                      os.strerror(errno.EBUSY) in one]), 1, said)
+                self.assertEqual(len([one for one in sources if self.beside_name(one) is None]), 1, sources)
+                self.assertEqual((self.head(), self.root_kit.stat().st_ino, self.beside()),
+                                 (self.revisions[0], place, []))
+                self.assertEqual((self.root_kit / "hubsetup.py").read_text(), "# the installer of release 1\n")
+                self.assertEqual(self.git("status", "--porcelain", cwd=self.root_kit), "")
+                self.assertEqual(self.git("fsck", "--full", "--strict", cwd=self.root_kit), "")
+                self.assertEqual(self.git("remote", "get-url", "origin", cwd=self.root_kit), str(self.published))
+                self.release(self.revisions[1], version="2026.11.201")
+                self.assertEqual(self.clone()["state"], "moved")
+                self.assertEqual((self.head(), self.root_kit.stat().st_ino), (self.revisions[1], place))
+                (self.hub / "release.json").unlink()
+
+    def beside_name(self, path):
+        """The name of the folder beside root's clone that `path` is in, or None."""
+        name = Path(path).parent.name
+        return name if name.startswith("root-kit.next-") else None
+
+    @on_linux
+    def test_a_first_clone_in_a_mount_point_that_stops_leaves_it_empty(self):
+        """What a stop leaves there would be no clone, and each later run would stop at it."""
+        self.root_kit.mkdir()
+        self.release(self.revisions[0])
+        copy = shutil.copytree
+
+        def full(source, target, **kw):
+            if str(target).startswith(str(self.root_kit) + "/.git"):        # it names each file that it could not copy
+                raise shutil.Error([(source, target, "No space left on device")] * 500)
+            return copy(source, target, **kw)
+
+        def not_given(path):
+            if str(path) == str(self.root_kit):
+                raise hubsetup.Stop("root's own clone could not be given to root")
+
+        for how, more, part, words in (("the disk is full", {}, patch.object(hubsetup.shutil, "copytree", full),
+                                        "No space left on device"),
+                                       ("not root's", {"own": not_given}, contextlib.nullcontext(), "given to root")):
+            with self.subTest(how), self.mounted():
+                with part, self.assertRaises(hubsetup.Stop) as stop:
+                    self.clone(**more)
+                self.assertIn(words, str(stop.exception))
+                self.assertLess(len(str(stop.exception)), 400)
+                self.assertEqual((list(self.root_kit.iterdir()), self.beside()), ([], []))
+        with self.mounted():
+            self.assertEqual(self.clone()["state"], "made")
+
+    @on_linux
+    def test_a_first_clone_in_a_mount_point_that_is_killed_is_ended_by_the_next_run(self):
+        """The folder counts as a clone only when all of it is there, so a cut leaves nothing that a person must take
+        away."""
+        one = self.pair(1)
+        self.pair(2)                                        # the published repository is ahead of the hub's release
+        self.release(one)
+        self.root_kit.mkdir()
+        with self.mounted():
+            for at, where in self.cuts():
+                with self.subTest(where, step=at):
+                    if (self.root_kit / ".git").exists():
+                        self.works(("release 1",), where)
+                        self.assertEqual(self.head(), one)
+                    self.assertIn(self.clone()["state"], ("made", "there"), where)
+                    self.works(("release 1",), where)
+                    self.assertEqual((self.head(), self.beside()), (one, []), where)
+                    self.assertEqual(self.git("fsck", "--full", "--strict", cwd=self.root_kit), "", where)
+        self.assertGreater(at, 40)
+
+    @on_linux
+    def test_a_first_clone_that_was_cut_in_a_mount_point_is_taken_out_in_any_two_runs(self):
+        """The run that empties the folder can be cut too: the name that says what the folder holds goes last."""
+        self.pair(1)
+        self.release(self.pair(2))
+        self.root_kit.mkdir()
+        (self.root_kit / ".git.next" / "objects").mkdir(parents=True)
+        (self.root_kit / "hubsetup.py").write_text("import os, sy")
+        (self.root_kit / "a folder").mkdir()
+        with self.mounted():
+            for at, where in self.cuts():
+                with self.subTest(where, step=at):
+                    self.assertIn(self.clone()["state"], ("made", "there"), where)
+                    self.works(("release 2",), where)
+                    self.assertEqual(sorted(one.name for one in self.root_kit.iterdir()),
+                                     [".git", "hubsetup.py", "part.py", "release-key.pub"], where)
+                if where and "git" in where:                # the folder is empty then: the test before this one
+                    return
+        self.fail("no run emptied the folder")
+
+    def test_a_clone_that_leads_elsewhere_is_no_clone_of_roots(self):
+        """A `.git` that is a link or a file, and a clone that is a link, name a place that nobody checked: the run
+        stops with words, and nothing at that place changes."""
+        self.release(self.revisions[0])
+        self.clone()
+        self.release(self.revisions[1], version="2026.11.201")
+        other = self.tmp / "other"
+        self.root_kit.rename(other)
+
+        def linked_git():
+            self.root_kit.mkdir()
+            (self.root_kit / ".git").symlink_to(other / ".git")
+
+        def git_file():
+            self.root_kit.mkdir()
+            (self.root_kit / ".git").write_text(f"gitdir: {other / '.git'}\n")
+
+        cases = {"a .git that is a link": linked_git, "a .git that is a file": git_file,
+                 "a clone that is a link": lambda: self.root_kit.symlink_to(other),
+                 "a folder with something else in it": lambda: (self.root_kit.mkdir(),
+                                                                (self.root_kit / "notes").write_text("mine"))}
+        for name, make in cases.items():
+            with self.subTest(name):
+                make()
+                asked = []
+
+                def git(*args, **kw):
+                    asked.append(args[0])
+                    return hubsetup.git_root(*args, **kw)
+
+                with self.assertRaises(hubsetup.Stop) as stop:
+                    self.clone(git=git)
+                self.assertIn("is there already", str(stop.exception))
+                self.assertEqual(asked, [], "nothing is fetched for a clone that cannot be put there")
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=other), self.revisions[0])
+                self.assertEqual(self.git("status", "--porcelain", cwd=other), "")
+                self.assertTrue(os.path.lexists(self.root_kit))
+                if self.root_kit.is_symlink():
+                    self.root_kit.unlink()
+                shutil.rmtree(self.root_kit, True)
+        self.root_kit.mkdir()                               # an empty folder is a place as good as none
+        self.assertEqual(self.clone()["state"], "made")
+
+    def test_what_a_run_that_is_gone_left_beside_the_clone_goes_and_nothing_else(self):
+        self.release(self.revisions[0])
+        self.clone()
+        mine = self.tmp / "root-kit.next-ab12_xyz"
+        others = [self.tmp / name for name in (
+            "root-kit.next-ab12xy", "root-kit.next-ab12xyz89", "root-kit.next-AB12XYZ8", "root-kit.next",
+            "root-kitxnext-ab12xyz8", "my-root-kit.next-ab12xyz8")]
+        for folder in (mine, *others):
+            (folder / "kit" / ".git").mkdir(parents=True)
+            (folder / "kit" / "hubsetup.py").write_text("half")
+        linked, plain = self.tmp / "root-kit.next-linked00", self.tmp / "root-kit.next-plain000"
+        linked.symlink_to(others[0])
+        plain.write_text("a file")
+        self.assertEqual(self.clone()["state"], "there")                # also a run with nothing else to do
+        self.assertFalse(mine.exists())
+        for one in others:
+            self.assertEqual((one / "kit" / "hubsetup.py").read_text(), "half", one.name)
+        self.assertTrue(linked.is_symlink() and plain.is_file())
+        # One that cannot be removed stops nothing, and the one after it goes
+        after, real = self.tmp / "root-kit.next-zz12_xyz", shutil.rmtree
+        for folder in (mine, after):
+            folder.mkdir()
+        self.release(self.revisions[1], version="2026.11.201")
+
+        def busy(path, ignore_errors=False, **more):
+            if str(path) != str(mine):
+                real(path, ignore_errors=ignore_errors, **more)
+            elif not ignore_errors:
+                raise OSError(errno.EBUSY, os.strerror(errno.EBUSY), str(path))
+
+        with patch.object(hubsetup.shutil, "rmtree", busy):
+            self.assertEqual(self.clone()["state"], "moved")
+        self.assertEqual((mine.is_dir(), after.exists()), (True, False))
+        self.assertEqual(self.head(), self.revisions[1])
+        # And a place whose folder is not there yet has nothing to remove
+        self.root_kit = self.tmp / "not" / "there" / "root-kit"
+        self.assertEqual(self.clone()["state"], "made")
+
+    def test_a_later_look_reads_no_file_again(self):
+        """Root's step for the owner touches each file. A look writes nothing in the clone (kit_whole), so the list of
+        files is made to fit once, after that step: else each run of the timer would read all of the clone."""
+        def touch(path):
+            self.give(path)
+            os.utime(Path(path) / "hubsetup.py", (1, 1))
+
+        for n, state in enumerate(("made", "moved")):
+            self.release(self.revisions[n], version=f"2026.11.20{n}")
+            self.assertEqual(self.clone(own=touch)["state"], state)
+            self.assertEqual((self.root_kit / "hubsetup.py").stat().st_mtime, 1)
+            self.assertEqual(self.git("diff-files", "--name-only", cwd=self.root_kit), "", state)
+
+    @on_linux
+    def test_the_folder_beside_the_clone_is_roots_alone_and_new_for_each_run(self):
+        seen = {}
+
+        def git(*args, cwd=None, **kw):
+            for one in self.beside():
+                seen.setdefault(one, stat.S_IMODE((self.tmp / one).stat().st_mode))
+            return hubsetup.git_root(*args, cwd=cwd, **kw)
+
+        self.release(self.revisions[0])
+        self.clone(git=git)
+        self.release(self.revisions[1], version="2026.11.201")
+        self.clone(git=git)
+        self.assertEqual((len(seen), set(seen.values())), (2, {0o700}))
+        self.assertEqual(self.beside(), [])
+
+    def test_the_copy_keeps_what_the_clone_held(self):
+        """Its `origin`, its tags and a HEAD that names a commit and no branch: also after more than one move, where a
+        copy of a copy has no branch of the source. Then git still asks only for what is new."""
+        self.git("tag", "v1", cwd=self.published)
+        self.release(self.revisions[0])
+        self.clone()
+        self.git("remote", "set-url", "origin", "https://mirror.example.com/kit.git", cwd=self.root_kit)
+        sent = []
+
+        def git(*args, cwd=None, **kw):
+            if args[0] != "fetch":
+                return hubsetup.git_root(*args, cwd=cwd, **kw)
+
+            def packed():
+                return int(self.git("count-objects", "-v", cwd=cwd).split("in-pack: ")[1].split()[0])
+
+            before = packed()
+            answer = hubsetup.git_root("-c", "fetch.unpackLimit=1", "-c", "gc.auto=0", *args, cwd=cwd, **kw)
+            sent.append(packed() - before)
+            return answer
+
+        for n in (3, 4, 5, 6):
+            newer = self.commit(f"release {n}", n)
+            self.release(newer, version=f"2026.11.20{n}")
+            self.assertEqual(self.clone(git=git)["state"], "moved")
+            self.assertEqual(self.head(), newer)
+            self.assertEqual(self.git("remote", "get-url", "origin", cwd=self.root_kit),
+                             "https://mirror.example.com/kit.git")
+            self.assertEqual(self.git("tag", cwd=self.root_kit), "v1")
+            self.assertNotEqual(subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=self.root_kit,
+                                               capture_output=True).returncode, 0)
+        self.assertEqual(sent[1:], [3, 3, 3], "a commit, its folder and its file, and never the whole history")
+
+    def counted(self):
+        """git's own count of what is on the disk for the clone's objects."""
+        lines = self.git("count-objects", "-v", cwd=self.root_kit).splitlines()
+        return {name: int(value) for name, value in (line.split(": ") for line in lines)}
+
+    def test_many_releases_one_after_the_other_keep_each_object_once(self):
+        """Each move copies the clone. A copy that asked the source for the whole history with each release would fill
+        the disk of its server, so after many releases each object is there once, in a pack for each release at most."""
+        def git(*args, cwd=None, **kw):             # each fetch keeps its pack as it came, so that they can be counted
+            return hubsetup.git_root("-c", "fetch.unpackLimit=1", *args, cwd=cwd, **kw)
+
+        self.release(self.revisions[1])
+        self.clone(git=git)
+        for n in range(3, 28):
+            self.release(self.commit(f"release {n}", n), version=f"2026.12.{n}")
+            self.assertEqual(self.clone(git=git)["state"], "moved")
+        now, whole = self.counted(), len(self.git("rev-list", "--objects", "HEAD", cwd=self.root_kit).splitlines())
+        self.assertEqual(whole, 27 * 2 + 25 + 2 + 1, "a commit and a folder each, their installers, and one key")
+        self.assertEqual(now["in-pack"] + now["count"], whole, now)
+        self.assertEqual(now["packs"], 25, "one for each move, with what is new in it")
+        self.assertEqual(self.beside(), [])
+
+    def test_git_packs_the_objects_again_before_the_next_step_of_a_move(self):
+        """git packs a repository of many packs again after a fetch, and does it in the background by default. In the
+        copy that would take files away while root's next steps walk through them, and a move that stopped there would
+        meet the same again in each later run."""
+        self.assertEqual(hubsetup.git_root("config", "--get", "gc.autoDetach")[:2], (0, "false"))
+        left = []
+
+        def git(*args, cwd=None, **kw):
+            answer = hubsetup.git_root("-c", "fetch.unpackLimit=1", "-c", "gc.autoPackLimit=3", *args, cwd=cwd, **kw)
+            if args[0] == "fetch":
+                left.append(len(list(Path(cwd, ".git", "objects", "pack").glob("*.pack"))))
+                self.assertFalse(Path(cwd, ".git", "gc.pid").exists(), "git is still at work there")
+            return answer
+
+        self.release(self.revisions[0])
+        self.clone(git=git)
+        for n in range(3, 15):
+            newer = self.commit(f"release {n}", n)
+            self.release(newer, version=f"2026.12.{n}")
+            self.assertEqual(self.clone(git=git)["state"], "moved")
+            self.assertEqual(self.head(), newer)
+        self.assertLessEqual(max(left), 3, left)
+        self.assertTrue([n for n, last in zip(left[1:], left) if n < last], f"they were packed on the way: {left}")
+        self.assertEqual(self.git("fsck", "--full", "--strict", cwd=self.root_kit), "")
+
+    def test_a_repair_of_the_same_release_needs_nothing_from_the_network(self):
+        self.release(self.revisions[0])
+        self.clone()
+        (self.root_kit / "hubsetup.py").write_text("# the inst")
+        self.published.rename(self.tmp / "away")
+        self.assertEqual(self.clone()["state"], "moved")
+        self.assertEqual((self.root_kit / "hubsetup.py").read_text(), "# the installer of release 1\n")
+
+    def test_keys_that_the_owners_app_wrote_into_the_clone_open_the_next_release(self):
+        """The app writes a new key file into root's clone before it runs kit-clone (CentralVault.swift, bridge). The
+        move reads the keys there, ends with the files of the release alone, and the run after it trusts by those."""
+        self.release(self.revisions[0])
+        self.clone()
+        early = base64.b64encode(releases.public_key(EARLY_SEED)).decode() + "\n"
+        (self.root_kit / "early-key.pub").write_text(early)
+        (self.published / "early-key.pub").write_text(early)
+        for n in (3, 4):
+            newer = self.commit(f"release {n}, early", n)
+            self.release(newer, seed=EARLY_SEED, version=f"2026.11.20{n}")
+            self.assertEqual(self.clone()["state"], "moved")
+            self.assertEqual((self.head(), (self.root_kit / "early-key.pub").read_text()), (newer, early))
+            self.assertEqual(self.git("status", "--porcelain", cwd=self.root_kit), "")
+
+    def test_words_of_git_in_no_known_letters_stop_nothing(self):
+        """A path or a message can hold any bytes: they are shown, and never a fault of this program."""
+        code, said, _ = hubsetup.git_root("-c", "alias.bytes=!printf 'a\\377b'", "bytes", cwd=str(self.published))
+        self.assertEqual((code, said), (0, "a\ufffdb"))
 
     def test_a_held_release_never_reaches_roots_clone(self):
         """A release that its channel holds (recalled) is refused by every machine; root runs its clone's code as
@@ -3455,6 +4420,65 @@ class KitClone(unittest.TestCase):
         self.assertEqual([line.split("2026.11.")[1][:3] for line in said], ["300", "300", "302"], said)
         self.assertEqual(releases.every_key(str(self.root_kit)), (releases.public_key(OTHER_SEED),))
         self.assertEqual(len(self.owned), 3, "each step ends with the clone in root's hands")
+
+    @on_linux
+    def test_each_step_over_a_change_of_the_release_keys_is_made_beside_too(self):
+        """The release that brings the next keys and the hub's own release each take the clone's place in one step. The
+        fetch that finds the way brings the clone that is there objects of git, no file, and not all of them again."""
+        self.change_of_keys()
+        for revision, seed, version in ((self.change, SEED, "2026.11.300"), (self.after[1], OTHER_SEED, "2026.11.302")):
+            self.release(revision, seed=seed, version=version)
+            self.took(version)
+
+        def files():
+            return {str(one.relative_to(self.root_kit)): (one.lstat().st_ino, one.lstat().st_mtime_ns, one.read_bytes())
+                    for one in self.root_kit.rglob("*") if one.is_file() and ".git" not in one.parts}
+
+        def change(one, other):
+            if other != str(self.root_kit):
+                return places(one, other)
+            before = files()
+            self.assertEqual(before, now[-1], "the clone that is there changed before the step")
+            answer = places(one, other)
+            now.append(files())
+            return answer
+
+        now, there, places, git = [files()], [], hubsetup._change_places, hubsetup.git_root
+        with patch.object(hubsetup, "_change_places", change), \
+                patch.object(hubsetup, "git_root", lambda *args, cwd=None, **more: (
+                    there.append(args) if cwd == str(self.root_kit) else None) or git(*args, cwd=cwd, **more)):
+            self.assertEqual(self.walk()["state"], "moved")
+        self.assertEqual((self.head(), len(now), self.beside()), (self.after[1], 3, []))
+        self.assertEqual(files(), now[-1], "the clone that took its place changed after the step")
+        self.assertEqual([args for args in there if {"checkout", "clean", "remote", "update-index"} & set(args)], [])
+        self.assertEqual([args[2] for args in there if args[0] == "fetch"], ["--negotiation-tip=HEAD"])
+
+    @on_linux
+    def test_a_walk_over_a_change_of_the_release_keys_that_is_killed_is_ended_by_the_next_run(self):
+        """Three releases are whole clones here: the one of before, the one that brings the next keys, and the hub's.
+        One cut in five steps, which meets the moment before, in and after a git in turn: two moves have many steps."""
+        one = self.pair(1)
+        self.release(one)
+        self.clone()
+        self.git("init", "-q", "-b", "config", str(self.hub))
+        self.took("the hub runs release 1")
+        (self.published / "release-key.pub").write_text(base64.b64encode(releases.public_key(OTHER_SEED)).decode() + "\n")
+        change, last = self.pair(2), self.pair(3)
+        for revision, seed, version in ((change, SEED, "2026.11.300"), (last, OTHER_SEED, "2026.11.301")):
+            self.release(revision, seed=seed, version=version)
+            self.took(version)
+        texts = functools.partial(hubsetup.hub_releases, str(self.hub), "nobody", runs=[])
+        seen = set()
+        for at, where in self.cuts(every=5, texts=texts):
+            if where is None:
+                break
+            with self.subTest(where, step=at):
+                now = self.works(("release 1", "release 2", "release 3"), where)
+                seen.add(now)
+                self.assertEqual(self.clone(texts=texts)["state"], "there" if now == "release 3" else "moved", where)
+                self.works(("release 3",), where)
+                self.assertEqual(self.beside(), [], where)
+        self.assertEqual(seen, {"release 1", "release 2", "release 3"})
 
     def at_the_change(self):
         """The clone at the release that brings the next key: it knows no key any more that signed this release."""
@@ -3559,7 +4583,7 @@ class KitClone(unittest.TestCase):
         self.release(first, seed=EARLY_SEED)
         with patch.object(hubsetup, "KIT", str(self.published)):            # the copy of this program that runs
             made = hubsetup.kit_clone(checkout=str(self.hub), source=str(self.published), root_kit=str(self.root_kit),
-                                      own=self.owned.append)
+                                      own=self.give)
         self.assertEqual((made["state"], self.head()), ("made", first))
         newer = self.commit("release 4, early", 4)
         self.release(newer, seed=EARLY_SEED, version="2026.11.201")
@@ -3576,6 +4600,535 @@ class KitClone(unittest.TestCase):
         with self.assertRaises(hubsetup.Stop):
             self.clone()
         self.assertFalse(self.root_kit.exists())
+
+    # ---- a clone that is broken already: what stops one run must not stop each later one
+
+    def unreadable(self, name):
+        """The object `name` (a revision, or a file of one) of root's clone, as a lost power or a fault of the disk can
+        leave it: its file is there, and empty. A clone that came whole has its objects in packs, so each gets a file
+        of its own first."""
+        for pack in (self.root_kit / ".git" / "objects" / "pack").glob("*.pack"):
+            pack.rename(self.tmp / "objects.pack")
+            for part in pack.parent.glob(pack.stem + ".*"):
+                part.unlink()
+            with open(self.tmp / "objects.pack", "rb") as objects:
+                subprocess.run(["git", "unpack-objects", "-q"], cwd=self.root_kit, stdin=objects, check=True)
+        one = self.git("rev-parse", name, cwd=self.root_kit)
+        path = self.root_kit / ".git" / "objects" / one[:2] / one[2:]
+        self.assertTrue(path.is_file(), f"{name} has no file of its own")
+        path.unlink()                                   # never written into: the published repository has the same file
+        path.write_bytes(b"")
+
+    def counting(self):
+        """git_root, and the list of the folders or addresses that a clone was made from."""
+        sources = []
+
+        def git(*args, **kw):
+            if args[0] == "clone":
+                sources.append(args[-2])
+            return hubsetup.git_root(*args, **kw)
+        return git, sources
+
+    BROKEN = {"its own commit": "HEAD", "the folder of its files": "HEAD^{tree}",
+              "a file that the next release does not change": "HEAD:release-key.pub",
+              "a file that the next release changes": "HEAD:hubsetup.py"}
+
+    @on_linux
+    def test_a_clone_with_an_object_that_git_cannot_read_comes_whole_from_the_source(self):
+        """A copy takes a broken object along, or stops at it, and so does each later run: a hub where nobody can sign
+        in would take no release any more. The published repository has all that the clone must hold."""
+        newest = self.commit("release 3", 3)
+        for how, name in self.BROKEN.items():
+            with self.subTest(how):
+                shutil.rmtree(self.root_kit, True)
+                self.release(self.revisions[0])
+                self.clone()
+                self.git("remote", "set-url", "origin", "https://mirror.example.com/kit.git", cwd=self.root_kit)
+                self.unreadable(name)
+                git, sources = self.counting()
+                self.release(self.revisions[1], version="2026.11.201")
+                self.assertEqual(self.clone(git=git)["state"], "moved")
+                self.assertEqual(sources.count(str(self.published)), 1)
+                self.assertEqual((self.head(), self.beside()), (self.revisions[1], []))
+                self.assertEqual((self.root_kit / "hubsetup.py").read_text(), "# the installer of release 2\n")
+                self.assertEqual(self.git("fsck", "--full", "--strict", cwd=self.root_kit), "")
+                self.assertEqual(self.git("remote", "get-url", "origin", cwd=self.root_kit),
+                                 "https://mirror.example.com/kit.git")
+                self.assertEqual(self.clone(git=git)["state"], "there")
+                self.release(newest, version="2026.11.202")
+                self.assertEqual(self.clone(git=git)["state"], "moved")
+                self.assertEqual(sources.count(str(self.published)), 1, "and the next move is a small one again")
+
+    @on_linux
+    def test_a_commit_of_before_that_git_cannot_read_brings_the_clone_whole_too(self):
+        """The files of the clone's own commit are all there, and the copy would take the broken one along for ever."""
+        self.release(self.revisions[1])
+        self.clone()
+        self.unreadable("HEAD~1")
+        git, sources = self.counting()
+        self.release(self.commit("release 3", 3), version="2026.11.202")
+        self.assertEqual(self.clone(git=git)["state"], "moved")
+        self.assertEqual(sources, [str(self.published)], "whole at once, and no copy of it first")
+        self.assertEqual(self.git("fsck", "--full", "--strict", cwd=self.root_kit), "")
+
+    def file_of_before(self, comes_back):
+        """Root's clone at a release whose program part `words` differs from the one of the release before, with the
+        file of that older one empty on the disk, and a newer release that git cannot take without it. The published
+        repository answers as a big server does, with a bitmap of what a clone at a commit holds: it leaves out what
+        the older commits have. `comes_back`: the newer release is the older one again, file for file, and git finds
+        the fault only when it writes them; else its own file is sent as a change of that older one, and the fetch
+        fails. Returns the newer revision."""
+        lines = [hashlib.sha256(str(n).encode()).hexdigest() for n in range(800)]
+        for text in (lines[:400], lines[400:]):
+            (self.published / "words").write_text("\n".join(text))
+            self.revisions.append(self.commit("words", 2))
+        self.release(self.revisions[-1])
+        self.clone()
+        old = self.git("rev-parse", "HEAD~1:words", cwd=self.root_kit)
+        self.unreadable("HEAD~1:words")
+        (self.published / "words").write_text("\n".join(lines[:400 if comes_back else 380]))
+        newest = self.commit("release 3", 2 if comes_back else 3)
+        self.git("repack", "-adfbq", cwd=self.published)
+        if not comes_back:
+            pack = next((self.published / ".git" / "objects" / "pack").glob("*.idx"))
+            new = self.git("rev-parse", "HEAD:words", cwd=self.published)
+            sent = [one.split() for one in self.git("verify-pack", "-v", str(pack), cwd=self.published).splitlines()]
+            self.assertEqual([one[-1] for one in sent if one[0] == new], [old], "the new file is a change of the old one")
+        self.assertTrue(hubsetup.kit_readable(str(self.root_kit), hubsetup.git_root), "the look before it sees nothing")
+        self.release(newest, version="2026.11.203")
+        return newest
+
+    def failing(self):
+        """git_root, the names of git's commands that failed, and the list of what each clone was made from."""
+        failed, (counted, sources) = [], self.counting()
+
+        def git(*args, **kw):
+            answer = counted(*args, **kw)
+            if answer[0] != 0:
+                failed.append(next(one for one in args if not one.startswith("-") and "=" not in one))
+            return answer
+        return git, failed, sources
+
+    @on_linux
+    def test_a_file_of_an_older_release_that_git_needs_brings_the_clone_whole(self):
+        """The look before the copy reads the commits and the files of the clone's own release. git can need a file of
+        an older one, as the base of what it is sent or for a file that comes back, and then this run and each later
+        one stopped."""
+        published = self.published
+        for comes_back, stops in ((False, "fetch"), (True, "checkout")):
+            with self.subTest(stops):
+                self.published = self.tmp / stops
+                self.git("clone", "-q", str(published), str(self.published))
+                shutil.rmtree(self.root_kit, True)
+                newest, said = self.file_of_before(comes_back), []
+                git, failed, sources = self.failing()
+                with patch.object(hubsetup, "say", said.append):
+                    self.assertEqual(self.clone(git=git)["state"], "moved")
+                self.assertEqual(failed, [stops, "fsck"])
+                self.assertEqual(sources, [str(self.root_kit), str(self.published)])
+                self.assertEqual(len([one for one in said if "comes whole from its source" in one]), 1, said)
+                self.assertEqual((self.head(), self.beside()), (newest, []))
+                self.assertEqual(self.git("fsck", "--full", "--strict", cwd=self.root_kit), "")
+
+    @on_linux
+    def test_a_file_of_an_older_release_in_a_clone_in_its_own_place_asks_for_a_hand(self):
+        """There no second copy can be made: the words name what is wrong and what a person does."""
+        newest = self.file_of_before(False)
+        with patch.object(hubsetup, "_change_places", lambda one, other: "Invalid argument"):
+            with self.assertRaises(hubsetup.Stop) as stop:
+                self.clone()
+            self.assertIn("git cannot read all of root's own clone", str(stop.exception))
+            self.by_hand(str(stop.exception), newest)
+
+    @on_linux
+    def test_the_long_look_at_the_clone_comes_only_after_git_failed(self):
+        """It reads all of git's files, some seconds on a real server: never in a run that goes well, nor for a release
+        that is older, which can stay so for many days. One that finds no end counts as a clone that is broken."""
+        self.release(self.revisions[0])
+        self.clone()
+        self.release(self.revisions[1], version="2026.11.201")
+        asked = []
+
+        def git(*args, fails=(), **kw):
+            asked.append(next(one for one in args if not one.startswith("-") and "=" not in one))
+            return (1, "", "timed out") if asked[-1] in fails else hubsetup.git_root(*args, **kw)
+
+        self.assertEqual(self.clone(git=git)["state"], "moved")
+        for change in (hubsetup._change_places, lambda one, other: "Invalid argument"):
+            self.release(self.revisions[0])
+            with patch.object(hubsetup, "_change_places", change), self.assertRaises(hubsetup.Stop) as stop:
+                self.clone(git=git)
+            self.assertIn("does not descend from the revision", str(stop.exception))
+        self.assertNotIn("fsck", asked)
+        self.release(self.commit("release 3", 3), version="2026.11.202")
+        for fails, looks in ((("fetch",), 1), (("fetch", "fsck"), 1)):
+            asked.clear()
+            with self.assertRaises(hubsetup.Stop) as stop:
+                self.clone(git=functools.partial(git, fails=fails))
+            self.assertIn("timed out", str(stop.exception))
+            self.assertEqual((asked.count("fsck"), asked.count("clone")), (looks, len(fails)), asked)
+        self.assertEqual(self.clone()["state"], "moved")
+
+    @on_linux
+    def test_a_broken_clone_gets_its_own_release_again_too(self):
+        """The same release, with a file that is changed and whose object cannot be read; and a hub that has taken no
+        release yet."""
+        self.release(self.revisions[0])
+        for how in ("its own commit", "a file that the next release changes"):
+            with self.subTest(how):
+                shutil.rmtree(self.root_kit, True)
+                self.clone()
+                self.unreadable(self.BROKEN[how])
+                (self.root_kit / "hubsetup.py").write_text("# the inst")
+                self.assertEqual(self.clone()["state"], "moved")
+                self.assertEqual((self.root_kit / "hubsetup.py").read_text(), "# the installer of release 1\n")
+                self.assertEqual(self.clone()["state"], "there")
+        (self.hub / "release.json").unlink()
+        for how in ("its own commit", "a file that the next release changes"):
+            with self.subTest(how, release=None):
+                shutil.rmtree(self.root_kit, True)
+                self.first(self.installer())
+                self.unreadable(self.BROKEN[how])
+                (self.root_kit / "hubsetup.py").write_text("# the inst")
+                self.assertEqual(self.again(), {"revision": self.revisions[0], "version": None, "state": "kept"})
+                self.assertEqual((self.root_kit / "hubsetup.py").read_text(), "# the installer of release 1\n")
+                self.assertEqual(self.git("fsck", "--full", "--strict", cwd=self.root_kit), "")
+                self.assertEqual(self.git("remote", "get-url", "origin", cwd=self.root_kit), str(self.published))
+
+    @on_linux
+    def test_a_clone_that_comes_whole_from_the_source_goes_forward_only(self):
+        """A release from before is refused as ever, and so is one that knows nothing of the clone's commit; with a
+        source that is away the clone stays as it is, and the run after it goes on."""
+        self.release(self.revisions[1])
+        self.clone()
+        self.unreadable("HEAD")
+        before = sorted(str(one) for one in self.root_kit.rglob("*"))
+        self.release(self.revisions[0])
+        with self.assertRaises(hubsetup.Stop) as stop:
+            self.clone()
+        self.assertIn("does not descend from the revision", str(stop.exception))
+        newest = self.commit("release 3", 3)
+        self.release(newest, version="2026.11.202")
+        self.published.rename(self.tmp / "away")
+        with self.assertRaises(hubsetup.Stop) as stop:
+            self.clone()
+        self.assertIn("The clone that is there did not change", str(stop.exception))
+        self.assertEqual(sorted(str(one) for one in self.root_kit.rglob("*")), before)
+        (self.tmp / "away").rename(self.published)
+        self.assertEqual(self.clone()["state"], "moved")
+        self.assertEqual(self.head(), newest)
+        self.git("commit", "-q", "--allow-empty", "-m", "no commit of the published ones", cwd=self.root_kit)
+        own = self.head()
+        self.unreadable("HEAD")
+        self.release(self.commit("release 4", 4), version="2026.11.203")
+        with self.assertRaises(hubsetup.Stop) as stop:
+            self.clone()
+        self.assertIn("does not descend from the revision", str(stop.exception))
+        self.assertEqual((self.git("rev-parse", "HEAD", cwd=self.root_kit), self.beside()), (own, []))
+
+    @on_linux
+    def test_roots_maintenance_says_that_the_clone_came_whole_from_the_source(self):
+        """Such a clone can mean a fault of the disk, and root's timer is the only one who sees the words of kit-clone."""
+        self.release(self.revisions[0])
+        self.clone()
+        self.unreadable("HEAD")
+        self.release(self.revisions[1], version="2026.11.201")
+        conf, installed = self.tmp / "vault.json", self.tmp / "vault.py"
+        conf.write_text(json.dumps({"central": True, "hub_uid": os.getuid(), "owner_keys": ["one"]}))
+
+        def run(argv):
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    patch.object(hubsetup, "say", lambda text: print("Founderizer: " + text)):
+                print(json.dumps(self.clone() if argv[3] == "kit-clone" else {"ok": True}))
+            return 0, out.getvalue().strip()
+
+        self.assertEqual(hubsetup.maintain_central_vault(run=run, kit=str(self.root_kit), conf=str(conf),
+                                                         installed=str(installed), owned=lambda path: True),
+                         "git cannot read all of root's own clone, so the next one comes whole from its source; "
+                         "the central vault runs the program of the hub's release")
+
+    @on_linux
+    def test_a_clone_that_can_be_read_is_never_taken_whole_again(self):
+        """A network that is away or a disk that is full stops the run and nothing more: the same clone is good in the
+        next one, and the whole repository with each run would be a load of its own."""
+        self.release(self.revisions[0])
+        self.clone()
+        self.release(self.revisions[1], version="2026.11.201")
+        for fails in ("clone", "fetch", "checkout"):
+            asked = []
+
+            def git(*args, fails=fails, asked=asked, **kw):
+                asked.append(args)
+                return (128, "", "fatal: no luck") if args[0] == fails else hubsetup.git_root(*args, **kw)
+
+            with self.subTest(fails), self.assertRaises(hubsetup.Stop) as stop:
+                self.clone(git=git)
+            self.assertIn("fatal: no luck", str(stop.exception))
+            self.assertEqual([one for one in asked if one[0] == "clone" and one[-2] == str(self.published)], [])
+        self.assertEqual(self.clone()["state"], "moved")
+
+    LOCKS = ("index.lock", "HEAD.lock", "config.lock", "packed-refs.lock", "objects/maintenance.lock")
+
+    @on_linux
+    def test_a_clone_that_changes_in_its_own_place_goes_on_after_a_stop(self):
+        """Where the system cannot exchange two folders, git writes in the clone that is there. A run that was killed
+        or lost its power there leaves a lock file of git's or an empty list of files, and each later git stops at it.
+        The next run here has this test's own program, which is whole. Root's timer starts the one in the clone, and
+        that file can be the one that was cut (cut_off does it too): this test does not show that such a server helps
+        itself."""
+        real = hubsetup._change_places
+
+        def nothing(one, other):
+            return "Invalid argument"
+
+        def not_the_clone(one, other):
+            return "Device or resource busy" if other == str(self.root_kit) else real(one, other)
+
+        for change in (nothing, not_the_clone):
+            for how in self.CUTS + self.LOCKS:
+                with self.subTest(how, change=change.__name__), patch.object(hubsetup, "_change_places", change):
+                    shutil.rmtree(self.root_kit, True)
+                    self.release(self.revisions[0])
+                    self.clone()
+                    self.cut_off(how)
+                    if how in self.LOCKS:
+                        (self.root_kit / ".git" / how).write_bytes(b"")
+                    self.release(self.revisions[1], version="2026.11.201")
+                    self.assertEqual(self.clone()["state"], "moved")
+                    self.assertEqual(self.head(), self.revisions[1])
+                    self.assertEqual((self.root_kit / "hubsetup.py").read_text(), "# the installer of release 2\n")
+                    self.assertEqual(self.git("status", "--porcelain", cwd=self.root_kit), "")
+                    self.assertEqual([str(one) for one in (self.root_kit / ".git").rglob("*.lock")], [])
+                    self.assertEqual(self.clone()["state"], "there")
+
+    def test_a_file_that_cannot_be_removed_from_the_clone_stops_the_run(self):
+        """In its own place, the clone can hold a file of an older release that git cannot take away. Such a run did not
+        put the release there, and says so; the next one tries again."""
+        self.release(self.revisions[0])
+        self.clone()
+        (self.root_kit / "stray").write_text("a file that the next release does not have")
+        said = "warning: failed to remove stray: Operation not permitted"
+
+        def stays(*args, **kw):
+            return (1, "", said) if args[0] == "clean" else hubsetup.git_root(*args, **kw)
+
+        self.release(self.revisions[1], version="2026.11.201")
+        with patch.object(hubsetup, "_change_places", lambda one, other: "Invalid argument"):
+            for _ in range(2):
+                self.owned.clear()
+                with self.assertRaises(hubsetup.Stop) as stop:
+                    self.clone(git=stays)
+                self.assertIn(said, str(stop.exception))
+                self.assertNotIn("As root", str(stop.exception))
+                self.assertEqual(self.owned, [str(self.root_kit)], "its files are root's also then")
+            self.assertEqual(self.clone()["state"], "moved")
+        self.assertFalse((self.root_kit / "stray").exists())
+        self.assertEqual(self.head(), self.revisions[1])
+
+    @on_linux
+    def test_a_git_that_is_still_at_work_in_the_clone_keeps_its_lock(self):
+        """In its own place again: a git can outlive the run that started it. The next run takes no lock from under
+        it. It says so and ends, and the run after that git goes on. Another program there is no git, and a git that works in another repository takes nothing from this one."""
+        self.release(self.revisions[0])
+        self.clone()
+        self.release(self.revisions[1], version="2026.11.201")
+        lock = self.root_kit / ".git" / "index.lock"
+        lock.write_bytes(b"")
+        with patch.object(hubsetup, "_change_places", lambda one, other: "Invalid argument"):
+            other = subprocess.Popen(["git", "cat-file", "--batch"], cwd=self.root_kit, stdin=subprocess.PIPE)
+            try:
+                with self.assertRaises(hubsetup.Stop) as stop:
+                    self.clone()
+                self.assertIn("still at work", str(stop.exception))
+                self.assertEqual((lock.exists(), self.head()), (True, self.revisions[0]))
+            finally:
+                other.communicate()
+            others = [subprocess.Popen(["cat"], cwd=self.root_kit, stdin=subprocess.PIPE),
+                      subprocess.Popen(["git", "cat-file", "--batch"], cwd=self.published, stdin=subprocess.PIPE)]
+            try:
+                self.assertEqual(self.clone()["state"], "moved")
+            finally:
+                for one in others:
+                    one.communicate()
+        self.assertEqual((lock.exists(), self.head()), (False, self.revisions[1]))
+
+    HAND = (r"As root, once: (.+) && /usr/bin/python3 -I (\S+)/hubsetup\.py kit-clone --hub-user (\S+)$")
+
+    def by_hand(self, said, revision=None, hub_user="fleet"):
+        """A person does what the last words of the stop `said` tell them. The program then runs from the folder of the
+        old clone, and so trusts the keys of the files there."""
+        words = re.search(self.HAND, said)
+        self.assertIsNotNone(words, said)
+        old = f"{self.root_kit}.old"
+        self.assertEqual(words.groups()[1:], (old, hub_user))
+        subprocess.run(["sh", "-c", words[1]], check=True)
+        self.assertEqual(self.clone(keys=releases.every_key(old) or (releases.public_key(SEED),))["state"], "made")
+        self.assertEqual((self.head(), self.clone()["state"]), (revision or self.revisions[1], "there"))
+        self.assertEqual(self.git("fsck", "--full", "--strict", cwd=self.root_kit), "")
+        shutil.rmtree(old)
+
+    @on_linux
+    def test_a_clone_that_no_run_can_replace_says_what_a_person_does(self):
+        """Two are left for a hand: a clone that no longer says at which commit it stands, so that "only forward" could
+        not be checked, and one that cannot be read where the system exchanges no two folders. The words name the
+        two commands, and with them the next clone is there."""
+        for name, broken in (("HEAD", b""), ("config", b"\0" * 90), ("packed-refs", b"\0" * 90)):
+            with self.subTest(name):
+                shutil.rmtree(self.root_kit, True)
+                self.release(self.revisions[0])
+                self.clone()
+                (self.root_kit / ".git" / name).write_bytes(broken)
+                self.release(self.revisions[1], version="2026.11.201")
+                with self.assertRaises(hubsetup.Stop) as stop:
+                    self.clone()
+                self.assertIn("names no revision", str(stop.exception))
+                self.by_hand(str(stop.exception))
+        for how, first in (("its own commit", 0), ("a file that the next release changes", 1)):
+            with self.subTest(how), patch.object(hubsetup, "_change_places", lambda one, other: "Invalid argument"):
+                shutil.rmtree(self.root_kit, True)
+                self.release(self.revisions[first])
+                self.clone()
+                self.unreadable(self.BROKEN[how])
+                (self.root_kit / "hubsetup.py").write_text("# the inst")    # the same release brings it back
+                self.release(self.revisions[1], version="2026.11.201")
+                with self.assertRaises(hubsetup.Stop) as stop:
+                    self.clone()
+                self.assertIn("git cannot read all of root's own clone", str(stop.exception))
+                self.assertNotIn("does not descend", str(stop.exception))
+                self.by_hand(str(stop.exception))
+
+    @on_linux
+    def test_a_clone_in_its_own_place_asks_for_no_hand_when_it_can_go_on(self):
+        """There an object that the move does not need stops nothing, as before; and a source that is away is no
+        broken clone."""
+        self.release(self.revisions[0])
+        self.clone()
+
+        def away(*args, **kw):
+            return (128, "", "fatal: no luck") if args[0] == "fetch" else hubsetup.git_root(*args, **kw)
+
+        self.release(self.revisions[1], version="2026.11.201")
+        with patch.object(hubsetup, "_change_places", lambda one, other: "Invalid argument"):
+            with self.assertRaises(hubsetup.Stop) as stop:
+                self.clone(git=away)
+            self.assertIn("fatal: no luck", str(stop.exception))
+            self.assertNotIn("As root", str(stop.exception))
+            self.unreadable("HEAD:hubsetup.py")
+            self.unreadable("HEAD:release-key.pub")
+            self.unreadable("HEAD^{tree}")
+            self.assertEqual(self.clone()["state"], "moved")
+        self.assertEqual((self.root_kit / "hubsetup.py").read_text(), "# the installer of release 2\n")
+
+    def test_roots_maintenance_gives_a_person_the_whole_command(self):
+        """Its line has the end of kit-clone's words, and the paths of a real server fit in it."""
+        conf, kit, old = self.tmp / "vault.json", hubsetup.ROOT_KIT, hubsetup.ROOT_KIT + ".old"
+        conf.write_text(json.dumps({"central": True, "hub_uid": os.getuid(), "owner_keys": ["one"]}))
+        self.release(self.revisions[0])
+        self.clone()
+        (self.root_kit / ".git" / "HEAD").write_bytes(b"")
+        for mount, away in ((False, f"mv -T {kit} {old}"),
+                            (True, f"mkdir {old} && cp -aT {kit} {old} && find {kit} -mindepth 1 -delete")):
+            with self.subTest(mount=mount), \
+                    patch.object(hubsetup, "kit_mounted", lambda path, mount=mount: mount, create=True):
+                with self.assertRaises(hubsetup.Stop) as stop:
+                    self.clone(hub_user="a-user-of-a-hub")
+                said = str(stop.exception).replace(str(self.root_kit), kit)
+                line = hubsetup.maintain_central_vault(run=lambda argv, said=said: (1, "Founderizer: STOP: " + said),
+                                                       kit=str(self.root_kit), conf=str(conf), owned=lambda path: True)
+                self.assertIn(f"root's own clone in {kit} names no revision. ", line)
+                self.assertEqual(re.search(self.HAND, line).groups(), (away, old, "a-user-of-a-hub"))
+
+    @on_linux
+    def test_a_mount_point_is_one_of_the_systems_own_list(self):
+        self.assertTrue(hubsetup.kit_mounted("/proc"))
+        self.assertFalse(hubsetup.kit_mounted(str(self.tmp)))
+        lines = f"36 25 8:1 /x {os.path.realpath(self.root_kit)} rw,noatime shared:1 - ext4 /dev/sda1 rw\n"
+        with patch("builtins.open", lambda *args, **kw: io.StringIO(lines)):    # a folder of the same file system
+            self.assertTrue(hubsetup.kit_mounted(str(self.root_kit)))
+            self.assertFalse(hubsetup.kit_mounted(str(self.root_kit) + "2"))
+
+    @on_linux
+    def test_a_broken_clone_in_a_mount_point_comes_back_with_the_words_for_a_person(self):
+        """No `mv` moves a mount point, so its words copy the folder and empty it."""
+        self.release(self.revisions[0])
+        self.clone()
+        self.unreadable("HEAD")
+        self.release(self.revisions[1], version="2026.11.201")
+        with self.mounted():
+            with self.assertRaises(hubsetup.Stop) as stop:
+                self.clone(hub_user="founder")
+            self.assertIn(" -mindepth 1 -delete", str(stop.exception))
+            self.by_hand(str(stop.exception), hub_user="founder")
+
+    @on_linux
+    def test_before_the_first_release_a_broken_clone_is_kept(self):
+        """The command for a person makes the next clone from the hub's release. Before the first one it would leave no
+        clone at all, so the words say to keep the folder. With the release, the next run gives the command."""
+        def no_revision():
+            (self.root_kit / ".git" / "HEAD").write_bytes(b"")
+
+        def not_readable():
+            self.unreadable("HEAD")
+            (self.root_kit / "hubsetup.py").write_text("# the inst")
+
+        for broken in (no_revision, not_readable):
+            with self.subTest(broken.__name__), \
+                    patch.object(hubsetup, "_change_places", lambda one, other: "Invalid argument"):
+                shutil.rmtree(self.root_kit, True)
+                (self.hub / "release.json").unlink(missing_ok=True)
+                self.first(self.installer())
+                broken()
+                with self.assertRaises(hubsetup.Stop) as stop:
+                    self.again()
+                self.assertIn("Keep the folder until the hub takes its first release", str(stop.exception))
+                self.assertNotRegex(str(stop.exception), "remove|As root")
+                self.release(self.revisions[1], version="2026.11.201")
+                with self.assertRaises(hubsetup.Stop) as stop:
+                    self.clone()
+                self.by_hand(str(stop.exception))
+
+    def test_a_key_file_that_was_damaged_says_what_brings_it_back(self):
+        """Without its keys the clone trusts no release, and the command for a broken clone would not help: the program
+        reads the keys of the same folder. git has the file. A release of another key gets no such words."""
+        for how, data in (("missing", None), ("empty", b""), ("cut", b"c2hvcnQ="),
+                          ("another", base64.b64encode(releases.public_key(OTHER_SEED)) + b"\n")):
+            with self.subTest(how):
+                shutil.rmtree(self.root_kit, True)
+                self.release(self.revisions[0])
+                self.clone()
+                key = self.root_kit / "release-key.pub"
+                key.unlink()
+                if data is not None:
+                    key.write_bytes(data)
+                self.release(self.revisions[1], version="2026.11.201")
+                with self.assertRaises(hubsetup.Stop) as stop:
+                    self.clone()
+                self.assertIn("not a release that this clone can trust", str(stop.exception))
+                words = re.search(r"As root, once: (git -C \S+ checkout HEAD -- release-key\.pub)$", str(stop.exception))
+                self.assertIsNotNone(words, str(stop.exception))
+                subprocess.run(["sh", "-c", words[1]], check=True, capture_output=True)
+                self.assertEqual(self.clone()["state"], "moved")
+        self.release(self.commit("release 3", 3), seed=OTHER_SEED, version="2026.11.202")
+        with self.assertRaises(hubsetup.Stop) as stop:
+            self.clone()
+        self.assertIn("not a release that this clone can trust", str(stop.exception))
+        self.assertNotIn("As root", str(stop.exception))
+
+    @on_linux
+    def test_a_lock_among_the_objects_does_not_come_with_the_copy(self):
+        """git's lock for its packing is a file among the objects, and a git that was killed leaves it there. In a
+        copy, and in each copy of that copy, git would never pack the objects again."""
+        def git(*args, **kw):
+            return hubsetup.git_root("-c", "fetch.unpackLimit=1", "-c", "gc.autoPackLimit=3", *args, **kw)
+
+        self.release(self.revisions[0])
+        self.clone(git=git)
+        (self.root_kit / ".git" / "objects" / "maintenance.lock").write_bytes(b"")
+        for n in range(3, 13):
+            self.release(self.commit(f"release {n}", n), version=f"2026.12.{n}")
+            self.assertEqual(self.clone(git=git)["state"], "moved")
+            self.assertEqual([str(one) for one in (self.root_kit / ".git").rglob("*.lock")], [])
+        self.assertLessEqual(self.counted()["packs"], 4)
 
     # ---- before the hub's first release: the installer's own tree gives the first clone
 
@@ -3597,7 +5150,7 @@ class KitClone(unittest.TestCase):
     def first(self, tree, alone=lambda path: True, first=True, **more):
         """kit-clone as hub.sh runs it in the run that makes the hub: with the installer's word, from its tree."""
         return hubsetup.kit_clone(checkout=str(self.hub), source=str(self.published), root_kit=str(self.root_kit),
-                                  own=self.owned.append, first=first, tree=tree, alone=alone, **more)
+                                  own=self.give, first=first, tree=tree, alone=alone, **more)
 
     def again(self, **more):
         """kit-clone as the app's steps run it: from root's clone, with no word of the installer."""
@@ -3761,7 +5314,7 @@ class KitClone(unittest.TestCase):
 
         def run(checkout, kit, first):
             return hubsetup.kit_clone(checkout=checkout, source=str(self.published), root_kit=str(self.root_kit),
-                                      own=self.owned.append, first=first, tree=kit, alone=lambda path: True)
+                                      own=self.give, first=first, tree=kit, alone=lambda path: True)
 
         for checkout in cases():
             with self.assertRaises(hubsetup.Stop) as stop:
@@ -3793,8 +5346,7 @@ class KitClone(unittest.TestCase):
         self.git("init", "-q", str(self.root_kit))
         with self.assertRaises(hubsetup.Stop) as stop:
             self.again()
-        self.assertIn("names no revision: remove it. kit-clone makes it again with the first release",
-                      str(stop.exception))
+        self.assertIn("names no revision. Keep the folder until the hub takes its first release", str(stop.exception))
 
     def test_a_clone_whose_files_were_changed_gets_its_own_files_again(self):
         self.first(self.installer())
@@ -3805,6 +5357,17 @@ class KitClone(unittest.TestCase):
         self.assertFalse((self.root_kit / "stray.py").exists())
         self.assertEqual(self.owned, [str(self.root_kit)] * 2)          # given to root again after the repair
         self.assertEqual(self.head(), self.revisions[0])
+
+    @on_linux
+    def test_a_clone_that_was_cut_off_is_made_whole_before_the_first_release_too(self):
+        for how in self.CUTS:
+            with self.subTest(how):
+                shutil.rmtree(self.root_kit, True)
+                self.first(self.installer())
+                self.cut_off(how)
+                self.assertEqual(self.again(), {"revision": self.revisions[0], "version": None, "state": "kept"})
+                self.assertEqual((self.root_kit / "hubsetup.py").read_text(), "# the installer of release 1\n")
+                self.assertEqual(self.git("status", "--porcelain", cwd=self.root_kit), "")
 
     def test_a_hub_that_has_a_release_and_a_clone_is_read_as_before(self):
         """The hub of before this change: its clone was made at a signed release, and each run reads the manifest."""

@@ -6427,6 +6427,25 @@ class FleetMachine(HostCase):
             self.assertEqual(self.call("fleet-helper"), "Fleet's browser helper is current")   # no browser ports
         self.assertEqual(loads, [load, load])
 
+    def test_no_file_install_writes_the_next_clone_of_root_beside_its_place(self):
+        """kit-clone makes the next clone of root in a folder beside the one that is there, and root runs its programs
+        some seconds later. The rule of that folder's name is hubsetup's and the refused places are this program's, so
+        one test holds the two together: a file install reaches no more in it than in the clone itself."""
+        import hubsetup
+        me = __import__("pwd").getpwuid(os.getuid()).pw_name
+        data = b"x\n"
+        digest = hashlib.sha256(data).hexdigest()
+        with patch.object(ROOT, "mode", lambda: "fix"):
+            for path in (hubsetup.ROOT_KIT + "/hubsetup.py",
+                         hubsetup.ROOT_KIT + hubsetup.KIT_NEXT + "ab12cd34/kit/hubsetup.py"):
+                os.makedirs(self.tmp + os.path.dirname(path), exist_ok=True)
+                with self.subTest(path=path):
+                    with self.assertRaises(ROOT.Refused):
+                        ROOT.check_args("file", [path, "0644", "root"])
+                    with self.assertRaises(ROOT.Refused):
+                        ROOT.do_file({"args": [path, "0644", me], "sha256": digest}, data)
+                    self.assertFalse(os.path.lexists(self.tmp + path))
+
     def test_fleet_agent_subids_repair_disjoint_and_check_agent_subuid_catches_overlaps(self):
         """R06: provisioning repairs overlapping `/etc/subuid` and `/etc/subgid` ranges to strictly disjoint
         `[100000 + i*65536, 100000 + (i+1)*65536)` spans, and `server.check_agent_subuid` catches any overlap. The

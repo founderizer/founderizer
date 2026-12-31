@@ -3423,8 +3423,11 @@ def maintain_central_vault(run=None, kit=ROOT_KIT, conf=CENTRAL_CONF, installed=
     the clone, so the new release's own code installs it. A machine with no central vault, or whose clone root does
     not hold alone, gets nothing.
 
-    Returns the line to say, or None when there is no central vault here. run, owned and python are for the tests:
-    root_program, root_owned and the system's Python."""
+    Returns the line to say, or None when there is nothing to say. It has kit-clone's own word on a clone that
+    changed in its place, or that git could not read (kit_put): nobody else reads the words of a run that goes well.
+    A program that ends well and says nothing did not do its work, since both steps always say what they did: an empty
+    file is such a program. run, owned and python are for the tests: root_program, root_owned and the system's
+    Python."""
     run, owned = run or root_program, owned or root_owned
     if not os.path.isfile(conf):
         return None
@@ -3439,26 +3442,33 @@ def maintain_central_vault(run=None, kit=ROOT_KIT, conf=CENTRAL_CONF, installed=
         return f"the central vault keeps its program: its configuration {conf} cannot be read"
     if not (isinstance(keys, list) and keys and isinstance(keys[0], str)):
         return "the central vault keeps its program: its configuration names no owner key"
-    program = [python, "-I", os.path.join(kit, "hubsetup.py")]
-    code, out = run(program + ["kit-clone", "--hub-user", user])
+    program = ran = [python, "-I", os.path.join(kit, "hubsetup.py")]
+    code, out = run(ran + ["kit-clone", "--hub-user", user])
     if code and os.path.realpath(KIT) != os.path.realpath(kit) and owned(KIT):
         # A clone from before kit_steps cannot walk over a change of the release keys. This program can be newer: a
         # host's timer runs it from the release that the host took (ops-root's MACHINE_REPAIR), and it checks each
         # step with the clone's own keys, as the clone's program does.
-        code, out = run([python, "-I", os.path.join(KIT, "hubsetup.py"), "kit-clone", "--hub-user", user])
+        ran = [python, "-I", os.path.join(KIT, "hubsetup.py")]
+        code, out = run(ran + ["kit-clone", "--hub-user", user])
     if code:
         return "the central vault keeps its program: root's own clone did not take the hub's release: " + \
-            one_line(out)[-300:]
+            one_line(out, 400)                              # with the whole command of kit_by_hand, at a mount point too
+    if not out.strip():
+        return f"the central vault keeps its program: {ran[2]} ended without a word, so it did nothing"
+    said = [line.removeprefix("Founderizer: ") for line in out.splitlines()
+            if KIT_IN_PLACE in line or KIT_BROKEN in line]
     try:
-        same = pathlib.Path(kit, "vault.py").read_bytes() == pathlib.Path(installed).read_bytes()
+        source = pathlib.Path(kit, "vault.py").read_bytes()
+        same = bool(source.strip()) and source == pathlib.Path(installed).read_bytes()
     except OSError:
         same = False
-    if same:
-        return None
-    code, out = run(program + ["central-vault", "--owner-key", keys[0], "--keep-owner", "--hub-user", user])
-    if code:
-        return "the central vault keeps its program: its update stopped: " + one_line(out)[-300:]
-    return "the central vault runs the program of the hub's release"
+    if not same:
+        code, out = run(program + ["central-vault", "--owner-key", keys[0], "--keep-owner", "--hub-user", user])
+        done = not code and out.strip()
+        said.append("the central vault runs the program of the hub's release" if done else
+                    "the central vault keeps its program: its update stopped: " +
+                    (one_line(out)[-300:] or f"{program[2]} ended without a word"))
+    return "; ".join(said) or None
 
 
 # ---------------------------------------------------------------- the hub's TCP window (hub.sh)
@@ -4462,12 +4472,40 @@ def server_known(db, name):
 #
 # Each move of the clone keeps the rule of above: only to a release that a key of the clone's own files signed and
 # that its channel does not hold, and only forward.
+#
+# **A stop in the middle leaves a whole clone** (27 December 2026). Root's timer runs this program from the clone, and
+# nobody can sign in to a Cloud hub: a clone with half of its files could not even start its own repair. So no run
+# changes a file of the clone that is there; at most it brings git's own store there more objects (kit_steps). The next
+# clone is made whole in a folder beside it (kit_room, kit_copy), is on the disk, and then the two change places in one
+# step of the system (kit_put). A run that is killed, that finds the disk full or that loses its power costs that run,
+# and the clone is the one of before or the new one. A system that cannot do this step (KIT_CANNOT) has its clone
+# changed in its own place, as every hub had before. Any other refusal, such as no memory or a fault of the disk, stops
+# the run.
+#
+# **What stops one run does not stop each later one.** The next clone takes the objects of the one that is there, so it
+# is asked first whether git can read them (kit_readable), and once more, all of them, when git fails after that
+# (kit_damaged); when git cannot, all comes from the source again. In its own place, what a stopped git left is taken
+# away first (kit_free).
+#
+# **These clones are left for a hand.** The stop gives the command (kit_by_hand) for one that no longer says at which
+# commit it stands, since nothing then shows that a release is newer; for one that git cannot read in its own place;
+# and for a file of release keys that is not the one of the clone's commit (kit_keys). A hub that has taken no release
+# keeps such a folder until its first one: before that, the command would leave no clone at all. With no command: a
+# folder, a link or a `.git` there that is no such clone; a file that cannot be removed; and a clone that must come
+# whole and whose commit the source does not have. One is not said by this program at all: a clone whose own
+# hubsetup.py is damaged, by the disk or by a cut in its own place (root's timer then says that the program ended
+# without a word, or what Python says). Where that timer runs from a release of the host's own, and the damaged program
+# ends with a fault, the program of that release makes the clone again (maintain_central_vault).
 
 def git_root(*args, cwd=None, timeout=releases.GIT_WAIT):
-    """(exit status, stdout, stderr) of one git command as root, with no prompt and no hooks of anybody's."""
+    """(exit status, stdout, stderr) of one git command as root, with no prompt and no hooks of anybody's. All that git
+    writes for itself is on the disk before it goes on (core.fsync). A git before 2.36 does not know the word: there
+    os.sync() before the exchange does it (kit_put). Nothing of git's goes on after the command has ended
+    (gc.autoDetach): a fetch that packs the objects again does it before the next step reads the same folder."""
     try:
-        r = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true", *args],
-                           cwd=cwd, capture_output=True, text=True, timeout=timeout,
+        r = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true",
+                            "-c", "core.fsync=all", "-c", "gc.autoDetach=false", *args],
+                           cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout,
                            env={"PATH": ROOT_PATH, "GIT_TERMINAL_PROMPT": "0", "HOME": "/nonexistent",
                                 "GIT_NO_REPLACE_OBJECTS": "1"})
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -4555,6 +4593,283 @@ def hub_checkout(home):
     return os.path.join(home, HUB_CHECKOUTS[0])
 
 
+KIT_IN_PLACE = "this server cannot exchange two folders in one step"
+KIT_BROKEN = "git cannot read all of root's own clone"
+KIT_CANNOT = (errno.EINVAL, errno.ENOSYS, errno.EXDEV, errno.EBUSY)     # a system that can never do _change_places here
+KIT_BEGUN = ".git.next"     # in a mount point: the `.git` of a first clone that is not whole yet (kit_fill)
+KIT_NEXT = ".next-"         # with mkdtemp's eight characters: the folder beside root's clone where the next one is made
+RENAME_EXCHANGE = 2         # renameat2(2): the two names change places
+
+
+def _change_places(one, other):
+    """The folders `one` and `other` (absolute paths) change places in one step of the system, so that neither name is
+    without a folder at any moment. Returns None, or the system's words when it can never do it there (KIT_CANNOT): a
+    file system that has no such step (ZFS before 2.2), a mount point, a folder from a lower layer of a layered file
+    system, or a system with no such call (macOS). Any other refusal is an OSError: no memory, no space, a fault of the
+    disk. Nothing changed in both."""
+    import ctypes
+    try:
+        call = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError:
+        return os.strerror(errno.ENOSYS)
+    here = -100                                             # AT_FDCWD, which an absolute path does not use
+    if call(here, os.fsencode(one), here, os.fsencode(other), RENAME_EXCHANGE) == 0:
+        return None
+    code = ctypes.get_errno()
+    if code not in KIT_CANNOT:
+        raise OSError(code, os.strerror(code), one, None, other)
+    return os.strerror(code)
+
+
+def kit_there(root_kit):
+    """True when root's clone is there: a folder with a `.git` folder in it, neither of them a link."""
+    return _is_folder(root_kit) and _is_folder(os.path.join(root_kit, ".git"))
+
+
+def kit_whole(root_kit, git):
+    """True when the files of root's clone are those of its own commit. Only a look: it writes nothing there (a plain
+    `git status` writes the list of files again), and a git that cannot say what is changed is no word that nothing
+    is."""
+    code, changed, _ = git("--no-optional-locks", "status", "--porcelain", cwd=root_kit)
+    return code == 0 and not changed
+
+
+def kit_leftovers(root_kit):
+    """Removes the folders that runs which are gone left beside root's clone (kit_room). Only under the lock of
+    kit-clone, where no other run is at work; only a folder of exactly such a name, and never through a link. One that
+    cannot be removed stays, and stops nothing."""
+    above, name = os.path.split(root_kit)
+    with contextlib.suppress(OSError):
+        for one in sorted(os.listdir(above)):
+            if re.fullmatch(re.escape(name + KIT_NEXT) + "[a-z0-9_]{8}", one) and _is_folder(os.path.join(above, one)):
+                shutil.rmtree(os.path.join(above, one), ignore_errors=True)
+
+
+@contextlib.contextmanager
+def kit_room(root_kit):
+    """A folder for this run alone, beside root's clone and so on the same file system. It is root's alone from its
+    first moment (mkdtemp makes it 0700), and its name is new each time: a git that outlived its run can still write in
+    the folder of that run. It goes at the end, with all that is in it."""
+    above, name = os.path.split(root_kit)
+    os.makedirs(above, exist_ok=True)
+    room = tempfile.mkdtemp(prefix=name + KIT_NEXT, dir=above)
+    try:
+        yield room
+    finally:
+        shutil.rmtree(room, ignore_errors=True)
+
+
+def kit_readable(root_kit, git):
+    """True when git can read each commit of root's clone and each file of the commit where it stands: all that the
+    next clone takes from it. Only a look."""
+    return (git("-c", "core.commitGraph=false", "rev-list", "--quiet", "HEAD", cwd=root_kit)[0] == 0
+            and git("archive", "--format=tar", "-o", os.devnull, "HEAD", cwd=root_kit)[0] == 0)
+
+
+def kit_damaged(root_kit, git):
+    """True when git finds a fault in root's clone: in any of its files, of the older commits too. git can need one of
+    those that kit_readable does not ask for, as the base of what a fetch brings or for a file that comes back. Only a
+    look, of some seconds, so only after git failed. A look that does not end is a fault too."""
+    return git("fsck", "--full", "--no-dangling", "--no-progress", cwd=root_kit)[0] != 0
+
+
+def kit_no_locks(at):
+    """Removes the lock files that a stopped git left in the clone `at`. Only where no git is at work. Each of git's
+    ends in `.lock`, and no name of a branch or a tag may."""
+    for folder, _, files in os.walk(os.path.join(at, ".git")):
+        for name in files:
+            if name.endswith(".lock"):
+                with contextlib.suppress(OSError):          # git then says itself what it cannot do
+                    os.unlink(os.path.join(folder, name))
+
+
+def kit_mounted(path):
+    """True when `path` is a mount point, one of a folder of the same file system too (os.path.ismount misses that)."""
+    path = os.path.realpath(path)
+    with contextlib.suppress(OSError), open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+        return any(line.split()[4] == path for line in f)
+    return os.path.ismount(path)
+
+
+def kit_by_hand(root_kit, hub_user):
+    """What a person does about a clone that no run can replace, as the end of a stop's words: the old folder goes to
+    another name, and its own program makes the next clone. It trusts the keys of the files there, as each run does.
+    No `mv` moves a mount point, so there the files go."""
+    old = f"{root_kit}.old"
+    away = (f"mkdir {old} && cp -aT {root_kit} {old} && find {root_kit} -mindepth 1 -delete" if kit_mounted(root_kit)
+            else f"mv -T {root_kit} {old}")
+    return (f"As root, once: {away} && /usr/bin/python3 -I {old}/hubsetup.py kit-clone --hub-user "
+            f"{shlex.quote(hub_user)}")
+
+
+def kit_keys(root_kit, git):
+    """The end of a stop's words when a file of release keys in root's clone is missing or is not the one of the
+    clone's own commit, and "" when they are: no release is trusted without them, and git has them."""
+    names = git("--no-optional-locks", "diff", "--name-only", "HEAD", "--", releases.KEY_FILE, releases.EARLY_KEY_FILE,
+                cwd=root_kit)[1].split()
+    return (f". The clone's {' and '.join(names)} changed on this server's disk. As root, once: git -C {root_kit} "
+            f"checkout HEAD -- {' '.join(names)}") if names else ""
+
+
+def kit_git_at_work(root_kit):
+    """True when a git runs in root's clone: one can outlive the run that started it. Read from /proc, so never on a
+    Mac, which has no hub of root's."""
+    inside = os.path.realpath(root_kit)
+    for one in glob.glob("/proc/[0-9]*"):
+        with contextlib.suppress(OSError):                  # it has ended meanwhile
+            at = os.readlink(os.path.join(one, "cwd"))
+            if at == inside or at.startswith(inside + os.sep):
+                with open(os.path.join(one, "comm"), encoding="utf-8", errors="replace") as f:
+                    if f.read().startswith("git"):
+                        return True
+    return False
+
+
+def kit_free(root_kit, git):
+    """Root's clone, ready to be changed in its own place: without what a stopped git left there, its lock files and a
+    list of files that cannot be read. Each later git would stop at them."""
+    if kit_git_at_work(root_kit):
+        raise Stop("a git of an earlier run is still at work in root's own clone, so this run leaves it alone. The "
+                   "next one goes on")
+    kit_no_locks(root_kit)
+    if git("ls-files", cwd=root_kit)[0] != 0:
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(root_kit, ".git", "index"))
+
+
+def kit_copy(root_kit, at, source, git, whole):
+    """The clone that is there, once more in `at` and with no files yet: its commit, its tags and its `origin`. The
+    objects are the same ones on the disk (hard links); a lock file of git's packing, which lies among them, goes.
+    `whole`: git cannot read the clone that is there, and all comes from the source.
+
+    Where the system makes no hard link, git copies the objects; with `--local` it would stop there instead. That is
+    so for a clone that is a mount point, which is no folder to exchange either: kit_put then changes it in its own
+    place."""
+    origin = git("config", "--get", "remote.origin.url", cwd=root_kit)[1] or source
+    code, _, err = git("clone", "-q", "--no-checkout", source if whole else root_kit, at)
+    if code != 0:
+        raise Stop(f"root's own clone could not be copied{f' from {source}' if whole else ''}: "
+                   f"{' '.join(err.split())[-200:]}")
+    kit_no_locks(at)
+    git("remote", "set-url", "origin", origin, cwd=at)
+
+
+def kit_empty(root_kit):
+    """Takes a first clone that is not whole out of its mount point again, KIT_BEGUN last: while that name is there,
+    the next run knows what the folder holds."""
+    for name in sorted(os.listdir(root_kit), key=lambda name: name == KIT_BEGUN):
+        path = os.path.join(root_kit, name)
+        if _is_folder(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
+
+def kit_fill(new, root_kit, git, own):
+    """The whole clone `new` in the empty mount point root_kit, where the system puts no folder. Its `.git` gets its
+    name last, in one step, and until then no run takes the folder for a clone (kit_there). A run that is cut off
+    leaves KIT_BEGUN there, and the next one empties the folder and begins again."""
+    begun = os.path.join(root_kit, KIT_BEGUN)
+    try:
+        os.mkdir(begun)
+        shutil.copytree(new, root_kit, symlinks=True, dirs_exist_ok=True,
+                        ignore=lambda folder, names: [".git"] if folder == new else [])
+        shutil.copytree(os.path.join(new, ".git"), begun, symlinks=True, dirs_exist_ok=True)
+        (own or give_to_root)(root_kit)
+        os.sync()
+        os.rename(begun, os.path.join(root_kit, ".git"))
+    except (Stop, OSError):
+        kit_empty(root_kit)
+        raise
+    cloud_fsync_dir(root_kit)
+    git("update-index", "-q", "--refresh", cwd=root_kit)    # the list of files knows those of `new`
+
+
+class KitOlder(Stop):
+    """The release is no later one than root's clone: git worked, so no look at the clone's files can help."""
+
+
+def kit_put(root_kit, commit, what, start, git, own, by_hand):
+    """Root's clone with the files of `commit`: made whole beside its place, on the disk, and then put there in one step
+    (_change_places; a plain rename where no clone is). `start(at, whole)` makes the clone without its files in `at`,
+    and raises Stop when it cannot; with `whole` it takes nothing from the clone that is there, because git cannot read
+    that one, as the look before it said or the fault that git then met. `what` names the commit in the words of a stop,
+    and `by_hand` is what they end with when only a person can go on.
+
+    Whether the system can do the step is asked with two empty folders before any work. When it cannot, or when it
+    cannot for the clone itself, the clone is changed in its own place, and one line says so. Never two renames one
+    after the other: between them there would be no clone. A first clone whose place is an empty mount point is copied
+    there from the one beside it (kit_fill)."""
+    there, above, refused = kit_there(root_kit), os.path.dirname(root_kit), None
+    stays = ". The clone that is there did not change" if there else ""
+    if not there and _is_folder(os.path.join(root_kit, KIT_BEGUN)):
+        kit_empty(root_kit)
+    if not there and os.path.lexists(root_kit) and (not _is_folder(root_kit) or os.listdir(root_kit)):
+        raise Stop(f"root's own clone could not be made: {root_kit} is there already and is not such a clone. Look at "
+                   f"what it is, and remove it")
+
+    def make(at, whole=False):
+        start(at, whole)
+        code, _, err = git("checkout", "-q", "--force", "--detach", commit, cwd=at)
+        if code != 0 or git("rev-parse", "HEAD", cwd=at)[1] != commit:
+            raise Stop(f"root's own clone could not take {what}: {' '.join(err.split())[-200:]}")
+        code, _, err = git("clean", "-q", "-f", "-d", "-x", cwd=at)
+        (own or give_to_root)(at)
+        git("update-index", "-q", "--refresh", cwd=at)      # else each look of a later run reads every file again
+        os.sync()                                           # git leaves the files themselves to the system
+        if code != 0:
+            raise Stop(f"root's own clone could not take {what}: a file that is not part of it could not be removed. "
+                       f"{' '.join(err.split())[-200:]}")
+
+    try:
+        with kit_room(root_kit) as room:
+            if there:
+                empty = [os.path.join(room, name) for name in ("one", "other")]
+                for one in empty:
+                    os.mkdir(one)
+                refused = _change_places(*empty)
+            if not refused:
+                new, whole = os.path.join(room, "kit"), there and not kit_readable(root_kit, git)
+                if not whole:
+                    try:
+                        make(new)
+                    except Stop as e:
+                        whole = there and not isinstance(e, KitOlder) and kit_damaged(root_kit, git)
+                        if not whole:
+                            raise
+                        shutil.rmtree(new, ignore_errors=True)
+                if whole:
+                    say(f"{KIT_BROKEN}, so the next one comes whole from its source")
+                    make(new, whole)
+                if there:
+                    refused = _change_places(new, root_kit)
+                else:
+                    try:
+                        os.rename(new, root_kit)
+                    except OSError as e:
+                        if e.errno not in KIT_CANNOT:
+                            raise
+                        say(f"{KIT_IN_PLACE} ({e.strerror}), so root's own clone is made in its own place")
+                        kit_fill(new, root_kit, git, own)
+                if not refused:
+                    stays = ""
+                    cloud_fsync_dir(os.path.realpath(above))    # before the folder of the last clone goes
+    except OSError as e:
+        raise Stop(f"root's own clone could not take {what}: {str(e.strerror or e)[-200:]}{stays}") from None
+    except Stop as e:
+        raise Stop(f"{e}{stays}") from None
+    if refused:
+        say(f"{KIT_IN_PLACE} ({refused}), so root's own clone changes in its own place, file by file")
+        kit_free(root_kit, git)
+        try:
+            make(root_kit)
+        except Stop as e:
+            if isinstance(e, KitOlder) or not kit_damaged(root_kit, git):
+                raise
+            raise Stop(f"{KIT_BROKEN}, and here the next one cannot come whole from its source. {by_hand}") from None
+
+
 def kit_clone(hub_user="fleet", source=None, root_kit=None, checkout=None, git=None, own=None, keys=None,
               first=False, tree=None, alone=None, texts=None):
     """As root on the hub's machine: root's own clone of the published repository at the revision of the hub's signed
@@ -4575,7 +4890,8 @@ def kit_clone(hub_user="fleet", source=None, root_kit=None, checkout=None, git=N
     git, root_kit = git or git_root, root_kit or ROOT_KIT
     source = source or releases.DEFAULT_UPSTREAM
     checkout = checkout or hub_checkout(hub_account(hub_user)["home"])
-    there = os.path.isdir(os.path.join(root_kit, ".git"))
+    there = kit_there(root_kit)
+    kit_leftovers(root_kit)
     try:
         # The hub's user writes this folder: root reads a plain file of it, never a link or a pipe of that user's
         fd = os.open(os.path.join(checkout, RELEASE_FILE), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -4605,19 +4921,21 @@ def kit_clone(hub_user="fleet", source=None, root_kit=None, checkout=None, git=N
         stands = kit_stands(raw, root_kit, git)
         if stands:
             return stands
-        kit_steps(raw, root_kit, source, git, own, texts or (lambda: hub_releases(checkout, hub_user)))
+        kit_steps(raw, root_kit, source, git, own, texts or (lambda: hub_releases(checkout, hub_user)),
+                  hub_user)
     trusted = releases.every_key(root_kit) if there else (keys if keys is not None else releases.every_key(KIT))
     try:
         manifest = releases.check(raw, trusted)
     except releases.Untrusted as e:
-        raise Stop(f"the hub's {RELEASE_FILE} is not a release that this clone can trust: {e}") from None
+        raise Stop(f"the hub's {RELEASE_FILE} is not a release that this clone can trust: {e}"
+                   f"{kit_keys(root_kit, git) if there else ''}") from None
     revision = manifest["revision"]
     if manifest["hold"]:
         # Its channel stopped it, and no machine takes it (lifecycle.may_take, door.take, ops-root's self-update). The
         # hub writes no release.json for a held release, so this one is its user's, signed as it is.
         raise Stop(f"release {manifest['version']} ({revision[:12]}) is held: no fleet takes it, so root's own clone "
                    f"stays where it is")
-    return kit_take(manifest, there, root_kit, source, git, own)
+    return kit_take(manifest, there, root_kit, source, git, own, hub_user)
 
 
 def kit_stands(raw, root_kit, git):
@@ -4638,32 +4956,44 @@ def kit_stands(raw, root_kit, git):
     return {"revision": revision, "version": manifest["version"], "state": "there"}
 
 
-def kit_take(manifest, there, root_kit, source, git, own):
+def kit_take(manifest, there, root_kit, source, git, own, hub_user):
     """kit_clone's move: root's clone at the revision of `manifest`, a release that its keys verified and that is not
     held. A clone that is `there` only goes forward."""
     revision = manifest["revision"]
+    current = None
     if there:
         code, current, _ = git("rev-parse", "HEAD", cwd=root_kit)
         if code != 0:
-            raise Stop(f"root's own clone in {root_kit} names no revision: remove it, and run kit-clone again")
-        if current == revision and not git("status", "--porcelain", cwd=root_kit)[1]:
+            raise Stop(f"root's own clone in {root_kit} names no revision. {kit_by_hand(root_kit, hub_user)}")
+        if kit_whole(root_kit, git) and current == revision:
             say(f"root's own clone is at release {manifest['version']} already ({revision[:12]})")
             return {"revision": revision, "version": manifest["version"], "state": "there"}
-        code, _, err = git("fetch", "-q", source, cwd=root_kit)
+
+    def start(at, whole):
+        if not there:
+            code, _, err = git("clone", "-q", "--no-checkout", source, at)
+            if code != 0:
+                raise Stop(f"root's own clone of {source} could not be made: {err[-200:]}")
+            return
+        if at != root_kit:
+            kit_copy(root_kit, at, source, git, whole)
+        if current == revision:
+            return                                          # its files alone, from its own objects
+        # --negotiation-tip: a copy of a copy has no branch of the source, and git would ask for the whole history
+        code, _, err = git("fetch", "-q", "--negotiation-tip=HEAD", source, cwd=at)
         if code != 0:
             raise Stop(f"root's own clone could not fetch {source}: {err[-200:]}")
-        if git("merge-base", "--is-ancestor", current, revision, cwd=root_kit)[0] != 0:
-            raise Stop(f"release {manifest['version']} ({revision[:12]}) does not descend from the revision that root's "
-                       f"own clone holds ({current[:12]}), so it is not taken: an older release never comes back")
-    else:
-        code, _, err = git("clone", "-q", "--no-checkout", source, root_kit)
+        code, _, err = git("merge-base", "--is-ancestor", current, revision, cwd=at)
+        if code == 1 or (code and whole):                   # git cannot name a commit that the source does not have
+            raise KitOlder(f"release {manifest['version']} ({revision[:12]}) does not descend from the revision that "
+                           f"root's own clone holds ({current[:12]}), so it is not taken: an older release never comes "
+                           f"back")
         if code != 0:
-            raise Stop(f"root's own clone of {source} could not be made: {err[-200:]}")
-    code, _, err = git("checkout", "-q", "--force", "--detach", revision, cwd=root_kit)
-    if code != 0 or git("rev-parse", "HEAD", cwd=root_kit)[1] != revision:
-        raise Stop(f"root's own clone could not take release {manifest['version']} ({revision[:12]}): {err[-200:]}")
-    git("clean", "-q", "-f", "-d", "-x", cwd=root_kit)
-    (own or give_to_root)(root_kit)
+            raise Stop(f"root's own clone could not compare {current[:12]} with release {manifest['version']} "
+                       f"({revision[:12]}): {err[-200:]}")
+
+    kit_put(root_kit, revision, f"release {manifest['version']} ({revision[:12]})", start, git, own,
+            kit_by_hand(root_kit, hub_user))
     say(f"root's own clone is at release {manifest['version']} ({revision[:12]}) in {root_kit}")
     return {"revision": revision, "version": manifest["version"], "state": "moved" if there else "made"}
 
@@ -4672,7 +5002,7 @@ KIT_STEPS = 4                       # changes of the release keys that one run w
 KIT_TEXTS = 4 << 20                 # bytes of release texts that root reads from the hub's checkout, thousands of them
 
 
-def kit_steps(raw, root_kit, source, git, own, texts):
+def kit_steps(raw, root_kit, source, git, own, texts, hub_user):
     """**A clone that slept over a change of the release keys** (29 December 2026) knows no key of the release that the
     hub runs, and refused it, and each one after it, for good. The last release that its own keys verify brought the
     next keys, so root's clone takes that one first, and then knows the hub's: the way of a machine's checkout
@@ -4694,13 +5024,14 @@ def kit_steps(raw, root_kit, source, git, own, texts):
             return
         step = next((one for one in map(signed, texts()) if one and not one["hold"]), None)
         current = git("rev-parse", "HEAD", cwd=root_kit)[1]
-        if not step or step["revision"] == current or git("fetch", "-q", source, cwd=root_kit)[0] != 0 or \
+        if not step or step["revision"] == current or \
+                git("fetch", "-q", "--negotiation-tip=HEAD", source, cwd=root_kit)[0] != 0 or \
                 any(git("merge-base", "--is-ancestor", old, new, cwd=root_kit)[0] != 0
                     for old, new in ((current, step["revision"]), (step["revision"], wanted))):
             return
         say(f"root's own clone does not know the keys of the hub's release: it takes release {step['version']} first, "
             f"the last one that its own keys verify")
-        kit_take(step, True, root_kit, source, git, own)
+        kit_take(step, True, root_kit, source, git, own, hub_user)
 
 
 def hub_releases(checkout, hub_user, runs=None):
@@ -4750,19 +5081,19 @@ def hub_releases(checkout, hub_user, runs=None):
 def kit_kept(root_kit, checkout, source, git, own):
     """kit_clone on a hub that has taken no release, with root's clone there: the clone stays at its own commit. A
     clone whose files are not that commit's (a first clone that stopped half-way, in any of its steps) gets them
-    again from its own objects, and its `origin` is set as kit_first sets it."""
-    code, current, _ = git("rev-parse", "--verify", "--quiet", "HEAD^{commit}", cwd=root_kit)
+    again, from its own objects when git can read them, and its `origin` is set as kit_first sets it."""
+    keep = ("Keep the folder until the hub takes its first release: only then can the next one be made, and kit-clone "
+            "says how")
+    code, current, _ = git("rev-parse", "--verify", "--quiet", "HEAD", cwd=root_kit)
     if code != 0 or not releases.REVISION.fullmatch(current):
-        raise Stop(f"root's own clone in {root_kit} names no revision: remove it. kit-clone makes it again with the "
-                   f"first release that the hub takes")
-    if git("status", "--porcelain", cwd=root_kit)[1]:
-        git("remote", "set-url", "origin", source, cwd=root_kit)
-        code, _, err = git("checkout", "-q", "--force", "--detach", current, cwd=root_kit)
-        if code != 0:
-            raise Stop(f"root's own clone could not take its own revision again ({current[:12]}): "
-                       f"{' '.join(err.split())[-200:]}")
-        git("clean", "-q", "-f", "-d", "-x", cwd=root_kit)
-        (own or give_to_root)(root_kit)
+        raise Stop(f"root's own clone in {root_kit} names no revision. {keep}")
+    if not kit_whole(root_kit, git):
+        def start(at, whole):
+            if at != root_kit:
+                kit_copy(root_kit, at, source, git, whole)
+            git("remote", "set-url", "origin", source, cwd=at)
+
+        kit_put(root_kit, current, f"its own revision again ({current[:12]})", start, git, own, keep)
     say(f"root's own clone stays at {current[:12]}: the hub's checkout {checkout} carries no {RELEASE_FILE}, so the "
         f"hub has taken no release yet")
     return {"revision": current, "version": None, "state": "kept"}
@@ -4772,16 +5103,13 @@ def kit_first(root_kit, tree, commit, source, git, own):
     """kit_clone on the installer's word, in the run that makes the hub: root's clone is made from the installer's own
     tree, at that tree's commit (installer_commit gave both). Nothing comes from the network or from the hub's user.
     Its `origin` is the published repository, as in a clone that a release made."""
-    code, _, err = git("clone", "-q", "--no-checkout", "--no-local", tree, root_kit)
-    if code != 0:
-        raise Stop(f"root's own clone of {tree} could not be made: {' '.join(err.split())[-200:]}")
-    git("remote", "set-url", "origin", source, cwd=root_kit)
-    code, _, err = git("checkout", "-q", "--force", "--detach", commit, cwd=root_kit)
-    if code != 0 or git("rev-parse", "HEAD", cwd=root_kit)[1] != commit:
-        raise Stop(f"root's own clone could not take the installer's revision ({commit[:12]}): "
-                   f"{' '.join(err.split())[-200:]}")
-    git("clean", "-q", "-f", "-d", "-x", cwd=root_kit)
-    (own or give_to_root)(root_kit)
+    def start(at, whole):
+        code, _, err = git("clone", "-q", "--no-checkout", "--no-local", tree, at)
+        if code != 0:
+            raise Stop(f"root's own clone of {tree} could not be made: {' '.join(err.split())[-200:]}")
+        git("remote", "set-url", "origin", source, cwd=at)
+
+    kit_put(root_kit, commit, f"the installer's revision ({commit[:12]})", start, git, own, "")
     say(f"root's own clone is at the installer's revision ({commit[:12]}) in {root_kit}: the hub has taken no "
         f"release yet")
     return {"revision": commit, "version": None, "state": "made"}
@@ -5100,6 +5428,9 @@ def central_install_locked(run, read, kit, key, add, remove, hub_user, fleet, ac
         source = pathlib.Path(kit, "vault.py").read_bytes()        # one snapshot: hashed here and installed below
     except OSError:
         raise Stop(f"{os.path.join(kit, 'vault.py')} is not readable, so the central vault cannot be installed.") from None
+    if not source.strip():
+        raise Stop(f"{os.path.join(kit, 'vault.py')} is empty, so the central vault cannot be installed from it. "
+                   f"Nothing changed.")
     program = hashlib.sha256(source).hexdigest()
     before = kv(run(central_reading())[1])
     try:

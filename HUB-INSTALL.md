@@ -820,7 +820,11 @@ at the revision of the release that the hub runs: the hub's `release.json` is th
 signed manifest, and one of the release keys of the clone itself must have signed it. A
 release that its channel holds is refused, signed as it is. A release that does not descend
 from the clone's own revision is refused, so no older release comes back, and a second run
-with nothing new changes nothing. `--source` names another
+with nothing new changes nothing. The new clone is made whole in a folder beside that one,
+and the two change places in one step: a run that is cut off, or that finds the disk full,
+leaves the clone as it was. For those seconds the server needs room for a second copy of
+the files, about 200 MB. Where the file system cannot exchange two folders, the run says so
+and changes the clone in its own place. `--source` names another
 copy of the published repository (default: `https://github.com/founderizer/founderizer.git`);
 the signature names the commit, so it is the same commit from any copy. `kit-clone` reads
 the hub's `release.json` in the hub's checkout, which it finds as `~fleet/founderizer` or as

@@ -717,14 +717,18 @@ class CentralVaultRelease(unittest.TestCase):
             newer.mkdir()
             conf.write_text(json.dumps({"hub_uid": os.getuid(), "owner_keys": ["first"]}))
             user = __import__("pwd").getpwuid(os.getuid()).pw_name
-            for mine, exits, tried in ((lambda _: True, 0, [kit, newer]), (lambda _: True, 1, [kit, newer]),
-                                       (lambda path: path == str(kit), 0, [kit])):
-                ran = []
+            word = "Founderizer: root's own clone is at release 2026.11.300"
+            for mine, exits, says, tried in ((lambda _: True, 0, word, [kit, newer]),
+                                             (lambda _: True, 1, "no room", [kit, newer]),
+                                             (lambda _: True, 0, "", [kit, newer]),
+                                             (lambda path: path == str(kit), 0, word, [kit])):
+                ran, moved = [], not exits and says and len(tried) == 2
 
                 def run(argv):
                     ran.append(argv)
-                    return (1, "not a release that this clone can trust") if len(ran) == 1 else (exits, "")
-                with self.subTest(exits=exits, tried=len(tried)), patch.object(hubsetup, "KIT", str(newer)):
+                    return (1, "not a release that this clone can trust") if len(ran) == 1 else (exits, says)
+                with self.subTest(exits=exits, says=says, tried=len(tried)), \
+                        patch.object(hubsetup, "KIT", str(newer)):
                     said = hubsetup.maintain_central_vault(run=run, kit=str(kit), conf=str(conf), owned=mine,
                                                            installed=str(kit / "none"))
                     self.assertEqual([one for one in ran if one[3] == "kit-clone"],
@@ -732,7 +736,10 @@ class CentralVaultRelease(unittest.TestCase):
                                        user] for one in tried])
                     self.assertEqual("did not take the hub's release" in said, exits == 1 or len(tried) == 1)
                     self.assertEqual([one[2] for one in ran if one[3] == "central-vault"],
-                                     [] if exits or len(tried) == 1 else [str(kit / "hubsetup.py")])
+                                     [str(kit / "hubsetup.py")] if moved else [])
+                    if not says:        # the program that ran last did nothing, and the words name that one
+                        self.assertEqual(said, f"the central vault keeps its program: {newer / 'hubsetup.py'} ended "
+                                               f"without a word, so it did nothing")
 
     def test_root_s_clone_moves_for_one_run_at_a_time(self):
         """kit-clone holds its own lock while it moves root's clone, so root's timer and a Mac's root step never move it
