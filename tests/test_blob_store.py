@@ -13,6 +13,7 @@ import secrets
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -190,8 +191,9 @@ class Store(Blobs):
         self.assertEqual(hub.blob_bytes(a), one)
 
     def test_the_fast_cipher_and_the_rfc_code_give_and_open_the_same_bytes(self):
-        """atrest.seal takes the `cryptography` package where it is installed: its bytes must be encrypt's, or a hub
-        that gains or loses the package can no longer open its own store."""
+        """atrest.seal takes the `cryptography` package or OpenSSL's libcrypto where the machine has one: its bytes must
+        be encrypt's, or a hub that gains or loses one of them can no longer open its own store. test_atrest holds each
+        of these ways by itself."""
         key, nonce, aad = atrest.new_key(), os.urandom(12), b"founderizer blob\x01\x00" + os.urandom(32)
         plain = os.urandom(3000)
         self.assertEqual(atrest.seal(key, plain, aad, nonce), atrest.encrypt(key, plain, aad, nonce))
@@ -465,6 +467,15 @@ class Deliveries(Blobs):
 
     @patch.object(atrest, "_FAST", [OLD_CIPHER])
     def test_a_delivery_of_three_files_of_8_mib_holds_less_than_8_mib_of_the_hubs_memory(self):
+        self.three_files_of_8_mib()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "atrest looks for libcrypto on Linux alone")
+    def test_the_same_delivery_holds_no_more_with_openssls_libcrypto(self):
+        """What a hub that our installer set up seals with: it has no `cryptography` package."""
+        with patch.object(atrest, "_FAST", [atrest._libcrypto()]):
+            self.three_files_of_8_mib()
+
+    def three_files_of_8_mib(self):
         """R15's acceptance: a delivery of 24 MiB (3 files of 8 MiB, the most) through the helper's real path, the
         bytes of each (PUT /helper/blobs) and then the list (POST /helper/outputs). The bug (the R15 validator's
         finding 3): the check of the list read each blob back whole and kept all of them, and their texts, until the

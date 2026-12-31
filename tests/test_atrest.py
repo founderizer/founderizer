@@ -2,9 +2,18 @@
 sealing of mcp.json, github-app.pem, chat-apps/*.json and bridge.key (R03).
 
 The vectors below are the RFC's own (sections 2.3.2, 2.4.2, 2.5.2, 2.6.2, 2.8.2 and appendix A.5), taken from its text
-by a program and not typed, so a wrong byte here is a wrong byte there. Where the `cryptography` package is installed,
-a second implementation of the same cipher must give the same bytes for many lengths."""
+by a program and not typed, so a wrong byte here is a wrong byte there. TwoWays forces each way that needs no package,
+atrest's own code and OpenSSL's libcrypto, by itself. Where the `cryptography` package is installed, it must give the
+same bytes for many lengths too."""
+import ast
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import ctypes
+import functools
+import hashlib
+import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -14,7 +23,9 @@ import sqlite3
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
+import textwrap
 import threading
 import unittest
 from unittest.mock import patch
@@ -24,6 +35,7 @@ import atrest
 import channels
 import hub
 from leftovers import scratch_home
+import test_backup_seal
 from test_ui_api import OwnerAPI, ready_records
 
 # RFC 8439, the hex of each dump, in its order
@@ -66,6 +78,27 @@ A5_PLAIN = ("496e7465726e65742d4472616674732061726520647261667420646f63756d656e7
 RFC_KEY = bytes(range(32))                                   # 00:01:...:1f, of sections 2.3.2 and 2.4.2
 AEAD_KEY = bytes(range(0x80, 0xA0))                          # 80:81:...:9f, of sections 2.6.2 and 2.8.2
 AEAD_NONCE = bytes.fromhex("07000000") + bytes.fromhex("4041424344454647")     # the fixed part and the IV of 2.8.2
+MIB = 1024 * 1024
+LINUX = sys.platform.startswith("linux")
+# For a text of n bytes (i % 251), with RFC_KEY, the nonce 0 to 11 and the n % 50 associated bytes 0, 1, 2...: the
+# SHA-256 of the nonce, the ciphertext and the tag. The code that atrest.py had before 26 December 2026, block after
+# block, gave them, and the `cryptography` package gave the same: neither of the two ways that they hold made them.
+EDGES = {
+    0: "47722f203e5dc27d9dc4598d04355729e891e1799ff41c2a35edcb8a2fde9354",
+    1: "51ac89d375c455bf1524cdcbabc59d0884b668ca965f16a26d4d6b68737b5705",
+    15: "02af0fba692496866c232e305586ffa02a05d4a1563b85f1008cdf939210f273",
+    16: "4c2dead2a3693250c82c702ab1edce027f674fe5c6cdd941ceb700ebb8846eb6",
+    17: "d882ba2675326771a8449deefa67f603e2428e64f303bb54f5a66802c799bfeb",
+    63: "9030ed67aecf112b926ccc9fd47d86b4f5e395f577f15939b22a8ec567cfc366",
+    64: "7c11361f880dd498bcccfba87536219eeab77a8d5fbebd1681e84053878f1502",
+    65: "21a45a6483e7227218386befc46f14c34f51f1d7118fd4354f544562eb9b2737",
+    65535: "303e36aef79a5b8d67272e03d635eb37982a46df732c3298dee93f63dc928cba",
+    65536: "eabca409a13b31a5db1457b441c7e39b4366b3aa618168ad54d52810aa987f0e",
+    65537: "7d04bee25aea92ba96339d862271e7f8827a2ac1549b9a02433568af8aaec4d5",
+    MIB - 1: "7bf73c10569e8a31b22a5549faab10953affd1e6210fc80ee82095b00accce16",
+    MIB: "b6c58be6d1ca7ecb9265f0fa0d3db4e29499c0121269ec468f9b847c283d2606",
+    MIB + 1: "2649957285c76356f603dabd83e840de26c03858377bc8e6568665ca33a25d9b",
+}
 
 try:
     from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
@@ -74,6 +107,32 @@ except ImportError:          # a machine without the package runs the RFC's vect
 
 
 class RFC8439(unittest.TestCase):
+
+    def test_the_block_function(self):                                      # 2.3.2
+        words = atrest._words(RFC_KEY, bytes.fromhex("000000090000004a00000000"))
+        self.assertEqual(bytes(atrest._stream(words[0], 1, words[1], 1)).hex(), BLOCK_OUT)
+
+    def test_blocks_made_together_are_the_blocks_made_alone(self):
+        """atrest makes many blocks at once, in one long integer. Bug: a carry or a rotated bit of one block reaches the
+        next one, or the number of a block is wrong after the first, at the end of a batch or where it starts again."""
+        key, nonce = atrest._words(os.urandom(32), os.urandom(12))
+        for first in (0, 1, 1024, 0xFFFFFFFD):
+            for many in (1, 2, 3, 8, 33):
+                with self.subTest(first=first, many=many):
+                    alone = [bytes(atrest._stream(key, first + i & 0xFFFFFFFF, nonce, 1)) for i in range(many)]
+                    self.assertEqual(bytes(atrest._stream(key, first, nonce, many)), b"".join(alone))
+        carries = ((0xFFFFFFFF,) * 8, (0xFFFFFFFF,) * 3)            # each first addition carries
+        self.assertEqual(bytes(atrest._stream(carries[0], 5, carries[1], 2))[64:],
+                         bytes(atrest._stream(carries[0], 6, carries[1], 1)))
+
+    def test_a_long_text_is_made_in_batches(self):
+        """Bug: one block for each call again, so a hub with no library seals a backup of 1 GiB in twenty minutes and
+        not in two; or one batch as long as the text, which takes many times its room."""
+        with patch.object(atrest, "_stream", wraps=atrest._stream) as made:
+            atrest.chacha20(RFC_KEY, 1, bytes(12), bytes(MIB + 1))
+        full = MIB // (64 * atrest._BATCH)
+        self.assertEqual([call.args[3] for call in made.call_args_list], [atrest._BATCH] * full + [1])
+        self.assertLessEqual(64 * atrest._BATCH, MIB)
 
     def test_the_cipher(self):                                              # 2.4.2
         nonce = bytes.fromhex("000000000000004a00000000")
@@ -166,13 +225,418 @@ class SecondImplementation(unittest.TestCase):
                 atrest.unseal(key, body, b"", nonce=bad_nonce)
 
 
+def ways():
+    """(name, atrest._FAST) of each way by itself: atrest's own code, and on Linux OpenSSL's libcrypto. A libcrypto that
+    does not load there is an error of the test and never a skip: the own code would be compared with itself."""
+    return [("own code", [None])] + ([("libcrypto", [atrest._libcrypto()])] if LINUX else [])
+
+
+def each_way(test):
+    """The test, once for each of ways(), with atrest.seal and atrest.unseal held to that way."""
+    @functools.wraps(test)
+    def run(self):
+        for name, found in ways():
+            with self.subTest(way=name), patch.object(atrest, "_FAST", found):
+                test(self)
+    return run
+
+
+def never(what):
+    """A function that no step of the test may call."""
+    def called(*_given, **_named):
+        raise AssertionError(f"{what} was called")
+    return called
+
+
+class Like:
+    """A cipher in the form that atrest._fast takes, from atrest's own code: the base of the wrong ones below."""
+
+    def __init__(self, key):
+        self.key = key
+
+    def encrypt(self, nonce, plain, aad):
+        return atrest.encrypt(self.key, plain, aad, nonce)[12:]
+
+    def decrypt(self, nonce, sealed, aad):
+        return atrest.decrypt(self.key, nonce + sealed, aad)
+
+
+class TwoWays(unittest.TestCase):
+    """The two ways of the same cipher that need no package. Each is forced by itself and held to bytes that neither of
+    them made. Bug: a hub seals its files and its backups with bytes that another machine, or the same one after an
+    update of its system, does not open."""
+
+    @each_way
+    def test_the_values_of_the_rfc(self):                                   # 2.8.2 and A.5
+        for key, nonce, plain, aad, sealed in (
+                (AEAD_KEY.hex(), AEAD_NONCE.hex(), AEAD_PLAIN, AEAD_AAD, AEAD_CIPHER + AEAD_TAG),
+                (A5_KEY, A5_NONCE, A5_PLAIN, A5_AAD, A5_CIPHER + A5_TAG)):
+            key, nonce, aad = bytes.fromhex(key), bytes.fromhex(nonce), bytes.fromhex(aad)
+            self.assertEqual(atrest.seal(key, bytes.fromhex(plain), aad, nonce).hex(), nonce.hex() + sealed)
+            self.assertEqual(atrest.unseal(key, nonce + bytes.fromhex(sealed), aad).hex(), plain)
+            self.assertEqual(atrest.unseal(key, bytes.fromhex(sealed), aad, nonce=nonce).hex(), plain)
+
+    @each_way
+    def test_each_edge_of_a_tag_a_block_a_batch_and_a_piece(self):
+        batch = 64 * atrest._BATCH
+        self.assertLessEqual({batch - 1, batch, batch + 1}, set(EDGES), "another size of a batch needs its own values")
+        for n, digest in EDGES.items():
+            plain, aad = bytes(i % 251 for i in range(n)), bytes(range(n % 50))
+            sealed = atrest.seal(RFC_KEY, plain, aad, bytes(range(12)))
+            self.assertEqual((len(sealed), hashlib.sha256(sealed).hexdigest()), (12 + n + 16, digest), n)
+            self.assertEqual(atrest.unseal(RFC_KEY, sealed, aad), plain, n)
+
+    @each_way
+    def test_the_shared_vectors_of_a_backup(self):
+        """app/vectors/backup-seal.json, which the apps are held to: each good file is made and opened, and each of its
+        changed files is refused at its step."""
+        result = unittest.TestResult()
+        for name in ("test_each_file_is_built_from_the_vectors_words_and_opens_with_the_code",
+                     "test_each_changed_file_and_each_wrong_key_is_refused_with_its_reason"):
+            test_backup_seal.Vectors(name).run(result)
+        self.assertEqual((result.testsRun, result.errors + result.failures), (2, []))
+        if result.skipped:                  # the published repository has no app folder
+            self.skipTest(result.skipped[0][1])
+
+    def test_a_backup_of_several_pieces_with_a_last_piece_of_each_kind(self):
+        """Empty, short, one under, at and one over a full piece, and full after a full one. Each way makes the same
+        file, and opens it."""
+        def drawn():                        # the ids, keys and nonces of a sealer, the same for each way
+            count = iter(range(1, 100))
+            return lambda size: bytes([next(count)]) * size
+
+        for n in (0, 1, MIB - 1, MIB, MIB + 1, 2 * MIB, 2 * MIB + 65537):
+            with self.subTest(bytes=n):
+                plain, made = (bytes(range(256)) * (n // 256 + 1))[:n], {}
+                for name, found in ways():
+                    with patch.object(atrest, "_FAST", found):
+                        made[name] = test_backup_seal.sealed(plain, random=drawn())[0]
+                self.assertEqual(len(set(made.values())), 1, "the ways made other files")
+                for name, found in ways():
+                    with patch.object(atrest, "_FAST", found):
+                        self.assertEqual(test_backup_seal.opened(made["own code"]), plain, name)
+
+    @each_way
+    def test_a_wrong_key_wrong_associated_bytes_a_changed_and_a_cut_text_are_refused(self):
+        key, aad, plain = atrest.new_key(), b"the place of a piece", b"the words of a made-up person " * 5
+        sealed = atrest.seal(key, plain, aad)
+        wrong = [(atrest.new_key(), sealed, aad), (key[:-1] + bytes([key[-1] ^ 1]), sealed, aad), (key, sealed, b""),
+                 (key, sealed, aad[:-1]), (key, sealed, aad + b"\x00"), (key, sealed + b"\x00", aad)]
+        wrong += [(key, sealed[:at] + bytes([sealed[at] ^ 0x80]) + sealed[at + 1:], aad) for at in range(len(sealed))]
+        wrong += [(key, sealed[:cut], aad) for cut in range(len(sealed))]
+        for at, (other, text, associated) in enumerate(wrong):
+            with self.assertRaises(atrest.Unopened, msg=at) as fault:
+                atrest.unseal(other, text, associated)
+            self.assertNotIn("made-up", repr(fault.exception.args))
+        self.assertEqual(atrest.unseal(key, sealed, aad), plain)
+
+    def test_the_own_code_decrypts_nothing_before_the_tag_is_right(self):
+        key = atrest.new_key()
+        sealed = atrest.encrypt(key, b"words")
+        with patch.object(atrest, "_FAST", [None]), patch.object(atrest, "chacha20", never("chacha20")):
+            with self.assertRaises(atrest.Unopened):
+                atrest.unseal(key, sealed[:-1] + bytes([sealed[-1] ^ 1]))
+            with self.assertRaises(AssertionError):                         # the control: a right tag does reach it
+                atrest.unseal(key, sealed)
+
+    def test_a_wrong_tag_is_never_tried_again_the_other_way(self):
+        """Bug: a text that one way refuses is given to the other one, so a fault of either of them opens it."""
+        key = atrest.new_key()
+        sealed = atrest.encrypt(key, b"words")
+        wrong = sealed[:-1] + bytes([sealed[-1] ^ 1])
+        own = {name: never(f"the own {name}") for name in ("encrypt", "decrypt", "chacha20", "poly1305")}
+        library = {name: never(name) for name in ("_package", "_libcrypto", "_proven")}
+        for name, found in ways():
+            with self.subTest(way=name), patch.object(atrest, "_FAST", found), \
+                    patch.multiple(atrest, **(library if found == [None] else own)):
+                self.assertEqual(atrest.unseal(key, sealed), b"words")
+                with self.assertRaises(atrest.Unopened):
+                    atrest.unseal(key, wrong)
+
+    def test_a_text_or_associated_bytes_past_the_most_go_to_the_own_code(self):
+        """The own code takes associated bytes of any size, and it did the work on each hub without the `cryptography`
+        package. Bug: what it sealed there no longer opens once libcrypto does the work, or a changed text of that
+        size is told as a fault of another kind."""
+        key, nonce, most = atrest.new_key(), os.urandom(12), 100
+        long = atrest.encrypt(key, bytes(most + 1), b"", nonce)
+        old = atrest.encrypt(key, b"x", bytes(most + 1), nonce)         # as such a hub sealed it
+        for name, found in ways():
+            with self.subTest(way=name), patch.object(atrest, "_FAST", found), patch.object(atrest, "MAX_TEXT", most):
+                with patch.object(atrest._Libcrypto, "run", never("libcrypto")):
+                    self.assertEqual(atrest.seal(key, b"x", bytes(most + 1), nonce), old)
+                    self.assertEqual(atrest.unseal(key, old, bytes(most + 1)), b"x")
+                    for text, aad in ((old, bytes(most + 1)), (long, b"")):
+                        with self.assertRaises(atrest.Unopened):
+                            atrest.unseal(key, text[:-1] + bytes([text[-1] ^ 1]), aad)
+                    for step in (lambda: atrest.seal(key, bytes(most + 1)), lambda: atrest.unseal(key, long)):
+                        with self.assertRaises(ValueError) as fault:
+                            step()
+                        self.assertNotIsInstance(fault.exception, atrest.Unopened)
+                with patch.object(atrest._Libcrypto, "run", autospec=True, side_effect=atrest._Libcrypto.run) as ran:
+                    sealed = atrest.seal(key, bytes(most), bytes(most))     # the control: the most is not past it
+                    self.assertEqual(atrest.unseal(key, sealed, bytes(most)), bytes(most))
+                    self.assertEqual(ran.call_count, 2 if name == "libcrypto" else 0)
+
+    def test_two_first_callers_at_once_choose_once(self):
+        """Bug: two threads of a hub that just started seal their first files at the same time, both load the library,
+        and one takes its functions while the other still declares their types."""
+        inside, second, asked = threading.Event(), threading.Event(), []
+
+        def slow_way():
+            asked.append(threading.current_thread().name)
+            inside.set()
+            if len(asked) > 1:
+                second.set()
+            second.wait(1)          # room for the other caller to come here too: with one choice it never does
+            return Like, atrest.Unopened
+
+        with patch.object(atrest, "_FAST", []) as found, patch.object(atrest, "_libcrypto", slow_way), \
+                patch.object(atrest, "_package", side_effect=ImportError), ThreadPoolExecutor(2) as threads:
+            one = threads.submit(atrest._fast)
+            self.assertTrue(inside.wait(30))
+            other = threads.submit(atrest._fast)
+            self.assertEqual((one.result(30), other.result(30)), ((Like, atrest.Unopened),) * 2)
+            self.assertEqual((len(asked), found), (1, [(Like, atrest.Unopened)]))
+
+    def test_the_library_does_the_work_where_the_system_has_it(self):
+        """On Linux this fails, and never skips, when libcrypto did not seal and open: a hub there without the
+        `cryptography` package would seal a hundred times slower, and nobody would see it. Elsewhere (a Mac) the own
+        code does the work."""
+        with patch.object(atrest, "_FAST", []), patch.object(atrest, "_package", side_effect=ImportError):
+            found = atrest._fast()
+            if not LINUX:
+                self.assertIsNone(found)
+                return
+            self.assertEqual(found, (atrest._Libcrypto, atrest.Unopened))
+            with patch.multiple(atrest, encrypt=never("the own encrypt"), decrypt=never("the own decrypt")), \
+                    patch.object(atrest._Libcrypto, "run", autospec=True, side_effect=atrest._Libcrypto.run) as ran:
+                sealed = atrest.seal(AEAD_KEY, bytes.fromhex(AEAD_PLAIN), bytes.fromhex(AEAD_AAD), AEAD_NONCE)
+                self.assertEqual(sealed.hex(), AEAD_NONCE.hex() + AEAD_CIPHER + AEAD_TAG)
+                self.assertEqual(atrest.unseal(AEAD_KEY, sealed, bytes.fromhex(AEAD_AAD)).hex(), AEAD_PLAIN)
+            self.assertEqual([call.args[1] for call in ran.call_args_list], [1, 0])
+
+    def test_a_library_that_is_missing_or_wrong_leaves_the_work_to_the_own_code(self):
+        """The values of RFC 8439 come before the first use. Bug: a library of another kind under this name, or a broken
+        one, seals files that nothing opens, or takes a text whose tag is wrong."""
+        class SealsWrong(Like):
+            def encrypt(self, nonce, plain, aad):
+                return super().encrypt(nonce, plain, aad)[:-1] + b"\x00"
+
+        class OpensWrong(Like):
+            def decrypt(self, nonce, sealed, aad):
+                return super().decrypt(nonce, sealed, aad) + b"\x00"
+
+        class TakesEachTag(Like):
+            def decrypt(self, nonce, sealed, aad):
+                return atrest.chacha20(self.key, 1, nonce, sealed[:-16])
+
+        class Fails(Like):
+            def encrypt(self, nonce, plain, aad):
+                raise RuntimeError("a made-up fault of the library")
+
+        for cipher in (Like, SealsWrong, OpensWrong, TakesEachTag, Fails):          # the first one is the right one
+            for name, other in (("_libcrypto", "_package"), ("_package", "_libcrypto")):
+                with self.subTest(cipher=cipher.__name__, way=name), patch.object(atrest, "_FAST", []), \
+                        patch.object(atrest, name, lambda c=cipher: (c, atrest.Unopened)), \
+                        patch.object(atrest, other, side_effect=ImportError):
+                    self.assertEqual(atrest._fast(), (cipher, atrest.Unopened) if cipher is Like else None)
+                    self.assertEqual(atrest.seal(AEAD_KEY, bytes.fromhex(AEAD_PLAIN), bytes.fromhex(AEAD_AAD),
+                                                 AEAD_NONCE).hex(), AEAD_NONCE.hex() + AEAD_CIPHER + AEAD_TAG)
+        # a package that is wrong does not keep libcrypto, which is right, from the work
+        with patch.object(atrest, "_FAST", []), patch.object(atrest, "_package", lambda: (SealsWrong, atrest.Unopened)):
+            self.assertEqual(atrest._fast(), (atrest._Libcrypto, atrest.Unopened) if LINUX else None)
+        with patch.object(atrest, "_FAST", []), patch.object(atrest, "_package", side_effect=ImportError), \
+                patch.object(ctypes, "CDLL", side_effect=OSError("no such file")) as asked:
+            self.assertEqual((atrest._fast(), atrest._fast()), (None, None))
+            self.assertEqual([call.args for call in asked.call_args_list],  # looked for once, and not for each text
+                             [(path,) for path in atrest._LIBRARIES] if LINUX else [])
+
+    def test_the_slow_way_is_told_once_and_a_fast_one_never(self):
+        """Bug: a hub whose library lies in another folder seals a hundred times slower, and nobody can see it. The line
+        says the kind of the last fault: its text could hold anything."""
+        def wrong():
+            return type("SealsNothing", (Like,), {"encrypt": lambda *_given: b""}), atrest.Unopened
+
+        fault = OSError("a made-up text that nobody may read")
+        for library, kind in ((fault, "OSError"), (MemoryError(), "MemoryError"), (wrong, "other bytes than RFC 8439")):
+            with self.subTest(kind=kind), patch.object(atrest, "_FAST", []), \
+                    patch.object(atrest, "_package", side_effect=ImportError), \
+                    patch.object(atrest, "_libcrypto", side_effect=library), \
+                    contextlib.redirect_stderr(io.StringIO()) as said:
+                key = atrest.new_key()
+                for _ in range(3):
+                    self.assertEqual(atrest.unseal(key, atrest.seal(key, b"words")), b"words")
+                line = said.getvalue()
+                self.assertEqual((line.count("\n"), line[-1:]), (1, "\n"), line)
+                self.assertIn(f"(last fault: {kind}", line)
+                self.assertNotIn("made-up", line)
+        with patch.object(atrest, "_FAST", []), patch.object(atrest, "_package", side_effect=ImportError), \
+                patch.object(atrest, "_libcrypto", lambda: (Like, atrest.Unopened)), \
+                contextlib.redirect_stderr(io.StringIO()) as said:
+            atrest.seal(atrest.new_key(), b"words")
+            self.assertEqual(said.getvalue(), "")
+        closed = io.StringIO()
+        closed.close()
+        for stderr in (None, closed):                                       # a program whose stderr is gone seals too
+            with self.subTest(stderr=stderr), patch.object(atrest, "_FAST", []), patch.object(sys, "stderr", stderr), \
+                    patch.object(atrest, "_package", side_effect=ImportError), \
+                    patch.object(atrest, "_libcrypto", side_effect=OSError), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                sealed = atrest.seal(RFC_KEY, b"words")
+                self.assertEqual((atrest.decrypt(RFC_KEY, sealed), out.getvalue()), (b"words", ""))
+
+    def test_no_library_is_looked_for_on_a_mac(self):
+        """macOS has no libcrypto.so.3 of its own, so a file of that name there is another program's."""
+        with patch.object(sys, "platform", "darwin"), patch.object(ctypes, "CDLL", never("ctypes.CDLL")), \
+                self.assertRaises(OSError):
+            atrest._libcrypto()
+
+
+class Faulty:
+    """libcrypto in which the function `name` answers `answer` and does nothing. It keeps the name of each call."""
+
+    def __init__(self, lib, name=None, answer=None):
+        self.lib, self.name, self.answer, self.calls = lib, name, answer, []
+
+    def __getattr__(self, name):
+        def call(*given):
+            self.calls.append(name)
+            return self.answer if name == self.name else getattr(self.lib, name)(*given)
+        return call
+
+
+@unittest.skipUnless(LINUX, "atrest looks for libcrypto on Linux alone")
+class Libcrypto(unittest.TestCase):
+    """The calls of OpenSSL's libcrypto. ctypes checks nothing by itself: a pointer goes in as an int of 32 bits, and a
+    wrong length is a read of memory that is not the text's."""
+
+    def setUp(self):
+        self.lib = atrest._libcrypto()[0].lib
+        self.key, self.nonce, self.aad, self.plain = os.urandom(32), os.urandom(12), b"a place", b"words " * 30
+        self.sealed = atrest.encrypt(self.key, self.plain, self.aad, self.nonce)[12:]
+
+    def test_a_library_of_another_folder_is_never_taken(self):
+        """A process of its own, because a library stays loaded. Bug: a folder of another user in LD_LIBRARY_PATH, or
+        the folder in which the hub starts, gives the library that gets the hub's keys."""
+        for path in atrest._LIBRARIES:
+            self.assertRegex(path, r"\A/usr/lib(64)?/([a-z0-9_]+-linux-gnu/)?libcrypto\.so\.3\Z")
+        folder = Path(tempfile.mkdtemp(prefix="fleet-atrest-library-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        (folder / "libcrypto.so.3").write_bytes(b"no library at all")       # so a loader that takes it says so
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.abspath(atrest.__file__)),
+                   PYTHONDONTWRITEBYTECODE="1",
+                   LD_LIBRARY_PATH=":".join(filter(None, (str(folder), os.environ.get("LD_LIBRARY_PATH")))))
+        done = subprocess.run([sys.executable, "-c", "import atrest; print(atrest._libcrypto()[0].lib._name)"],
+                              env=env, cwd=folder, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(done.stdout.strip(), atrest._LIBRARIES)
+
+    def test_each_function_that_is_called_has_its_types(self):
+        """The types of openssl/evp.h and openssl/err.h. Bug: a context whose address is cut to 32 bits: a crash of the
+        hub that comes and goes with the machine's memory."""
+        pointer, number, data = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
+        count = ctypes.POINTER(ctypes.c_int)
+        types = {
+            "EVP_CIPHER_CTX_new": ([], pointer),
+            "EVP_CIPHER_CTX_free": ([pointer], None),
+            "EVP_chacha20_poly1305": ([], pointer),
+            "EVP_CipherInit_ex": ([pointer, pointer, pointer, data, data, number], number),
+            "EVP_CIPHER_CTX_ctrl": ([pointer, number, number, pointer], number),
+            "EVP_CipherUpdate": ([pointer, pointer, count, data, number], number),
+            "EVP_CipherFinal_ex": ([pointer, pointer, count], number),
+            "ERR_clear_error": ([], None),
+        }
+        run = ast.parse(textwrap.dedent(inspect.getsource(atrest._Libcrypto.run)))
+        called = {node.attr for node in ast.walk(run) if isinstance(node, ast.Attribute) and
+                  isinstance(node.value, ast.Name) and node.value.id == "lib"}
+        self.assertEqual(called, set(types))
+        for name, declared in types.items():
+            function = getattr(self.lib, name)
+            self.assertEqual((list(function.argtypes), function.restype), declared, name)
+
+    def test_each_fault_is_told_and_its_context_goes(self):
+        """Each answer of the library is read. Bug: a text that is not sealed, or sealed without its tag, is stored as
+        if it were; a fault of the machine is told as a wrong key; or each fault keeps a context, with its key, in
+        memory."""
+        both = [("EVP_CIPHER_CTX_new", None), ("EVP_chacha20_poly1305", None), ("EVP_CipherInit_ex", 0),
+                ("EVP_CIPHER_CTX_ctrl", 0), ("EVP_CipherUpdate", 0), ("EVP_CipherUpdate", 1),    # 1, but no byte made
+                ("EVP_CipherFinal_ex", 1)]                                  # 1, but with the count of the call before
+        for step, given, faults in (("encrypt", self.plain, both + [("EVP_CipherFinal_ex", 0)]),
+                                    ("decrypt", self.sealed, both)):
+            for name, answer in faults:
+                with self.subTest(step=step, function=name, answer=answer):
+                    lib = Faulty(self.lib, name, answer)
+                    with patch.object(atrest._Libcrypto, "lib", lib), self.assertRaises(RuntimeError):
+                        getattr(atrest._Libcrypto(self.key), step)(self.nonce, given, self.aad)
+                    self.assertEqual([lib.calls.count(n) for n in
+                                      ("EVP_CIPHER_CTX_new", "EVP_CIPHER_CTX_free", "ERR_clear_error")], [1, 1, 1])
+
+    def test_a_right_and_a_wrong_text_leave_no_context(self):
+        for given, right in ((self.sealed, True), (self.sealed[:-1] + bytes([self.sealed[-1] ^ 1]), False)):
+            lib = Faulty(self.lib)
+            with self.subTest(right=right), patch.object(atrest._Libcrypto, "lib", lib):
+                cipher = atrest._Libcrypto(self.key)
+                if right:
+                    self.assertEqual(cipher.decrypt(self.nonce, given, self.aad), self.plain)
+                else:
+                    with self.assertRaises(atrest.Unopened):
+                        cipher.decrypt(self.nonce, given, self.aad)
+                self.assertEqual([lib.calls.count(n) for n in ("EVP_CIPHER_CTX_new", "EVP_CIPHER_CTX_free")], [1, 1])
+
+    def test_a_fault_leaves_no_note_for_the_next_tls_call(self):
+        """libcrypto notes a fault for the thread, and Python's ssl reads the same notes. Bug: after a refused text, the
+        next request over TLS in this thread fails with an error that is not its own."""
+        self.lib.ERR_peek_error.argtypes, self.lib.ERR_peek_error.restype = [], ctypes.c_ulong
+        self.addCleanup(self.lib.ERR_clear_error)
+        self.lib.ERR_clear_error()
+        context = self.lib.EVP_CIPHER_CTX_new()
+        self.addCleanup(self.lib.EVP_CIPHER_CTX_free, context)
+        self.lib.EVP_CipherInit_ex(context, None, None, self.key, self.nonce, 1)
+        self.assertNotEqual(self.lib.ERR_peek_error(), 0)                   # the control: this fault does leave one
+        self.lib.ERR_clear_error()
+        with patch.object(atrest._Libcrypto, "lib", Faulty(self.lib, "EVP_chacha20_poly1305", None)), \
+                self.assertRaises(RuntimeError):
+            atrest._Libcrypto(self.key).encrypt(self.nonce, self.plain, self.aad)
+        self.assertEqual(self.lib.ERR_peek_error(), 0)
+
+    def test_a_wrong_length_never_reaches_the_library(self):
+        """Bug: libcrypto reads 32 bytes of key and 12 of nonce wherever the pointer is, so a short one is sealed with
+        the bytes that lie behind it in memory."""
+        key, nonce = self.key, self.nonce
+        with patch.object(atrest._Libcrypto, "lib", None), patch.object(atrest, "MAX_TEXT", 100):   # no function at all
+            for key, nonce, text, aad in (
+                    (key[:31], nonce, b"", b""), (key + b"x", nonce, b"", b""), (key, nonce[:11], b"", b""),
+                    (key, nonce + b"x", b"", b""), (key, nonce, bytes(101), b""), (key, nonce, b"", bytes(101))):
+                for step, given in (("encrypt", text), ("decrypt", text + bytes(16))):
+                    with self.subTest(step=step, lengths=[len(part) for part in (key, nonce, text, aad)]), \
+                            self.assertRaises(ValueError) as fault:
+                        getattr(atrest._Libcrypto(key), step)(nonce, given, aad)
+                    self.assertNotIsInstance(fault.exception, atrest.Unopened)
+            for short in (b"", bytes(15)):
+                with self.assertRaises(atrest.Unopened):
+                    atrest._Libcrypto(self.key).decrypt(self.nonce, short, b"")
+
+    def test_many_threads_seal_and_open_at_once(self):
+        """ctypes lets other threads run during a call. Bug: two threads of the hub share a context."""
+        cipher = atrest._Libcrypto(self.key)
+
+        def turn(n):
+            plain, nonce = bytes([n]) * (5000 + n), bytes([n]) * 12
+            sealed = cipher.encrypt(nonce, plain, self.aad)
+            return cipher.decrypt(nonce, sealed, self.aad) == plain and \
+                (n % 16 or sealed == atrest.encrypt(self.key, plain, self.aad, nonce)[12:])
+
+        with ThreadPoolExecutor(8) as threads:
+            self.assertTrue(all(threads.map(turn, range(200))))
+
+
 def setUpModule():
     scratch_home()
 
 
 def load_tests(loader, _tests, _pattern):
     suite = unittest.TestSuite()
-    for cls in (RFC8439, Sealing, SecondImplementation, HubCredentialsAtRest):
+    for cls in (RFC8439, Sealing, SecondImplementation, TwoWays, Libcrypto, HubCredentialsAtRest):
         suite.addTests(loader.loadTestsFromTestCase(cls))
     for name in HubRoutesAndRecoveryAtRest.__dict__:
         if name.startswith("test_"):
