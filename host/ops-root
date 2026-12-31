@@ -2297,11 +2297,17 @@ def do_place(req, data):
     value = (data or b"").decode("utf-8", "replace").strip()
     if not value or "\n" in value or len(value) > 4096:
         raise Refused("place needs the new value on stdin, one line")
-    if by_box_folder(path):
-        raise Refused(f"the way to {path} goes through a folder that exec writes: no key is placed there")
     try:
-        st = os.stat(P(path))
-        with open(P(path), encoding="utf-8") as f:
+        there = root_only_way(path)
+        if protected(there):        # asked again: check_place looked before this call's turn came
+            raise Refused(f"{path} leads to a protected file: no key is placed there")
+        parent, file = os.path.split(there)
+        folder = _open_dir_nofollow(parent)
+        with os.fdopen(os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder),
+                       encoding="utf-8") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise Refused(f"{path} is no plain file: no key is placed there")
             lines = f.read().split("\n")
     except (OSError, UnicodeDecodeError):
         raise Refused(f"{path} cannot be read here") from None
@@ -2311,31 +2317,49 @@ def do_place(req, data):
         raise Refused(f"{path} has no one line {name}= whose value has that hash: nothing was placed")
     lines[hits[0]] = f"{name}={value}"
     with look_writes():         # the key's new value is in a temporary file, then in a file that a look hides by itself
-        fd, temp = tempfile.mkstemp(dir=os.path.dirname(P(path)), prefix=".ops-root-")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines))
-            os.chown(temp, st.st_uid, st.st_gid)
-            os.chmod(temp, stat.S_IMODE(st.st_mode))
-            os.replace(temp, P(path))
-        finally:
-            with contextlib.suppress(OSError):
-                os.remove(temp)
+        put_in(folder, file, "\n".join(lines).encode(), st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+    os.close(folder)
     return f"{name} in {path} has its new value"
 
 
-def by_box_folder(path):
-    """True when a name on the way to the path, each link followed as the kernel does, is in a place that a box writes:
-    a program of a box can put a link there, or change one while root works."""
-    at, todo, links = "/", path.split("/"), 0
-    while todo and links <= 40:
+def put_in(folder, name, data, uid, gid, mode_bits):
+    """A file's new bytes, with this owner, group and mode, under this name in an open folder. Each step goes through
+    the folder's descriptor or the new file's. A step that fails takes back only the file that this call made."""
+    temp = f".ops-root-{os.urandom(8).hex()}"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=folder)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fchown(fd, uid, gid)
+            os.fchmod(fd, mode_bits)
+        os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(temp, dir_fd=folder)
+        raise
+
+
+def root_only_way(path):
+    """The path with each link on its way followed. Refused when a folder on the way is one that a box writes or that
+    not only root writes. Each folder is looked at before a name in it is read. The caller opens the folder of the path
+    that comes back with no link followed, and works in that one."""
+    root, at, todo, links = os.geteuid() if ROOT else 0, "/", path.split("/"), 0
+    while todo:
+        held = os.lstat(P(at))
+        if not stat.S_ISDIR(held.st_mode):      # as the kernel says of a name behind a file, "x.env/" in a link too
+            raise NotADirectoryError(at)
+        if held.st_uid != root or held.st_mode & 0o022:     # an access list that lets another write shows here too
+            raise Refused(f"{at} on the way to {path} is not a folder that only root writes: no key is placed there")
         above, at = at, os.path.normpath(os.path.join(at, todo.pop(0)))
-        if listed({at}, BOX_WRITES):
-            return True
-        if os.path.islink(P(at)):
-            to, links = os.readlink(P(at)).removeprefix(ROOT), links + 1
+        link = os.path.islink(P(at))
+        links += link
+        if links > 40 or listed({at}, BOX_WRITES):
+            raise Refused(f"the way to {path} goes through a folder that exec writes: no key is placed there")
+        if link:
+            to = os.readlink(P(at)).removeprefix(ROOT)
             at, todo = "/" if to.startswith("/") else above, to.split("/") + todo
-    return links > 40
+    return at
 
 
 def check_place(args):
@@ -6225,17 +6249,14 @@ def do_file(req, data):
         gid = pwd.getpwnam(user).pw_gid if not group else grp.getgrnam(group).gr_gid
     except KeyError:
         raise Refused(f"{owner} is no user or group here") from None
+    # the folder that was checked, opened once and with no link followed: the file goes in through it
+    try:
+        folder = _open_dir_nofollow(real_parent)
+    except OSError as e:
+        raise Refused(f"{parent} does not open as the folder that was checked: {os.strerror(e.errno)}") from None
     with look_writes():         # the file can be one that a look hides by itself
-        fd, temp = tempfile.mkstemp(dir=P(parent), prefix=".ops-root-")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-            os.chown(temp, uid, gid)
-            os.chmod(temp, int(mode_text, 8))
-            os.replace(temp, P(path))
-        finally:
-            with contextlib.suppress(OSError):
-                os.remove(temp)
+        put_in(folder, os.path.basename(path), data, uid, gid, int(mode_text, 8))
+    os.close(folder)
     return said + f"{path} installed ({len(data)} bytes)"
 
 
@@ -7548,7 +7569,7 @@ def do_runner_new(req, data):
     if not os.path.isfile(P(n["settings"])):
         raise Refused(f"{app} is no app of this host: app-new makes it first")
     try:
-        pw = pwd.getpwnam(user)
+        pwd.getpwnam(user)
     except KeyError:
         raise Refused(f"{user} is not a user here: app-new makes it") from None
     arch = RUNNER_ARCH.get(machine())
@@ -7574,16 +7595,14 @@ def do_runner_new(req, data):
         return status, out
 
     archive = P(f"{STATE}/runner-{app}.tar.gz")
-    registered = False
+    made = registered = False
     try:
         os.makedirs(os.path.dirname(archive), exist_ok=True)
         name = f"actions-runner-linux-{arch}-{given['version']}.tar.gz"
         if fetch(f"{RUNNER_RELEASES}/v{given['version']}/{name}", archive, RUNNER_MAX) != given["sha256"][arch]:
             raise Refused(f"{name} does not have the SHA-256 that GitHub publishes with it")
-        os.mkdir(P(folder), 0o750)
-        if os.geteuid() == 0:
-            os.chown(P(folder), pw.pw_uid, pw.pw_gid)
-        os.chmod(P(folder), 0o750)
+        checked(as_user("mkdir", "-m", "750", folder), None)
+        made = True
         with open(archive, "rb") as stream:     # the deploy user unpacks the bytes that root checked, from root's stream
             checked(as_user("tar", "-xzf", "-", "-C", folder, "--no-same-owner", stdin=stream), None)
         registered = True
@@ -7603,7 +7622,8 @@ def do_runner_new(req, data):
         with contextlib.suppress(OSError):
             os.remove(P(f"/etc/systemd/system/{unit}"))
         systemctl("daemon-reload")
-        shutil.rmtree(P(folder), ignore_errors=True)
+        if made:
+            as_user("rm", "-rf", "--", folder)
         said = str(e)
         for secret in secrets:
             said = said.replace(secret, "<token>")

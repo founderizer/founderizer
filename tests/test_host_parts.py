@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import http.server
 import io
+import itertools
 import json
 import os
 import re
@@ -57,6 +58,7 @@ def load_tests(loader, _tests, _pattern):
 
 class HostCase(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o022))      # the test's own folders are as a host has them
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="ops-root-"))     # macOS: /var is /private/var
         self.addCleanup(shutil.rmtree, self.tmp, True)
         for folder in ("/etc/ops-root", "/var/lib/ops-root", "/run", "/etc/nginx", "/usr/local/sbin",
@@ -254,6 +256,72 @@ class Files(HostCase):
                 ROOT.check_args("place", ["//etc/nginx/x.conf", "KEY", "0" * 64])
             with self.assertRaises(ROOT.Refused):
                 ROOT.check_args("drop", ["//var/www/app/.env"])
+
+    def test_a_file_install_works_in_the_folder_that_it_opened(self):
+        """Its new file is made there, gets its owner and mode there and goes to its name there, by descriptors: after
+        the checks no step takes a path again. A folder behind a link stays good. A step that fails leaves nothing,
+        and a file that this call did not make stays."""
+        shared, real, moved, given, data = "/var/www/shop/shared", os.replace, [], [], b"A=1\n"
+        os.makedirs(self.tmp + shared)
+        os.symlink("shared", self.tmp + "/var/www/shop/current")
+        self.put(shared + "/b.conf", "before")
+        opens, new = os.open, []
+
+        def opened(path, flags, *args, dir_fd=None):
+            if flags & os.O_EXCL:
+                self.assertNotIn("/", path)
+                self.assertTrue(os.path.samestat(os.fstat(dir_fd), os.stat(self.tmp + shared)))
+                new.append(path)
+            return opens(path, flags, *args, dir_fd=dir_fd)
+
+        def replace(source, target, src_dir_fd=None, dst_dir_fd=None):
+            for name, folder in ((source, src_dir_fd), (target, dst_dir_fd)):
+                self.assertNotIn("/", name)
+                self.assertTrue(os.path.samestat(os.fstat(folder), os.stat(self.tmp + shared)))
+            self.assertEqual(source, new[-1])
+            moved.append(target)
+            if target == "full":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        def install(path):
+            return self.call("file", path, "0640", "shop", data=data, sha256=hashlib.sha256(data).hexdigest())
+        by_path = Mock(side_effect=AssertionError("a path, not the open file"))
+        with patch.object(ROOT, "mode", lambda: "fix"), \
+                patch.object(ROOT.pwd, "getpwnam", {"shop": types.SimpleNamespace(pw_uid=5001, pw_gid=5002)}.get), \
+                patch.multiple(os, open=opened, replace=replace, chown=by_path, chmod=by_path,
+                               fchown=lambda fd, *ids: given.append((os.fstat(fd).st_ino, *ids))):
+            for path in (shared + "/a.conf", "/var/www/shop/current/b.conf"):
+                with self.subTest(path=path):
+                    self.assertEqual(install(path), f"{path} installed (4 bytes)")
+                    st = os.stat(self.tmp + path)
+                    self.assertEqual((self.get(path), stat.S_IMODE(st.st_mode), given.pop(), given),
+                                     ("A=1\n", 0o640, (st.st_ino, 5001, 5002), []))
+            self.assertRaisesRegex(OSError, "No space left", install, shared + "/full")
+            with patch.object(os, "urandom", lambda size: b"\7" * size):
+                there = f"{shared}/.ops-root-{'07' * 8}"
+                with open(self.tmp + there, "w") as f:
+                    f.write("another's")
+                self.assertRaises(FileExistsError, install, shared + "/c.conf")
+        self.assertEqual((moved, sorted(os.listdir(self.tmp + shared)), self.get(there)),
+                         (["a.conf", "b.conf", "full"], [os.path.basename(there), "a.conf", "b.conf"], "another's"))
+
+    def test_a_file_install_opens_its_folder_with_no_link_followed(self):
+        "The folder that was checked opens by its own name, or the install is refused and nothing is written."
+        shared, real, data = "/var/www/shop/shared", ROOT._open_dir_nofollow, b"A=1\n"
+        for folder in (shared, "/var/www/shop/other"):
+            os.makedirs(self.tmp + folder)
+
+        def opened(path):
+            os.rename(self.tmp + shared, self.tmp + shared + ".old")
+            os.symlink("other", self.tmp + shared)
+            return real(path)
+        with patch.object(ROOT, "mode", lambda: "fix"), patch.object(ROOT, "_open_dir_nofollow", opened), \
+                patch.multiple(os, chown=Mock(), fchown=Mock()), self.assertRaisesRegex(
+                    ROOT.Refused, f"^{shared} does not open as the folder that was checked: "):
+            self.call("file", shared + "/a.conf", "0640", "root", data=data, sha256=hashlib.sha256(data).hexdigest())
+        self.assertTrue(os.path.islink(self.tmp + shared))
+        self.assertEqual([os.listdir(self.tmp + f) for f in (shared + ".old", "/var/www/shop/other")], [[], []])
 
     def test_no_file_install_writes_where_root_runs_what_it_finds(self):
         """A file install runs as root with no box: a unit or a drop-in and a restart, a cron table, a logrotate
@@ -3932,9 +4000,9 @@ class Look(HostCase):
         write waits: the write's rename comes only after the first look, and the second look only after the rename."""
         order, started, release, rename = [], threading.Event(), threading.Event(), os.replace
 
-        def renamed(source, target):
+        def renamed(source, target, **folders):
             order.append("renamed")
-            return rename(source, target)
+            return rename(source, target, **folders)
 
         def looks():
             with ROOT.look_lock(shared=True):
@@ -9010,6 +9078,130 @@ class AppUnitAndSettings(AppShape):
                                  sorted(os.path.basename(link) for link in made if link.startswith(spare)))
                 self.assertEqual(self.get(there), self.BEFORE)
 
+    def test_place_goes_only_through_folders_that_root_alone_writes(self):
+        """The file's folder and each one above it, by its own name and behind a link, as env-add asks it of an older
+        app's own folder. The file itself can be another user's."""
+        self.older()
+        there, folders = "/srv/shop/shared/b2.env", ("/", "/srv", "/srv/shop", "/srv/shop/shared")
+        _, _, name, old = self.key_file(there)
+        os.symlink(self.tmp + "/srv/shop", self.tmp + "/srv/own")
+        given = []
+
+        def gives(_, uid, gid):
+            given.append((uid, gid))
+        with patch.object(os, "fchown", gives), patch.object(os, "chown", gives):
+            for folder in folders:
+                os.chmod(self.tmp + folder, 0o755)
+            for folder, (uid, mode), asked in itertools.product(
+                    folders, ((5001, 0o755), (os.geteuid(), 0o775), (os.geteuid(), 0o757), (os.geteuid(), 0o1777)),
+                    (there, "/srv/own/shared/b2.env", "/srv/own.env")):
+                with self.subTest(folder=folder, uid=uid, mode=oct(mode), asked=asked), patch.dict(self.owners):
+                    given.clear()
+                    self.put(there, self.BEFORE, 0o600)
+                    self.own(there, 5001, 5002)
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(self.tmp + "/srv/own.env")
+                    os.symlink(self.tmp + there, self.tmp + "/srv/own.env")
+                    os.chmod(self.tmp + folder, mode)
+                    self.own(folder, uid, 5002)
+                    try:
+                        self.assertRaisesRegex(ROOT.Refused, f"^{folder} on the way to {asked} is not a folder that "
+                                               "only root writes: no key is placed there$",
+                                               self.call, "place", asked, name, old, data=b"tok-new")
+                    finally:
+                        os.chmod(self.tmp + folder, 0o755)
+                    self.assertEqual((self.get(there), os.listdir(self.tmp + "/srv/shop/shared"), given),
+                                     (self.BEFORE, ["b2.env"], []))
+            given.clear()
+            self.put(there, self.BEFORE, 0o600)
+            self.own(there, 5001, 5002)
+            for link, to in (("loop", "loop"), ("slash", "shop/shared/b2.env/"),
+                             ("behind", "shop/shared/b2.env/../b2.env")):
+                os.symlink(to, f"{self.tmp}/srv/{link}")
+            for asked, said in (("/srv/loop/b2.env", "goes through a folder that exec writes"),
+                                ("/srv/slash", "cannot be read here"), ("/srv/behind", "cannot be read here"),
+                                ("/srv/none/b2.env", "cannot be read here"), (there + ".old", "cannot be read here")):
+                with self.subTest(asked):
+                    self.assertRaisesRegex(ROOT.Refused, said, self.call, "place", asked, name, old, data=b"tok-new")
+                    self.assertEqual((self.get(there), given), (self.BEFORE, []))
+            self.call("place", "/srv/own/shared/b2.env", name, old, data=b"tok-new")
+        self.assertEqual((self.get(there), given), (self.BEFORE.replace("tok-of-before", "tok-new"), [(5001, 5002)]))
+
+    def test_place_works_on_the_path_that_it_looked_at(self):
+        """Each step takes the path that the look at the way gave, with no link in it: a link is read once. So a file
+        that is a link stays one, and the file behind it has the new value."""
+        self.older()
+        there, other, rest = "/srv/shop/shared/b2.env", "/srv/other/b2.env", "OF_THE_OTHER=1\n" + self.BEFORE
+        _, _, name, old = self.key_file(there)
+        self.key_file(other)
+        self.put(other, rest, 0o644)
+        os.symlink("other", self.tmp + "/srv/own")
+        os.symlink("shop/shared/b2.env", self.tmp + "/srv/own.env")
+        real = os.readlink
+        with patch.object(os, "readlink", lambda path, **more: "shop/shared" if path == self.tmp + "/srv/own"
+                          else real(path, **more)):
+            for asked in ("/srv/own/b2.env", "/srv/own.env"):
+                with self.subTest(asked):
+                    self.put(there, self.BEFORE, 0o640)
+                    self.assertEqual(self.call("place", asked, name, old, data=b"tok-new"),
+                                     f"{name} in {asked} has its new value")
+                    self.assertEqual([(self.get(p), os.stat(self.tmp + p).st_mode & 0o7777) for p in (there, other)],
+                                     [(self.BEFORE.replace("tok-of-before", "tok-new"), 0o640), (rest, 0o644)])
+        self.assertTrue(os.path.islink(self.tmp + "/srv/own.env"))
+        self.assertEqual([os.listdir(self.tmp + os.path.dirname(p)) for p in (there, other)], [["b2.env"]] * 2)
+
+    def test_place_works_in_the_folder_that_it_opened(self):
+        """The folder opens by its own name with no link followed, and the file is read, made and put in its place
+        there, by descriptors. Another folder that has the name by then gets nothing."""
+        self.older()
+        for step, refused in (("_open_dir_nofollow", True), ("look_writes", False)):
+            there, away, other = (f"/srv/{step}/{name}" for name in ("shared", "away", "other"))
+            real, words = getattr(ROOT, step), self.key_file(there + "/b2.env")
+            os.makedirs(self.tmp + other)
+
+            def turned(*args):
+                os.rename(self.tmp + there, self.tmp + away)
+                os.symlink("other", self.tmp + there)
+                return real(*args)
+            with self.subTest(step), patch.object(ROOT, step, turned):
+                if refused:
+                    self.assertRaisesRegex(ROOT.Refused, "cannot be read here", self.call, *words, data=b"tok-new")
+                else:
+                    self.assertIn("has its new value", self.call(*words, data=b"tok-new"))
+                self.assertEqual(self.get(away + "/b2.env"),
+                                 self.BEFORE if refused else self.BEFORE.replace("tok-of-before", "tok-new"))
+                self.assertEqual([os.listdir(self.tmp + p) for p in (away, other)], [["b2.env"], []])
+
+    def test_place_asks_what_is_protected_when_its_turn_comes(self):
+        "One write at a time runs on a host: the file's name can lead elsewhere after the wait."
+        self.older()
+        there, kept = "/srv/shop/b2.env", "/etc/ssh/b2.env"
+        words = self.key_file(there)
+        self.key_file(kept)
+        real = ROOT.lock_file
+
+        def turned(*args):
+            os.remove(self.tmp + there)
+            os.symlink(self.tmp + kept, self.tmp + there)
+            return real(*args)
+        with patch.object(ROOT, "lock_file", turned):
+            self.assertRaisesRegex(ROOT.Refused, f"^{there} leads to a protected file: no key is placed there$",
+                                   self.call, *words, data=b"tok-new")
+        self.assertEqual((self.get(kept), os.listdir(self.tmp + "/etc/ssh")), (self.BEFORE, ["b2.env"]))
+
+    def test_place_refuses_a_pipe_and_does_not_wait_for_it(self):
+        self.older()
+        words = self.key_file("/srv/shop/b2.env")
+        os.remove(self.tmp + "/srv/shop/b2.env")
+        os.mkfifo(self.tmp + "/srv/shop/b2.env")
+
+        def late(*_):
+            raise AssertionError("root waits for the pipe")
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, late))
+        self.addCleanup(signal.alarm, 0)
+        signal.alarm(20)
+        self.assertRaisesRegex(ROOT.Refused, "is no plain file", self.call, *words, data=b"tok-new")
+
     def test_place_writes_where_keys_stand_today(self):
         "Also through a link that no box can make. A refusal of log-ship's own file would end each new host's log sync."
         self.older()
@@ -9678,6 +9870,10 @@ class AppRunner(AppShape):
                 return 0, self.icu
             if self.failing and self.failing in argv:
                 return 1, f"{self.failing} failed, said {self.TOKEN}"
+            if argv[4:7] == ["mkdir", "-m", "750"]:
+                os.mkdir(self.tmp + argv[7], 0o750)
+            if argv[4:7] == ["rm", "-rf", "--"]:
+                shutil.rmtree(self.tmp + argv[7])
             if argv[:4] == ["runuser", "-u", "shop-deploy", "--"] and argv[4] == "tar":
                 os.makedirs(self.tmp + "/home/shop-deploy/actions-runner/bin", exist_ok=True)
             return 0, ""
@@ -9705,13 +9901,16 @@ class AppRunner(AppShape):
         return [(argv[4:], env) for argv, env, _ in self.ran if argv[:4] == ["runuser", "-u", "shop-deploy", "--"]]
 
     def test_runner_new_makes_the_runner_as_its_deploy_user(self):
-        said = self.runner()
+        with patch.object(os, "chmod", wraps=os.chmod) as chmod:
+            said = self.runner()
         self.assertEqual(said, "web-1-shop runs as shop-deploy (actions.runner.one-org-shop.web-1-shop.service), with "
                                "the labels self-hosted, linux, arm64 and shop")
         self.assertEqual(self.fetched, "https://github.com/actions/runner/releases/download/v2.329.0/"
                                        "actions-runner-linux-arm64-2.329.0.tar.gz")
         folder = "/home/shop-deploy/actions-runner"
-        steps = self.users()
+        made, *steps = self.users()
+        self.assertEqual(made, (["mkdir", "-m", "750", folder], None))  # the user's own folder, by the user alone
+        self.assertFalse([c for c in chmod.call_args_list if str(c.args[0]).startswith(self.tmp + "/home/")])
         self.assertEqual(steps[0][0], ["tar", "-xzf", "-", "-C", folder, "--no-same-owner"])
         tar = next(stdin for argv, env, stdin in self.ran if argv[4:5] == ["tar"])
         self.assertTrue(hasattr(tar, "fileno"))                         # root's own stream, never a path of the user's
@@ -9738,12 +9937,22 @@ class AppRunner(AppShape):
             self.runner()
         self.assertNotIn(self.TOKEN, str(failed.exception))
         folder = "/home/shop-deploy/actions-runner"
-        self.assertIn(([f"{folder}/config.sh", "remove"], {"ACTIONS_RUNNER_INPUT_TOKEN": self.REMOVE}), self.users())
+        self.assertEqual(self.users()[-2:], [([f"{folder}/config.sh", "remove"], {
+            "ACTIONS_RUNNER_INPUT_TOKEN": self.REMOVE}), (["rm", "-rf", "--", folder], None)])      # as the user alone
         self.assertFalse(os.path.lexists(self.tmp + folder))
         unit = "/etc/systemd/system/actions.runner.one-org-shop.web-1-shop.service"
         self.assertFalse(os.path.lexists(self.tmp + unit))
         self.failing, self.ran = None, []
         self.assertIn("web-1-shop runs as shop-deploy", self.runner())         # the retry runs
+
+    def test_runner_new_takes_back_no_folder_that_it_did_not_make(self):
+        folder = self.tmp + "/home/shop-deploy/actions-runner"
+        with patch.object(ROOT, "fetch", lambda *_: [os.makedirs(folder + "/kept"),
+                                                     hashlib.sha256(self.ARCHIVE).hexdigest()][1]):
+            self.failing = "mkdir"
+            with self.assertRaisesRegex(ROOT.Failed, "took back what it made"):
+                self.runner()
+        self.assertEqual(os.listdir(folder), ["kept"])
 
     def test_runner_new_refuses_a_wrong_archive_its_input_and_a_host_without_icu(self):
         sums = {"x64": "1" * 64, "arm64": "2" * 64}
@@ -11659,7 +11868,6 @@ class LogShip(HostCase):
     OPEN = 'sources:\n  journal:\n    type: journald\nsinks:\n  store:\n    inputs: ["journal"]\n'
 
     def setUp(self):
-        self.addCleanup(os.umask, os.umask(0o022))      # the test's own folders are as a host has them
         super().setUp()
         self.pinned = (ROOT.LOG_SHIP_VERSION, dict(ROOT.LOG_SHIP_SHA256), ROOT.LOG_SHIP_RELEASES)
         self.ran, self.fetched, self.failing = [], [], None
