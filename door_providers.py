@@ -38,6 +38,16 @@ with the rights that these forms need, which Cloudflare ends after a day, and no
     ops cloudflare:<account> acme-clear <zone> <record-id>         rule: the end of a challenge that the door made
     ops cloudflare:<account> tunnel-route <tunnel-id> <hostname> <port>   rule: a new hostname, the host's own origin
     ops cloudflare:<account> purge <zone> <host or url> ...        rule
+    ops cloudflare:<account> turnstile-new <name> <mode> <host>[,<host>...] <app>:<NAME>[,...]|none
+                                                                   rule: a Turnstile widget (a human check), once for
+                                                                   each name. The door keeps its secret, and env-new
+                                                                   and env-add give it to these settings, whose
+                                                                   names end in _TURNSTILE_SECRET_KEY and for which
+                                                                   the owner saved no key: that one goes first. The
+                                                                   same words again answer from the door's record, so
+                                                                   a secret that somebody changed at Cloudflare is
+                                                                   not noticed: a call with other settings reads it
+                                                                   again
     ops cloudflare:<account> change <METHOD> <path>                own call (D25), its body as content
     ops github:<owner> runs|failed|alerts|code-alerts|secret-alerts|runners <repo>
     ops github:<owner> workflow <repo> <workflow> [name=value ...] rule for a health workflow, own call for bootstrap
@@ -71,6 +81,7 @@ door (made_keys, deletes); any other delete, and every AWS delete, goes to the o
 call.
 """
 import base64
+import calendar
 import contextlib
 import datetime
 import hashlib
@@ -83,8 +94,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.client import HTTPException
 
-from door_targets import Decision, refused, vendor
+from door_targets import OPS_ROOT, Decision, refused, vendor
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
@@ -408,6 +420,8 @@ def cloudflare(access, agent, account, op, args, content, lookups):
                             step("POST", f"/zones/{zone}/purge_cache",
                                  {"files": urls} if urls and not hosts else {"hosts": hosts} if hosts and not urls
                                  else {"files": urls, "hosts": hosts})]})
+    if op == "turnstile-new":
+        return widget_decision(access, agent, account, args)
     if op == "change":
         return own_write("cloudflare", account, args, content, CF_PATH, CF_NEVER,
                          lambda method, path: f"a change of {path.split('/')[3] if path.count('/') > 2 else path}",
@@ -428,6 +442,8 @@ WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 CF_PATH = re.compile(r"/(zones|accounts)/([0-9a-f]{32}|\{account_id\})(/[A-Za-z0-9._~:@-]+){1,10}")
 CF_NEVER = ((r"/tokens(/|$)", "an API token's answer is its secret: never the door's"),
             (r"/cfd_tunnel/[^/]+/token$", "a tunnel's token is a secret: never the door's"),
+            (r"(?i)/challenges/widgets(/|$)", "a Turnstile widget's answer carries its secret: turnstile-new makes "
+                                              "one, and the door changes and deletes none"),
             (r"^POST \S*/(cfd_tunnel|warp_connector)$", "a new tunnel's answer carries its token: never the door's"),
             (r"/(stream|images/v1)/keys(/|$)", "a signing key's answer is its private part: never the door's"),
             (r"/temp-access-credentials", "R2 credentials are secrets: never the door's"),
@@ -1401,6 +1417,8 @@ def execute(plan, ctx):
         return repo_delete(plan, ctx)
     if "app_setting" in plan:
         return azure_setting(plan, ctx)
+    if "turnstile" in plan:         # before open_session: this form makes no work key of a day
+        return turnstile_new(plan, ctx)
     session = open_session(provider, conf, ctx, plan)
     if "off_on" in plan:
         return hz_off_on(plan, session, ctx)
@@ -1768,6 +1786,9 @@ CF_KEY_TRIES = 4            # times that the door asks whether a new work key si
 CF_KEY_PAUSE = 2
 CF_KEY_SETTLE = 300         # seconds in which a new work key that Cloudflare refuses is not yet taken for a dead one
 CF_KEY_NAME = "Founderizer door: {target}"      # the name of a work key in Cloudflare's own list of tokens
+CF_KEY_VALUE = re.compile(r"[A-Za-z0-9._~+/=-]{20,400}")     # a new token's value: nothing that would cut a header
+CF_KEY_GONE = ". That key is deleted"       # the end of a stop about a new key that no call uses, once it is gone
+CF_KEY_SHOWN = re.compile(r"(?:0x|cf(?:ut|at|k)_)[A-Za-z0-9_-]{4,}")    # how a widget's keys and a token look in words
 CF_KIND_LIFE = 24 * 3600    # seconds until the door asks again what a saved key is: its rights can change at Cloudflare
 CF_ACCOUNTS_ASKED = 8       # accounts of one key that the door asks about: a key that reaches more is no key of the door
 CF_ID = re.compile(r"[0-9a-f]{32}")
@@ -1820,6 +1841,22 @@ def cf_errors(answer):
     said = "; ".join(str(e.get("message"))[:200] for e in errors if isinstance(e, dict) and e.get("message")) \
         if isinstance(errors, list) else ""
     return said[:300]
+
+
+def cf_clean(answer, *secrets):
+    """cf_errors for a call that can make or read a secret: nothing in the words looks like a key, and they hold none of
+    these secrets, and no value or secret that the same answer gives, whatever its form."""
+    errors, result = (answer.get("errors"), answer.get("result")) if isinstance(answer, dict) else (None, None)
+    held = {row.get(k) for row in (result if isinstance(result, list) else [result]) if isinstance(row, dict)
+            for k in ("value", "secret") if isinstance(row.get(k), str)} | set(secrets)
+    clean = []
+    for e in errors if isinstance(errors, list) else []:
+        said = e.get("message") if isinstance(e, dict) else None
+        if isinstance(said, str):
+            for secret in sorted(held - {""}, key=len, reverse=True):       # one that holds another one goes first
+                said = said.replace(secret, "(a key)")
+            clean.append({"message": CF_KEY_SHOWN.sub("(a key)", said)})
+    return cf_errors({"errors": clean})
 
 
 def cf_listed(what, status, answer):
@@ -1956,11 +1993,11 @@ def cloudflare_work_key(conf, maker, account, ctx):
                         ctx["keep_work_key"](dict(made, maker=mark, rights=rights, account_id=account,
                                                   secret=conf.get("secret"), value_mark=key_mark(made["value"])))
                     except OSError as e:
-                        raise Stop(f"the door could not keep its new work key ({e.__class__.__name__}), and deleted "
-                                   f"it") from None
-            except Stop:
-                cloudflare_end(maker, account, made["id"], ctx)
-                raise
+                        raise Stop(f"the door could not keep its new work key ({e.__class__.__name__}), so no call "
+                                   f"uses it") from None
+            except Stop as e:
+                left = cf_key_left(cloudflare_end(maker, account, made["id"], ctx))
+                raise Stop(f"{e}{left or CF_KEY_GONE}") from None
         except Stop as e:
             said("key-new", "failed", str(e))
             if same and held["until"] - now > 60:
@@ -1974,54 +2011,71 @@ def cloudflare_work_key(conf, maker, account, ctx):
         return made["value"]
 
 
-def cloudflare_mint(maker, account, name, ctx, now, kept=None):
+def cloudflare_mint(maker, account, name, ctx, now, kept=None, rights=None, life=None, near=None, end=None):
     """One new token of the account, made with the key that makes tokens: {id, value, until, groups}. Its rights are
     CF_KEY_RIGHTS, each taken from the account's own list by its exact name and scope, for this one account and its
     zones, and it ends CF_KEY_LIFE from now. Cloudflare's documents call a group's name subject to change: for a
     right whose name the list no longer has, the door takes the id that the same name gave it for the work key before
     (kept), and for a door that never had one, the call stops. The answer must show those rights and that account and
-    nothing else: a key that shows anything else is deleted, and the call stops."""
+    nothing else: a key that shows anything else is deleted, and the call stops.
+
+    turnstile-new gives its own `rights` and `life`; `near`, a word: the stop about a name that the list does not have
+    then gives the names there with that word; and `end`(id, groups), which deletes a token that this call made and
+    nothing may use (None: no id is known), and gives what the stop says after its own words: nothing when the key is
+    gone, which the stop then says itself (CF_KEY_GONE). A right of `rights` can have several names: the first that
+    the list has is the one that is used, and `groups` names it."""
     head = {"Authorization": "Bearer " + maker, "Content-Type": "application/json"}
     kept = kept if isinstance(kept, dict) else {}
-    groups = {}
-    for right, scope in CF_KEY_RIGHTS:
-        # the list by the documented filters: the whole list has no documented page size
-        status, answer = cf_get(ctx, maker, f"/accounts/{account}/tokens/permission_groups?" + urllib.parse.urlencode(
-            {"name": right, "scope": CF_SCOPES[scope]}))
-        listed = answer.get("result") if status == 200 and isinstance(answer, dict) else None
-        if not isinstance(listed, list):
-            raise Stop(f"Cloudflare no longer takes the key that makes tokens ({status}): the owner makes a new one, "
-                       f"which request_secret asks for with this door name" if status == 401 else
-                       f"Cloudflare gave the door no list of the account's permission groups ({status}): the key "
-                       f"that makes tokens needs Account API Tokens: Edit")
-        found = [g["id"] for g in listed if isinstance(g, dict) and g.get("name") == right and
-                 isinstance(g.get("scopes"), list) and CF_SCOPES[scope] in g["scopes"] and
-                 isinstance(g.get("id"), str) and CF_ID.fullmatch(g["id"])]
-        if not found and isinstance(kept.get(right), str) and CF_ID.fullmatch(kept[right]):
-            found = [kept[right]]
+    rights, life = rights or CF_KEY_RIGHTS, life or CF_KEY_LIFE
+
+    def delete(token, groups):
+        return "" if token is None else cf_key_left(cloudflare_end(maker, account, token, ctx))
+    end = end or delete
+    groups, want = {}, {scope: [] for scope in CF_SCOPES}
+    for names, scope in rights:
+        names = names if isinstance(names, tuple) else (names,)
+        for right in names:
+            # the list by the documented filters: the whole list has no documented page size
+            status, answer = cf_get(ctx, maker, f"/accounts/{account}/tokens/permission_groups?" +
+                                    urllib.parse.urlencode({"name": right, "scope": CF_SCOPES[scope]}))
+            listed = answer.get("result") if status == 200 and isinstance(answer, dict) else None
+            if not isinstance(listed, list):
+                raise Stop(f"Cloudflare no longer takes the key that makes tokens ({status}): the owner makes a new "
+                           f"one, which request_secret asks for with this door name" if status == 401 else
+                           f"Cloudflare gave the door no list of the account's permission groups ({status}): the key "
+                           f"that makes tokens needs Account API Tokens: Edit")
+            found = [g["id"] for g in listed if isinstance(g, dict) and g.get("name") == right and
+                     isinstance(g.get("scopes"), list) and CF_SCOPES[scope] in g["scopes"] and
+                     isinstance(g.get("id"), str) and CF_ID.fullmatch(g["id"])]
+            if not found and isinstance(kept.get(right), str) and CF_ID.fullmatch(kept[right]):
+                found = [kept[right]]
+            if found:
+                break
         if len(found) != 1:
-            raise Stop(f"Cloudflare lists {'no' if not found else 'more than one'} permission group {right!r} for "
+            raise Stop(f"Cloudflare lists {'more than one' if found else 'no'} permission group "
+                       f"{repr(right) if found else ' or '.join(map(repr, names))} for "
                        f"{'a zone' if scope == 'zone' else 'an account'}: the door makes no key whose rights it cannot "
-                       f"name")
+                       f"name" + (cf_groups_near(maker, account, near, ctx) if near else ""))
         groups[right] = found[0]
-    want = {scope: [groups[right] for right, s in CF_KEY_RIGHTS if s == scope] for scope in CF_SCOPES}
+        want[scope].append(found[0])
     resource = f"com.cloudflare.api.account.{account}"
-    until = round(now) + CF_KEY_LIFE
+    until = round(now) + life
     body = {"name": name[:120],
             "expires_on": datetime.datetime.fromtimestamp(until, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "policies": [{"effect": "allow", "resources": {resource: "*"},
-                          "permission_groups": [{"id": i} for i in want["account"]]},
-                         {"effect": "allow", "resources": {resource: {"com.cloudflare.api.account.zone.*": "*"}},
-                          "permission_groups": [{"id": i} for i in want["zone"]]}]}
+            "policies": [{"effect": "allow", "resources": {resource: what},
+                          "permission_groups": [{"id": i} for i in ids]}
+                         for what, ids in (("*", want["account"]),
+                                           ({"com.cloudflare.api.account.zone.*": "*"}, want["zone"])) if ids]}
     status, answer = ctx["http"]("POST", f"{BASES['cloudflare']}/accounts/{account}/tokens", head,
                                  json.dumps(body).encode())
-    made = answer.get("result") if status == 200 and isinstance(answer, dict) else None
+    made = answer.get("result") if status in (200, 201) and isinstance(answer, dict) else None
     new = made.get("id") if isinstance(made, dict) and isinstance(made.get("id"), str) and \
         CF_ID.fullmatch(made["id"]) else None
-    if new is None or not isinstance(made.get("value"), str) or not 20 <= len(made["value"]) <= 400:
-        if new:
-            cloudflare_end(maker, account, new, ctx)
-        raise Stop(f"Cloudflare made the door no work key ({status}): {cf_errors(answer) or 'no id and value'}")
+    if new is None or not isinstance(made.get("value"), str) or not CF_KEY_VALUE.fullmatch(made["value"]):
+        after, errors = end(new, groups), cf_clean(answer, maker)
+        raise Stop(f"Cloudflare made the door no work key ({status}): {errors or 'no id and value'}{after}" if not new
+                   else f"Cloudflare made the door a key with no value that it can use ({status})"
+                        f"{': ' + errors if errors else ''}{after or CF_KEY_GONE}")
     # Whatever stands under the account's own key is inside that account, so the answer's resources are read by
     # their key alone, and the answer's rights one by one.
     asked, policies = set(groups.values()), made.get("policies")
@@ -2030,14 +2084,26 @@ def cloudflare_mint(maker, account, name, ctx, now, kept=None):
         set(p["resources"]) == {resource} and isinstance(p.get("permission_groups"), list) and
         all(isinstance(g, dict) and isinstance(g.get("id"), str) for g in p["permission_groups"]) for p in policies)
     if not shown or {g["id"] for p in policies for g in p["permission_groups"]} != asked:
-        cloudflare_end(maker, account, new, ctx)
-        raise Stop("Cloudflare's answer does not show the rights and the one account that the door asked for: the "
-                   "door deleted the new key, and no call uses a key that it could not check")
+        raise Stop(f"Cloudflare's answer does not show the rights and the one account that the door asked for, and no "
+                   f"call uses a key that the door could not check{end(new, groups) or CF_KEY_GONE}")
     return {"id": new, "value": made["value"], "until": until, "groups": groups}
 
 
+def cf_groups_near(maker, account, word, ctx):
+    """The names with this word in the account's own list of permission groups, each with its scopes, for the stop
+    about a name that Cloudflare changed. The request has no filter: whether `name` takes a part of a name is not in
+    Cloudflare's documents."""
+    status, answer = cf_get(ctx, maker, f"/accounts/{account}/tokens/permission_groups")
+    listed = answer.get("result") if status == 200 and isinstance(answer, dict) else None
+    near = sorted({f"{g['name']} ({', '.join(s for s in g['scopes'] if isinstance(s, str))})" for g in listed
+                   if isinstance(g, dict) and isinstance(g.get("name"), str) and isinstance(g.get("scopes"), list) and
+                   word.lower() in g["name"].lower()}) if isinstance(listed, list) else []
+    return f". The names there with {word}: {'; '.join(near)[:600] or 'none'}"
+
+
 def cloudflare_signs_in(value, account, ctx):
-    """A work key that the door just made signs in, before anything uses it and before the door keeps it."""
+    """A work key that the door just made signs in, before anything uses it and before the door keeps it. The caller
+    deletes one that does not, and says after these words what became of it."""
     status = None
     for attempt in range(CF_KEY_TRIES):
         if attempt:
@@ -2046,7 +2112,7 @@ def cloudflare_signs_in(value, account, ctx):
         result = answer.get("result") if isinstance(answer, dict) else None
         if status == 200 and isinstance(result, dict) and result.get("status") == "active":
             return
-    raise Stop(f"the new work key does not sign in at Cloudflare ({status}): the door deleted it")
+    raise Stop(f"the new work key does not sign in at Cloudflare ({status}), so no call uses it")
 
 
 def cloudflare_end(maker, account, token_id, ctx):
@@ -2057,6 +2123,13 @@ def cloudflare_end(maker, account, token_id, ctx):
     status, _ = ctx["http"]("DELETE", f"{BASES['cloudflare']}/accounts/{account}/tokens/{token_id}",
                             {"Authorization": "Bearer " + maker}, None)
     return status
+
+
+def cf_key_left(status):
+    """What a stop about a new work key says after its own words, by the status of its delete: nothing when the key is
+    gone. With no time in them, for the record holds the same words once (Door.key_said)."""
+    return "" if 200 <= status < 300 or status == 404 else \
+        f". But Cloudflare did not take the delete of that key ({status}), and ends it by itself within the day"
 
 
 def cloudflare_refused(session, status, answer, ctx):
@@ -2093,6 +2166,277 @@ def cloudflare_refused(session, status, answer, ctx):
     return Stop(f"cloudflare answered {status}: {short(answer)}. The door's work key for this account holds these "
                 f"rights and no other: {', '.join(right for right, _ in CF_KEY_RIGHTS)}. A call outside them is not "
                 f"the door's to make")
+
+
+# ---- Cloudflare Turnstile: a human check, whose secret nobody reads
+#
+# The owner, 31 December 2026: two sign-ups need Cloudflare's human check, and nobody may see its secret. A widget has
+# a site key, which every visitor's browser reads, and a secret, which the app's server sends to Cloudflare. The door
+# makes the widget with a key of its own for this one call: the one right CF_WIDGET_RIGHTS for the one account, ended
+# when the call ends and by Cloudflare itself after CF_WIDGET_LIFE. The secret goes from Cloudflare's answer into the
+# door's own secrets (Door.keep_widget), and from there only to a setting that the record names, on a host's stdin.
+# So every word here about an answer is Cloudflare's own error text with each key taken out (cf_clean), and never the
+# answer. A widget that the door did not make is somebody else's, with a secret that no agent may have: before the door
+# asks for one it writes that down (Door.note_widget), so after a lost answer it knows which widget is its own.
+
+# The one right by its two names: Cloudflare's page of the widgets' API has the first one, and its list of permissions
+# (developers.cloudflare.com/fundamentals/api/reference/permissions) the second one
+CF_WIDGET_RIGHTS = ((("Turnstile Sites Write", "Turnstile Write"), "account"),)
+CF_WIDGET_LIFE = 15 * 60
+CF_WIDGET_TRIES = 8         # times that the door sends a request that Cloudflare refuses to its new key (401, 403),
+CF_WIDGET_PAUSE = 5         # these seconds apart: a new key can need a minute, also after its verify said active
+CF_WIDGET_PAGE = 1000       # the most widgets that one list shows
+WIDGET_NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9 ._-]{0,98}[A-Za-z0-9])?")
+WIDGET_MODES = ("managed", "non-interactive", "invisible")
+WIDGET_MOST = 10            # hosts of one widget, which is Cloudflare's own limit, and settings of one
+WIDGET_SITE_KEY = re.compile(r"[A-Za-z0-9_-]{8,64}")
+WIDGET_SECRET = re.compile(r"[A-Za-z0-9._~+/=:-]{20,200}")
+
+
+def widget_decision(access, agent, account, args):
+    """turnstile-new, from its words alone: every one is checked before the door asks Cloudflare anything."""
+    if len(args) != 4:
+        return refused("turnstile-new takes the widget's name, its mode, its hosts and its settings, or none: "
+                       "turnstile-new <name> <mode> <host>[,<host>...] <app>:<NAME>[,<app>:<NAME>...]")
+    name, mode, hosts, settings = args[0], args[1], args[2].split(","), args[3].split(",")
+    if not WIDGET_NAME.fullmatch(name):
+        return refused("a widget's name is 1 to 100 letters, digits, spaces, points, hyphens and underscores, and "
+                       "begins and ends with a letter or a digit")
+    if mode not in WIDGET_MODES:
+        return refused(f"a widget's mode is {', '.join(WIDGET_MODES[:-1])} or {WIDGET_MODES[-1]}")
+    if len(hosts) > WIDGET_MOST or len(set(hosts)) != len(hosts) or not all(HOSTNAME.fullmatch(h) for h in hosts):
+        return refused(f"a widget takes 1 to {WIDGET_MOST} full host names, each once, with a comma between them and "
+                       f"no scheme, port, path or wildcard")
+    if settings == ["none"]:
+        settings = []
+    if len(settings) > WIDGET_MOST or len(set(settings)) != len(settings) or not all(map(widget_setting, settings)):
+        return refused(f"the settings that take the secret are 1 to {WIDGET_MOST} of <app>:<NAME>, each once, with a "
+                       f"comma between them, or none: an app's name, and a setting's name that env-new and env-add "
+                       f"take (never LD_*) and that ends in {OPS_ROOT.OLDER_SETTING}")
+    saved = [s for s in settings if f"app:{s}" in (access.get("credentials") or {})]
+    if saved:
+        there = ", ".join(saved)
+        return refused(f"the owner saved a key for {there}, and that key goes there before a widget's secret. The same "
+                       f"call without {there} works" + (", with none in its place" if saved == settings else ""))
+    return Decision("rule", "a Turnstile widget, whose secret only the door keeps", target=f"cloudflare:{account}",
+                    plan={"provider": "cloudflare", "account": account, "turnstile": {
+                        "name": name, "mode": mode, "hosts": sorted(hosts), "settings": sorted(settings),
+                        "agent": agent}})
+
+
+def widget_setting(words):
+    """True for <app>:<NAME>, a setting that a widget's secret may go to: one that env-new and env-add themselves take
+    from the door (check_env), with the end of a Turnstile secret's name."""
+    app, _, name = words.partition(":")
+    try:
+        OPS_ROOT.check_env([app, name, "key"], "env-add")
+    except OPS_ROOT.Refused:
+        return False
+    return name.endswith(OPS_ROOT.OLDER_SETTING)
+
+
+def turnstile_new(plan, ctx):
+    """One widget of the account for each name, and the text that its agent reads. The same words again answer from
+    the door's record, with no request. Else the door looks for the name at Cloudflare first, so a call whose answer
+    was lost is sent again and makes no second widget: it takes the one that its note is about, and refuses each other
+    one that the door did not make. One such call at a time runs in the whole door (widget_lock)."""
+    want, conf, real = plan["turnstile"], ctx["credentials"], ctx["http"]
+
+    def http_whole(*request):       # an answer that ends or fails in its middle is one that did not come
+        try:
+            return real(*request)
+        except (HTTPException, OSError, ValueError) as e:       # by its kind alone: its words can hold a header
+            return 599, type(e).__name__
+    ctx = dict(ctx, http=http_whole)
+    with ctx["widget_lock"]:
+        kept = ctx["widget"](want["name"])
+        if kept and kept.get("agent") != want["agent"]:
+            raise Stop(f"the door keeps a widget {want['name']!r} of this account for another agent, and its secret is "
+                       f"for that agent's calls alone: take another name")
+        if kept and kept.get("value") and "asked" not in kept and \
+                all(kept.get(k) == want[k] for k in ("hosts", "mode", "settings")):
+            return widget_words(kept)
+        saved = ctx["secret"](conf.get("secret"))
+        key = cloudflare_key(conf, saved, ctx)
+        if key["kind"] != "maker":
+            raise Stop(f"the key that the owner saved for cloudflare:{conf.get('owner')} makes no tokens, so the door "
+                       f"can make no key with the right {' or '.join(CF_WIDGET_RIGHTS[0][0])}, and it asked Cloudflare "
+                       f"for no widget. It needs a key "
+                       f"that makes tokens for this one account (Account API Tokens: Edit, and Account Settings: "
+                       f"Read), which request_secret asks for with this door name")
+        if key["named"] and key["named"] != key["account_id"]:
+            raise Stop("the door's file names another Cloudflare account than the one that this key makes tokens for")
+        account, now = key["account_id"], (ctx.get("now") or time.time)()
+        ends = datetime.datetime.fromtimestamp(round(now) + CF_WIDGET_LIFE, datetime.timezone.utc).strftime("%H:%M UTC")
+        said = ctx.get("said") or (lambda action, outcome, why: None)
+
+        def end(token, groups):
+            """Delete the key of this call: what its answer says of that, which is nothing when the key is gone.
+            groups: the one right that it has, by the name that Cloudflare's list gave."""
+            if token is None:
+                return f". If Cloudflare made one all the same, nobody holds its value, and it ends by itself at {ends}"
+            status = cloudflare_end(saved, account, token, ctx)
+            gone = 200 <= status < 300 or status == 404
+            said("key-end", "done" if gone else "failed",
+                 f"the key of one turnstile-new (token {token}): " +
+                 ("deleted" if gone else f"Cloudflare did not delete it ({status}), and it ends by itself at {ends}"))
+            return "" if gone else f". But Cloudflare did not take the delete of the door's key for this call " \
+                                   f"({status}): the door asked for that key with the one right {', '.join(groups)}, " \
+                                   f"and it ends by itself at {ends}"
+        made = cloudflare_mint(saved, account, CF_KEY_NAME.format(target=f"cloudflare:{conf.get('owner')}") +
+                               " turnstile-new", ctx, now, rights=CF_WIDGET_RIGHTS, life=CF_WIDGET_LIFE,
+                               near="Turnstile", end=end)
+        left, signed = "", False
+        try:
+            try:
+                said("key-new", "done", f"a key of one right, {', '.join(made['groups'])}, for one turnstile-new, "
+                                        f"which Cloudflare ends at {ends} at the latest (token {made['id']})")
+                cloudflare_signs_in(made["value"], account, ctx)
+                signed = True
+                record = widget_at_cloudflare(want, account, made["value"], ctx)
+            finally:
+                left = end(made["id"], made["groups"])
+        except Stop as e:       # one about the key itself says too that the key is gone
+            raise Stop(f"{e}{left or ('' if signed else CF_KEY_GONE)}") from None
+        return widget_words(record) + left
+
+
+def widget_at_cloudflare(want, account, token, ctx):
+    """The widget of this name, found at Cloudflare or made there, with its secret in the door's own secrets: its
+    record. One that the door did not make for this agent stops the call, with none of its facts in the words, for a
+    second call could ask for exactly those. So does what is not whole and exactly as asked."""
+    name, where = want["name"], f"/accounts/{account}/challenges/widgets"
+    status, answer = widget_call(ctx, token, "GET", where + "?" + urllib.parse.urlencode(
+        {"filter": f"name:{name}", "per_page": CF_WIDGET_PAGE}))
+    rows = widget_result(status, answer, list)
+    # a row whose name the door cannot read could be this very widget
+    if rows is None or not all(isinstance(r, dict) and isinstance(r.get("name"), str) for r in rows):
+        raise Stop(f"Cloudflare did not list the account's widgets ({status}){widget_errors(answer, token)}: the door "
+                   f"made none")
+    info = answer.get("result_info")
+    size = info.get("per_page") if isinstance(info, dict) else None
+    if len(rows) >= CF_WIDGET_PAGE or (type(size) is int and 5 <= size <= len(rows)):    # 5: Cloudflare's least page
+        raise Stop(f"Cloudflare lists {len(rows)} widgets with a name like {name!r}, which is one full page, so the "
+                   f"door cannot tell whether this one is there: take a name that is less like the others")
+    same = [r for r in rows if r.get("name") == name]       # its filter takes a part of a name, in any case
+    if len(same) > 1:
+        raise Stop(f"the account has {len(same)} widgets with the name {name!r}, so the door cannot tell which one "
+                   f"this is: take another name")
+    if same:
+        site_key = same[0].get("sitekey")
+        if not isinstance(site_key, str) or not WIDGET_SITE_KEY.fullmatch(site_key):
+            raise Stop(f"Cloudflare gave the widget {name!r} no site key that the door can use")
+        known, asked = ctx["widget_agent"](site_key), (ctx["widget"](name) or {}).get("asked")
+        if known not in (None, want["agent"]):
+            raise Stop(f"the door keeps the widget {name!r} for another agent, and its secret is for that agent's "
+                       f"calls alone: take another name")
+        # this agent's own by the record, which has its site key, or by the note of a call whose answer was lost
+        if known is None and not widget_asked(asked, same[0].get("created_on")):
+            raise Stop(f"the account has a widget {name!r}, and the door did not make it: take another name")
+        if not widget_is(same[0], want):
+            raise Stop(f"the account has a widget {name!r} with other hosts or another mode, and the door changes "
+                       f"none: take another name, or the hosts and the mode of that one{widget_shown(same[0])}")
+        status, answer = widget_call(ctx, token, "GET", f"{where}/{site_key}")
+        found = widget_result(status, answer, dict)
+        if not found or found.get("sitekey") != site_key or not widget_is(found, want) or not widget_secret(found):
+            raise Stop(f"Cloudflare did not give the widget {name!r} whole ({status}){widget_errors(answer, token)}: "
+                       f"send the same call again")
+    else:
+        try:
+            ctx["note_widget"](name, want["agent"])
+        except OSError as e:
+            raise Stop(f"the door could not write down that it asks for the widget {name!r} ({type(e).__name__}), so "
+                       f"it asked Cloudflare for none: send the same call again") from None
+        status, answer = widget_call(ctx, token, "POST", where, {"name": name, "mode": want["mode"],
+                                                                 "domains": want["hosts"]})
+        if 400 <= status < 500 and status not in (408, 425, 429):
+            with contextlib.suppress(OSError):          # a note that stays is about no widget: created_on says so
+                ctx["note_widget"](name, None)
+            raise Stop(f"Cloudflare refused the new widget ({status}){widget_errors(answer, token)}: nothing was made")
+        found = widget_result(status, answer, dict)
+        if not found or not widget_is(found, want) or not widget_secret(found) or \
+                not isinstance(found.get("sitekey"), str) or not WIDGET_SITE_KEY.fullmatch(found["sitekey"]):
+            raise Stop(f"Cloudflare's answer to the new widget {name!r} did not come whole ({status})"
+                       f"{widget_errors(answer, token)}, so the door does not know whether it was made. Send the same "
+                       f"call again: it looks for the widget first, and makes no second one")
+    record = {"name": name, "account_id": account, "sitekey": found["sitekey"], "hosts": want["hosts"],
+              "mode": want["mode"], "agent": want["agent"], "settings": want["settings"]}
+    try:
+        ctx["keep_widget"](record, found["secret"])
+    except (OSError, ValueError) as e:
+        raise Stop(f"the widget {name!r} is at Cloudflare, and the door could not keep its secret "
+                   f"({type(e).__name__}): send the same call again, which takes it from there and makes no second "
+                   f"one") from None
+    return record
+
+
+def widget_asked(asked, created_on):
+    """True when Cloudflare made a widget at about the time that the door's note says it asked for one: within the
+    life of that call's key, either way, for the two clocks differ a little. A time that is not there or cannot be
+    read is no such time."""
+    if type(asked) is not int or not isinstance(created_on, str) or \
+            not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z", created_on):
+        return False
+    try:
+        made = calendar.timegm(time.strptime(created_on[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return False
+    return abs(made - asked) <= CF_WIDGET_LIFE
+
+
+def widget_call(ctx, token, method, path, body=None):
+    """One request with the key of this call. A 401 or 403 says that Cloudflare did nothing, and a new key can get it
+    for a minute, so the door waits and sends the request again."""
+    status = answer = None
+    for attempt in range(CF_WIDGET_TRIES):
+        if attempt:
+            (ctx.get("sleep") or time.sleep)(CF_WIDGET_PAUSE)
+        status, answer = ctx["http"](method, BASES["cloudflare"] + path, {
+            "Authorization": "Bearer " + token, "Content-Type": "application/json"},
+            None if body is None else json.dumps(body).encode())
+        if status not in (401, 403):
+            break
+    return status, answer
+
+
+def widget_result(status, answer, kind):
+    "The result of a whole and good answer, of this kind, or None."
+    return answer["result"] if status in (200, 201) and isinstance(answer, dict) and \
+        answer.get("success") is not False and isinstance(answer.get("result"), kind) else None
+
+
+def widget_is(row, want):
+    "True when this is the widget that the call asks for: its name, its mode and its hosts, in any order."
+    hosts = row.get("domains")
+    return row.get("name") == want["name"] and row.get("mode") == want["mode"] and isinstance(hosts, list) and \
+        all(isinstance(h, str) for h in hosts) and sorted(hosts) == want["hosts"]
+
+
+def widget_secret(row):
+    return isinstance(row.get("secret"), str) and bool(WIDGET_SECRET.fullmatch(row["secret"]))
+
+
+def widget_shown(row):
+    "The mode and the hosts of a widget that the call does not mean, as far as they are plain words."
+    hosts = [h for h in row.get("domains") or [] if isinstance(h, str) and re.fullmatch(r"[A-Za-z0-9.*_-]{1,253}", h)] \
+        if isinstance(row.get("domains"), list) else []
+    return f" ({row['mode']}, {', '.join(hosts[:WIDGET_MOST])})" if row.get("mode") in WIDGET_MODES and hosts else ""
+
+
+def widget_errors(answer, token):
+    """Cloudflare's own words for a call about a widget that failed, after a colon, with no secret in them and not the
+    key of the call (cf_clean)."""
+    said = cf_clean(answer, token)
+    return f": {said}" if said else ""
+
+
+def widget_words(record):
+    "What the agent reads of its widget: everything but the secret."
+    return (f"widget {record['name']}\nsite key {record['sitekey']}\nhosts {', '.join(record['hosts'])}\n"
+            f"mode {record['mode']}\nThe door keeps its secret, which nobody reads. " +
+            (f"env-new and env-add with source key give it to: {', '.join(record['settings'])}" if record["settings"]
+             else "No setting takes it: the same call with <app>:<NAME> in place of none lets env-new and env-add give "
+                  "it to that one"))
 
 
 def send(provider, s, path, session, ctx, kept, plan):
@@ -2552,13 +2896,15 @@ _HTTP_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
 
 def http(method, url, headers, data, timeout=30, most=4 * 1024 * 1024):
     """The door's own HTTPS call: (status, the answer as JSON, or text when it is not JSON). most: the bytes of an
-    answer that it reads; a longer one is cut, and is no JSON then."""
+    answer that it reads; a longer one is cut, and is no JSON then. An error whose body stops in its middle is an
+    answer that did not come, as every other one (599)."""
     req = urllib.request.Request(url, data=data, method=method, headers=dict(headers, **{"User-Agent": "fleet-door"}))
     try:
-        with _HTTP_OPENER.open(req, timeout=timeout) as r:
-            raw, status = r.read(most), r.status
-    except urllib.error.HTTPError as e:
-        raw, status = e.read(64 * 1024), e.code
+        try:
+            with _HTTP_OPENER.open(req, timeout=timeout) as r:
+                raw, status = r.read(most), r.status
+        except urllib.error.HTTPError as e:
+            raw, status = e.read(64 * 1024), e.code
     except (urllib.error.URLError, OSError) as e:
         return 599, f"cannot reach {urllib.parse.urlsplit(url).hostname}: {e}"
     try:

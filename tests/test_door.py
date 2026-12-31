@@ -24,6 +24,7 @@ import fcntl
 import grp
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -139,7 +140,7 @@ def load_tests(loader, _tests, _pattern):
                                                     OwnerYes, CallHash, ScriptsAndRuns, FullAccess, Routes, MadeDeletes,
                                                     HostPath, AppSettingsPath, ScriptPath, HostUpdates, KeyCardAccount,
                                                     ReviewPosterKeyPath, ReviewPosterKeyFindings,
-                                                    WorkKeys, RunFiles,
+                                                    WorkKeys, Widgets, WidgetSettingPath, RunFiles,
                                                     Workflows, RunnerNew, Probe, CallerGone, Rendered, RenderPath,
                                                     GeneratedFiles, GeneratedPath, OwnerFiles, OwnerPath,
                                                     OwnerPathKeptBack,
@@ -8735,7 +8736,9 @@ class Cloud:
                # the same name in another scope is another group, which the door never takes
                {"id": "f" * 31 + "3", "name": "Zone Read", "scopes": ["com.cloudflare.api.user"]},
                # a name that holds another one: the filter gives both, and the door takes the exact one
-               {"id": "f" * 31 + "4", "name": "DNS Write Extra", "scopes": ["com.cloudflare.api.account.zone"]}])
+               {"id": "f" * 31 + "4", "name": "DNS Write Extra", "scopes": ["com.cloudflare.api.account.zone"]},
+               {"id": "f" * 31 + "5", "name": "Turnstile Sites Write", "scopes": ["com.cloudflare.api.account"]},
+               {"id": "f" * 31 + "6", "name": "Turnstile Sites Read", "scopes": ["com.cloudflare.api.account"]}])
     INVALID = (401, {"success": False, "errors": [{"code": 1000, "message": "Invalid API Token"}]})
     NO = (403, {"success": False, "errors": [{"code": 10000, "message": "Authentication error"}]})
 
@@ -8749,6 +8752,9 @@ class Cloud:
                                             "accounts": [account], "makes": "account", "rights": [], "until": None}}
         self.change = None          # what the answer of the next new token says in place of what was asked
         self.no_value = False       # the next new token's answer has an id and no value
+        self.widgets = []           # the account's Turnstile widgets, as its API gives them: {sitekey, secret, ...}
+        self.page_of_widgets = None     # the most that one list of them shows, whatever a request asks
+        self.say = None             # (method, path, status, answer) -> what goes back in place of an answer about them
 
     def token(self, **fields):
         value = f"cfat_{fields['name']}_" + "x" * 30
@@ -8801,6 +8807,11 @@ class Cloud:
             if method == "GET" and path.startswith(start):
                 return (200, {"success": True, "result": result}) \
                     if right in t["rights"] and (start == "/zones" or account in t["accounts"]) else self.NO
+        if rest.startswith("challenges/widgets"):
+            if not {"Turnstile Sites Write", "Turnstile Write"} & set(t["rights"]) or account not in t["accounts"]:
+                return self.NO
+            status, answer = self.widget(method, rest.removeprefix("challenges/widgets").strip("/"), query, data)
+            return self.say(method, path, status, answer) if self.say else (status, answer)
         if "/workers/" in path:
             return self.NO
         return 404, {"success": False, "errors": [{"message": "not in the stand-in"}]}
@@ -8815,6 +8826,37 @@ class Cloud:
             answer["result_info"] = {"page": 1, "per_page": self.page, "count": len(answer["result"]),
                                      "total_count": len(found)}
         return 200, answer
+
+    def widget(self, method, site_key, query, data):
+        """Cloudflare's API of Turnstile widgets, as its documents give it: the list has a filter that takes a part of
+        a name in any case, and shows no secret; the read of one widget and the answer of a new one do."""
+        if method == "POST" and not site_key:
+            one = self.add_widget(**json.loads(data))
+            return 200, {"success": True, "errors": [], "messages": [], "result": dict(one)}
+        if method == "GET" and site_key:
+            one = next((w for w in self.widgets if w["sitekey"] == site_key), None)
+            return (200, {"success": True, "errors": [], "result": dict(one)}) if one else \
+                (404, {"success": False, "errors": [{"code": 10404, "message": "widget not found"}], "result": None})
+        asked = urllib.parse.parse_qs(query)
+        part, size = asked["filter"][0].removeprefix("name:").lower(), int(asked["per_page"][0])
+        assert 5 <= size <= 1000, size
+        size = min(size, self.page_of_widgets or size)
+        found = [{k: v for k, v in w.items() if k != "secret"} for w in self.widgets if part in w["name"].lower()]
+        return 200, {"success": True, "errors": [], "result": found[:size],
+                     "result_info": {"page": 1, "per_page": size, "count": len(found[:size]),
+                                     "total_count": len(self.widgets)}}
+
+    def add_widget(self, name, domains, mode="managed"):
+        n = len(self.widgets) + 1
+        self.widgets.append({"sitekey": f"0x4AAF00AAAABn0R22HWm-{n:03}", "secret": f"0x4AAF00AAAABn0R22HWm098HVBjh{n:03}Uc",
+                             "created_on": self.stamp(self.clock()),
+                             "name": name, "domains": domains, "mode": mode, "bot_fight_mode": False,
+                             "clearance_level": "no_clearance", "offlabel": False, "region": "world"})
+        return self.widgets[-1]
+
+    @staticmethod
+    def stamp(at):
+        return time.strftime("%Y-%m-%dT%H:%M:%S.123123Z", time.gmtime(at))
 
     def new(self, account, body):
         names = {g["id"]: g["name"] for g in self.groups}
@@ -9187,7 +9229,7 @@ class WorkKeys(DoorCase):
         self.cloud.change, self.cloud.no_value = None, True
         got = self.zones()                          # an answer with an id and no value: that token is deleted too
         self.assertFalse(got["ok"], got)
-        self.assertIn("Cloudflare made the door no work key (200): no id and value", got["why"])
+        self.assertIn("Cloudflare made the door a key with no value that it can use (200)", got["why"])
         self.assertTrue(self.cloud.named(f"work{len(changes) + 1}")["gone"])
 
     def test_each_right_is_one_group_of_the_account_s_own_list_by_its_exact_name_and_scope(self):
@@ -9257,10 +9299,46 @@ class WorkKeys(DoorCase):
         with patch.object(self.door, "keep_work_key", side_effect=OSError(28, "No space left on device")):
             got = self.zones()
         self.assertFalse(got["ok"], got)
-        self.assertIn("could not keep its new work key (OSError), and deleted it", got["why"])
+        self.assertIn("could not keep its new work key (OSError), so no call uses it. That key is deleted", got["why"])
         self.assertTrue(self.cloud.named("work1")["gone"])
         self.assertEqual(self.cloud.sent_by("work1"), [("GET", f"/accounts/{self.account}/tokens/verify")])
         self.assertTrue(self.zones()["ok"])
+
+    # each stop about a new key that no call uses, whole but for what became of the key
+    UNUSED = {"not shown": "Cloudflare's answer does not show the rights and the one account that the door asked for, and "
+                           "no call uses a key that the door could not check",
+              "no value": "Cloudflare made the door a key with no value that it can use (200)",
+              "no sign-in": "the new work key does not sign in at Cloudflare (500), so no call uses it",
+              "not kept": "the door could not keep its new work key (OSError), so no call uses it"}
+
+    def unused(self, why, deletes=None):
+        "Cloudflare, or the door's disk, as this stop needs it; `deletes`: the status of each delete of a token there."
+        real = self.cloud.http
+        self.cloud.change = (lambda policies: []) if why == "not shown" else None
+        self.cloud.no_value = why == "no value"
+
+        def http(method, url, headers, data, **more):
+            if why == "no sign-in" and url.endswith("/tokens/verify") and headers["Authorization"] != "Bearer " + self.maker:
+                return 500, {}
+            return (deletes, {}) if method == "DELETE" and deletes else real(method, url, headers, data)
+        self.door.http = http
+
+    def test_a_stop_about_a_new_key_says_what_became_of_the_key(self):
+        """With a delete that Cloudflare takes, or that finds no key, the key is gone; with one that fails, it is not:
+        the answer and the door's record say the one or the other, and never both."""
+        gone = ". That key is deleted"
+        for why, words in self.UNUSED.items():
+            for deletes, end in ((None, gone), (404, gone), (503, ". But Cloudflare did not take the delete of that key "
+                                                                  "(503), and ends it by itself within the day")):
+                with self.subTest(why=why, deletes=deletes):
+                    self.unused(why, deletes)
+                    full = {"side_effect": OSError(28, "No space left on device")} if why == "not kept" else {}
+                    with patch.object(self.door, "keep_work_key", **full), \
+                            patch.object(door_providers.time, "sleep", lambda seconds: None):
+                        got = self.zones()
+                    self.assertEqual((got["ok"], got["why"]), (False, words + end), got)
+                    self.assertEqual(self.lines("key-new")[-1]["why"], words + end)
+                    self.assertEqual(bool(self.cloud.named(f"work{self.cloud.made}").get("gone")), deletes is None)
 
     def test_a_key_that_makes_tokens_and_was_deleted_stops_the_next_key_with_words(self):
         self.assertTrue(self.zones()["ok"])
@@ -9509,6 +9587,1177 @@ class WorkKeys(DoorCase):
                 self.assertEqual(got["kind"], "refused", got)
                 self.assertIn("an API token's answer is its secret", got["why"])
         self.assertEqual(self.cloud.calls, [])
+
+
+class Widgets(WorkKeys):
+    """turnstile-new: the door makes a Turnstile widget (Cloudflare's human check) and nobody reads its secret. The
+    key that makes it has the one Turnstile right for one account, and ends with the call, however the call ends."""
+    WORDS = ("Shop sign-up", "managed", "www.example.com,app.example.com",
+             "shop:WEB_TURNSTILE_SECRET_KEY,shop-api:WEB_TURNSTILE_SECRET_KEY")
+
+    def setUp(self):
+        super().setUp()
+        self.data["agents"]["ops-two"]["providers"] = ["cloudflare:one"]
+        self.write_access(self.data)
+        self.where = f"/accounts/{self.account}/challenges/widgets"
+        self.slept, self.said, self.printed, self.ask = [], [], io.StringIO(), self.door.call
+        for patcher in (patch.object(door_providers.time, "sleep", self.slept.append),
+                        patch.object(self.door, "call", self.heard), patch.object(sys, "stdout", self.printed),
+                        patch.object(sys, "stderr", self.printed)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def heard(self, *args, **more):
+        self.said.append(self.ask(*args, **more))
+        return self.said[-1]
+
+    def tearDown(self):
+        """After every test of this class: no secret of a widget, and no value of a key that made one, is in an
+        answer, in what the door printed, or in a file of the door that is not sealed; and each key is gone."""
+        files = [os.path.join(folder, name) for folder, _, names in os.walk(self.root) for name in names]
+        raw = {path: slurp(path) for path in files}
+        saved = self.root + door.SECRETS_DIR
+        values = [w["secret"] for w in self.cloud.widgets] + \
+            [v for v, t in self.cloud.tokens.items() if t["name"].startswith("work")]
+        for value in values:
+            self.assertNotIn(value, json.dumps(self.said))
+            self.assertNotIn(value, self.printed.getvalue())
+            for path, body in raw.items():
+                self.assertNotIn(value.encode(), body, path)
+                self.assertTrue(os.path.dirname(path) == saved or b"098HVBjh" not in body, path)
+        self.assertNotIn("098HVBjh", json.dumps(self.said) + self.printed.getvalue())       # nor a part of a secret
+        super().tearDown()
+
+    def new(self, *words, address=ONE):
+        return self.call(address, "cloudflare:one", "turnstile-new", *(words or self.WORDS))
+
+    def record(self, name="Shop sign-up"):
+        return door.read_json(door.WIDGETS_FILE, {}).get("cloudflare:one", {}).get(name)
+
+    def held(self, name="Shop sign-up"):
+        return (self.door.widget("cloudflare:one", name) or {}).get("value")
+
+    def begun(self, name="Shop sign-up", agent="ops-one"):
+        "The door asked Cloudflare for this widget now, and holds no more of it than that note."
+        self.door.note_widget("cloudflare:one", name, agent)
+
+    def note(self, name, at=None, agent="ops-one"):
+        return {"name": name, "agent": agent, "settings": [], "asked": self.t if at is None else at}
+
+    def sent(self, method, name=None):
+        return [c for c in self.cloud.calls if c[0] == method and c[1].startswith(self.where) and name in (None, c[2])]
+
+    def stopped(self, words, *asked, address=ONE):
+        got = self.new(*asked, address=address)
+        self.assertEqual((got["ok"], got["kind"]), (False, "rule"), got)
+        self.assertIn(words, got["why"])
+        self.ended()
+        return got["why"]
+
+    def ended(self):
+        self.assertEqual([t["name"] for t in self.cloud.tokens.values()
+                          if t["name"].startswith("work") and not t.get("gone")], [])
+
+    def test_a_widget_is_made_with_one_right_for_one_account_and_its_secret_stays_in_the_door(self):
+        got = self.new()
+        self.assertEqual((got["ok"], got["kind"]), (True, "rule"), got)
+        one, = self.cloud.widgets
+        self.assertEqual((one["name"], one["mode"], one["domains"]),
+                         ("Shop sign-up", "managed", ["app.example.com", "www.example.com"]))
+        self.assertEqual(got["out"], "widget Shop sign-up\nsite key 0x4AAF00AAAABn0R22HWm-001\n"
+                                     "hosts app.example.com, www.example.com\nmode managed\n"
+                                     "The door keeps its secret, which nobody reads. env-new and env-add with source "
+                                     "key give it to: shop-api:WEB_TURNSTILE_SECRET_KEY, "
+                                     "shop:WEB_TURNSTILE_SECRET_KEY")
+        made = self.cloud.named("work1")
+        self.assertEqual(self.cloud.sent_by("maker"), self.asks + [
+            ("GET", f"/accounts/{self.account}/tokens/permission_groups"), ("POST", f"/accounts/{self.account}/tokens"),
+            ("DELETE", f"/accounts/{self.account}/tokens/{made['id']}")])
+        self.assertEqual(self.cloud.sent_by("work1"), [
+            ("GET", f"/accounts/{self.account}/tokens/verify"),
+            ("GET", f"{self.where}?filter=name%3AShop+sign-up&per_page=1000"), ("POST", self.where)])
+        self.assertEqual(made["policies"], [{"effect": "allow", "permission_groups": [{"id": "f" * 31 + "5"}],
+                                             "resources": {f"com.cloudflare.api.account.{self.account}": "*"}}])
+        self.assertEqual((made["rights"], made["until"], made["gone"], made["said"]),
+                         (["Turnstile Sites Write"], self.T0 + 900, True,
+                          "Founderizer door: cloudflare:one turnstile-new"))
+        self.assertIsNone(self.work())                              # no work key of a day
+        self.assertEqual(self.record(), {
+            "name": "Shop sign-up", "account_id": self.account, "sitekey": one["sitekey"], "mode": "managed",
+            "hosts": ["app.example.com", "www.example.com"], "agent": "ops-one", "at": self.T0,
+            "settings": ["shop-api:WEB_TURNSTILE_SECRET_KEY", "shop:WEB_TURNSTILE_SECRET_KEY"],
+            "value_mark": door_providers.key_mark(one["secret"])})
+        path = self.door.widget_path("cloudflare:one", "Shop sign-up")
+        self.assertTrue(slurp(path).startswith(door.SEALED_MAGIC))
+        self.assertEqual((os.stat(path).st_mode & 0o777, os.stat(self.root + door.WIDGETS_FILE).st_mode & 0o777),
+                         (0o600, 0o600))
+        self.assertEqual(door.read_secret_record(path), (one["secret"], "cloudflare:one", False))
+        self.assertEqual([(e["caller"], e["kind"], e["outcome"]) for a in ("key-new", "key-end") for e in self.lines(a)],
+                         [("door", "key", "done")] * 2)
+        self.assertEqual([(e["caller"], e["outcome"], e["why"]) for e in self.lines("turnstile-new")],
+                         [("ops-one", "done", "a Turnstile widget, whose secret only the door keeps")])
+
+    def test_every_word_is_checked_before_a_request(self):
+        name, mode, hosts, settings = self.WORDS
+        long_name = "a" * 101
+        for words in ((), (name, mode, hosts), (*self.WORDS, "more"),
+                      *((n, mode, hosts, settings) for n in ("", " a", "a ", "a:b", "a,b", "a/b", "a'b", "\u00e9", "a\tb",
+                                                             long_name, "-a", "name:*")),
+                      *((name, m, hosts, settings) for m in ("", "Managed", "visible", "managed ", "non_interactive")),
+                      *((name, mode, h, settings) for h in (
+                          "", "example", "https://app.example.com", "app.example.com:443", "app.example.com/a",
+                          "*.example.com", "app.example.com,app.example.com", "app.example.com,", "app.example.com, b.io",
+                          "APP.example.com", "100.64.1.1", "localhost", ",".join(f"h{n}.example.com" for n in range(11)))),
+                      *((name, mode, hosts, s) for s in (
+                          "", "None", "none,none", "none,shop:WEB_TURNSTILE_SECRET_KEY", "shop", "WEB_TURNSTILE_SECRET_KEY",
+                          "shop:WEB_TURNSTILE_SITE_KEY", "shop:STRIPE_SECRET_KEY", "shop:WEB_TURNSTILE_SECRET_KEY_2",
+                          "shop:_TURNSTILE_SECRET_KEY", "shop:TURNSTILE_SECRET_KEY", "shop:web_TURNSTILE_SECRET_KEY",
+                          "shop:LD_WEB_TURNSTILE_SECRET_KEY", "shop:WEB_TURNSTILE_SECRET_KEY,shop:LD_TURNSTILE_SECRET_KEY",
+                          "Shop:WEB_TURNSTILE_SECRET_KEY", "../shop:WEB_TURNSTILE_SECRET_KEY",
+                          "app:shop:WEB_TURNSTILE_SECRET_KEY", "shop:WEB_TURNSTILE_SECRET_KEY,",
+                          "shop:WEB_TURNSTILE_SECRET_KEY,shop:WEB_TURNSTILE_SECRET_KEY",
+                          "shop:" + "A" * 50 + "_TURNSTILE_SECRET_KEY",
+                          ",".join(f"shop:W{n}_TURNSTILE_SECRET_KEY" for n in range(11))))):
+            with self.subTest(words=words):
+                got = self.call(ONE, "cloudflare:one", "turnstile-new", *words)
+                self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
+        for word in ("a\nb", "a\0b"):
+            self.assertEqual(self.new(word, mode, hosts, settings)["kind"], "refused")
+        self.assertEqual(self.call(TWO, "cloudflare:two", "turnstile-new", *self.WORDS)["kind"], "refused")     # no grant
+        self.assertEqual((self.cloud.calls, os.path.exists(self.root + door.WIDGETS_FILE)), ([], False))
+        for words in (("a", "invisible", "app.example.com", "none"),
+                      ("Shop_1.b-c d", "non-interactive", ",".join(f"h{n}.example.com" for n in range(10)),
+                       ",".join(f"shop:W{n}_TURNSTILE_SECRET_KEY" for n in range(10)))):
+            self.assertTrue(self.new(*words)["ok"], self.said[-1])
+        self.assertIn("No setting takes it", self.said[-2]["out"])
+        self.assertEqual(self.record("a")["settings"], [])
+
+    def test_the_same_words_again_answer_from_the_record(self):
+        first = self.new()
+        self.cloud.calls.clear()
+        name, mode, hosts, settings = self.WORDS
+        for words in (self.WORDS, (name, mode, ",".join(reversed(hosts.split(","))), settings),
+                      (name, mode, hosts, ",".join(reversed(settings.split(","))))):
+            self.assertEqual(self.new(*words)["out"], first["out"])
+        self.assertEqual((self.cloud.calls, len(self.cloud.widgets), self.cloud.made), ([], 1, 1))
+
+    def test_other_settings_of_the_same_widget_replace_the_ones_before(self):
+        self.new()
+        secret = self.held()
+        got = self.new(*self.WORDS[:3], "blog:API_TURNSTILE_SECRET_KEY")
+        self.assertTrue(got["ok"], got)
+        self.assertEqual((len(self.cloud.widgets), self.held(), self.record()["settings"]),
+                         (1, secret, ["blog:API_TURNSTILE_SECRET_KEY"]))
+        self.assertIn("give it to: blog:API_TURNSTILE_SECRET_KEY", got["out"])
+        self.assertIn(("GET", f"{self.where}/{self.cloud.widgets[0]['sitekey']}"), self.cloud.sent_by("work2"))
+        self.ended()
+
+    def test_two_calls_at_once_make_one_widget(self):
+        real = self.cloud.http
+
+        def http(method, url, headers, data, **more):
+            if method == "POST" and url.endswith("/challenges/widgets"):
+                threading.Event().wait(0.2)
+            return real(method, url, headers, data)
+        self.door.http = http
+        threads = [threading.Thread(target=self.new) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual([g["ok"] for g in self.said], [True] * 3, self.said)
+        self.assertEqual((len(self.cloud.widgets), len({g["out"] for g in self.said}), self.cloud.made), (1, 1, 1))
+
+    def test_a_saved_key_that_makes_no_tokens_stops_the_call_and_nothing_is_sent(self):
+        self.save(self.cloud.token(name="plain", rights=["Zone Read", "Turnstile Sites Write"]))
+        self.stopped("the key that the owner saved for cloudflare:one makes no tokens, so the door can make no key with "
+                     "the right Turnstile Sites Write or Turnstile Write, and it asked Cloudflare for no widget")
+        self.assertEqual(self.cloud.sent_by("plain"), self.asks)            # what is this key: reads, and no more
+        self.assertEqual((self.cloud.made, self.record()), (0, None))
+
+    def test_a_right_that_cloudflare_calls_by_another_name_stops_with_the_names_that_are_there(self):
+        for g in self.cloud.groups:
+            g["name"] = g["name"].replace("Turnstile Sites Write", "Turnstile Widgets Edit")
+        why = self.stopped("lists no permission group 'Turnstile Sites Write' or 'Turnstile Write' for an account")
+        self.assertIn("The names there with Turnstile: Turnstile Sites Read (com.cloudflare.api.account); Turnstile "
+                      "Widgets Edit (com.cloudflare.api.account)", why)
+        self.assertNotIn("Workers", why)
+        self.cloud.groups = Cloud.GROUPS[:7]
+        self.stopped("The names there with Turnstile: none")
+        self.assertEqual((self.cloud.made, self.sent("GET"), self.sent("POST")), (0, [], []))
+
+    def test_the_right_goes_by_either_of_cloudflare_s_two_names_and_the_words_name_the_one_that_was_used(self):
+        """Two pages of Cloudflare's documents call the one right by two names. The door takes the exact first one, and
+        the exact second one only when the account's list has none of the first."""
+        real, first, groups = self.cloud.http, "Turnstile Sites Write", json.loads(json.dumps(self.cloud.groups))
+        other = [dict(g, name=g["name"].replace(first, "Turnstile Write")) for g in groups]
+        both = groups + [{"id": "f" * 31 + "7", "name": "Turnstile Write", "scopes": ["com.cloudflare.api.account"]}]
+        zone = groups + [{"id": "f" * 31 + "7", "name": first, "scopes": ["com.cloudflare.api.account.zone"]}]
+        elsewhere = [dict(g, scopes=["com.cloudflare.api.user"]) if g["name"] == first else g for g in both]
+        for n, (there, used, group) in enumerate(((groups, first, "5"), (other, "Turnstile Write", "5"), (both, first, "5"),
+                                                  (zone, first, "5"), (elsewhere, "Turnstile Write", "7")), 1):
+            with self.subTest(n):
+                self.cloud.groups, self.door.http = there, real
+                self.assertTrue(self.new(f"Widget {n}", *self.WORDS[1:])["ok"], self.said[-1])
+                self.assertEqual(self.cloud.named(f"work{n}")["rights"], [used])
+                self.assertEqual(self.cloud.named(f"work{n}")["policies"][0]["permission_groups"],
+                                 [{"id": "f" * 31 + group}])
+                self.assertIn(f"a key of one right, {used}, for one turnstile-new", self.lines("key-new")[-1]["why"])
+        self.door.http = lambda method, url, headers, data, **more: \
+            (503, "no") if method == "DELETE" else real(method, url, headers, data)
+        for there, used in ((other, "Turnstile Write"), (both, first)):
+            self.cloud.groups = there
+            words = f"the door asked for that key with the one right {used}, and it ends by itself"
+            self.assertIn(words, self.new(f"Other {used}", *self.WORDS[1:])["out"])
+            self.cloud.no_value = True              # and a stop of the mint itself
+            self.assertIn(words, self.new("None", *self.WORDS[1:])["why"])
+            self.cloud.no_value = False
+        self.door.http, made = real, self.cloud.made
+        self.cloud.groups = both + [dict(groups[-2], id="f" * 31 + "8")]
+        got = self.new("None", *self.WORDS[1:])
+        self.assertIn("lists more than one permission group 'Turnstile Sites Write' for an account", got["why"])
+        self.cloud.groups = [dict(g, scopes=["com.cloudflare.api.account.zone"]) if "Turnstile" in g["name"] else g
+                             for g in both]
+        got = self.new("None", *self.WORDS[1:])
+        self.assertIn("lists no permission group 'Turnstile Sites Write' or 'Turnstile Write' for an account", got["why"])
+        self.assertEqual(self.cloud.made, made)
+
+    NOT_MADE = "and the door did not make it: take another name"
+
+    def test_a_widget_that_the_door_did_not_make_is_refused(self):
+        """A widget that somebody made at Cloudflare, with exactly the name, the hosts and the mode of the call: its
+        secret is not this agent's. The refusal says nothing of it that a second call could then ask for."""
+        there = self.cloud.add_widget("Shop sign-up", ["app.example.com", "www.example.com"])
+        for _ in range(2):
+            why = self.stopped(f"the account has a widget 'Shop sign-up', {self.NOT_MADE}")
+        self.assertEqual(self.cloud.widgets, [there])
+        # the way of two calls: the first one with a guess, and the second one with what the refusal of the first says
+        self.cloud.add_widget("Owner's own".replace("'", ""), ["login.example.com"], "invisible")
+        why = self.stopped(self.NOT_MADE, "Owners own", *self.WORDS[1:])
+        for word in ("login.example.com", "invisible", "0x4AAF"):
+            self.assertNotIn(word, why)
+        self.stopped(self.NOT_MADE, "Owners own", "invisible", "login.example.com", self.WORDS[3])
+        self.assertEqual((self.sent("POST"), [c for c in self.sent("GET") if "?" not in c[1]]), ([], []))  # nor read
+        self.assertFalse(os.path.exists(self.root + door.WIDGETS_FILE))
+        self.assertEqual([self.door.widgets_for("ops-one", s) for s in self.WORDS[3].split(",")], [[], []])
+        got = self.call(ONE, "web-1", "env-new", "shop", "WEB_TURNSTILE_SECRET_KEY", "key")
+        self.assertIn("no key of yours is saved for the door", got["why"])
+
+    def test_a_widget_with_another_site_key_than_the_record_s_is_refused(self):
+        self.assertTrue(self.new()["ok"], self.said[-1])
+        before, secret = self.record(), self.held()
+        self.cloud.widgets.clear()                                      # somebody deleted it and made another one
+        self.cloud.add_widget("x", ["app.example.com"])
+        self.cloud.add_widget("Shop sign-up", ["app.example.com", "www.example.com"])
+        self.cloud.calls.clear()
+        self.stopped(self.NOT_MADE, *self.WORDS[:3], "none")
+        self.assertEqual((self.record(), self.held(), self.sent("POST")), (before, secret, []))
+        self.assertEqual([c for c in self.sent("GET") if "?" not in c[1]], [])
+
+    def test_the_agent_whose_answer_was_lost_gets_the_widget_and_no_other_agent(self):
+        self.cloud.say = lambda method, path, status, answer: (502, "<html>") if method == "POST" else (status, answer)
+        self.stopped("does not know whether it was made")
+        self.cloud.say = None
+        self.cloud.calls.clear()
+        for words in (self.WORDS, (*self.WORDS[:3], "none")):
+            self.stopped("the door keeps a widget 'Shop sign-up' of this account for another agent", *words, address=TWO)
+        self.assertEqual((self.cloud.calls, self.record()), ([], self.note("Shop sign-up")))
+        # and not through a second name of the account in the door's file, where the note does not stand
+        held = door.read_json(door.WIDGETS_FILE, {})
+        door.write_json(door.WIDGETS_FILE, {"cloudflare:second": held["cloudflare:one"]})
+        self.stopped(self.NOT_MADE, address=TWO)
+        door.write_json(door.WIDGETS_FILE, held)
+        self.assertTrue(self.new()["ok"], self.said[-1])
+        self.assertEqual((len(self.cloud.widgets), self.held()), (1, self.cloud.widgets[0]["secret"]))
+        self.assertNotIn("asked", self.record())
+
+    def test_a_note_that_the_door_cannot_write_makes_no_widget(self):
+        real, fsync = door.write_json, os.fsync
+
+        def full(path, *args, **more):
+            if path == door.WIDGETS_FILE:
+                raise OSError(28, "No space left on device")
+            return real(path, *args, **more)
+
+        def no_folder(fd):              # a power cut could take the note, although its file is in place now
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(5, "Input/output error")
+            return fsync(fd)
+        for why, patcher in (("full", patch.object(door, "write_json", full)), ("cut", patch.object(door.os, "fsync", no_folder))):
+            with self.subTest(why), patcher:
+                self.stopped("the door could not write down that it asks for the widget 'Shop sign-up' (OSError), so it "
+                             "asked Cloudflare for none")
+                self.assertEqual((self.sent("POST"), self.cloud.widgets, self.held()), ([], [], None))
+                self.assertEqual(self.record(), self.note("Shop sign-up") if why == "cut" else None)
+        self.assertTrue(self.new()["ok"], self.said[-1])
+
+    def test_a_note_goes_with_a_clear_no_and_stays_after_an_unclear_answer(self):
+        def says(status):
+            self.cloud.say = lambda method, path, was, answer: \
+                (status, {"success": False, "errors": []}) if method == "POST" else (was, answer)
+        for made in (False, True):                                      # with a record of an earlier widget beside it
+            if made:
+                self.cloud.widgets.clear()
+                self.cloud.say = None
+                self.assertTrue(self.new()["ok"], self.said[-1])
+            before, secret = self.record(), self.held()
+            for status in (400, 401, 403, 404, 409, 422):
+                with self.subTest(made=made, status=status):
+                    self.cloud.widgets.clear()
+                    says(status)
+                    self.stopped(f"Cloudflare refused the new widget ({status}): nothing was made", *self.WORDS[:3], "none")
+                    self.assertEqual((self.record(), self.held()), (before, secret))
+            for status in (408, 425, 429, 500, 502, 599):
+                with self.subTest(made=made, status=status):
+                    self.cloud.widgets.clear()
+                    self.t += 1
+                    says(status)
+                    self.stopped("does not know whether it was made", *self.WORDS[:3], "none")
+                    self.assertEqual((self.record(), self.held()),
+                                     (dict(before or self.note("Shop sign-up"), asked=self.t), secret))
+                    self.assertEqual(self.door.widgets_for("ops-one", "shop:WEB_TURNSTILE_SECRET_KEY"),
+                                     [("cloudflare:one", "Shop sign-up")] if made else [])
+            self.cloud.say = None
+            # also with the very words of the record beside the note, whose widget is gone from Cloudflare
+            self.assertTrue(self.new()["ok"], self.said[-1])
+            self.assertEqual((len(self.cloud.widgets), self.held()), (1, self.cloud.widgets[0]["secret"]))
+            self.assertNotIn("asked", self.record())
+
+    def test_an_old_note_takes_no_widget_that_somebody_made_later(self):
+        """An unclear answer leaves the note also when Cloudflare made nothing. Cloudflare's own time of the widget
+        says whether it is the one that the door asked for: 15 minutes either way, which is as long as a key of such a
+        call lives."""
+        hosts, life = ["app.example.com", "www.example.com"], door_providers.CF_WIDGET_LIFE
+        self.assertEqual(life, 900)
+        for n, (made_on, taken) in enumerate((
+                (self.T0, True), (self.T0 + life - 1, True), (self.T0 - life + 1, True), (self.T0 + life + 1, False),
+                (self.T0 - life - 1, False), (self.T0 + 30 * 86400, False), (None, False), ("", False), (7, False),
+                ("yesterday", False), ("2026-99-99T00:00:00Z", False), (self.cloud.stamp(self.T0)[:19], False),
+                (self.cloud.stamp(self.T0)[:19] + "Z", True), (self.cloud.stamp(self.T0)[:19] + ".1Z", True),
+                (self.cloud.stamp(self.T0)[:19] + "+09:00", False))):
+            with self.subTest(made_on=made_on):
+                name = f"Widget {n:02}"
+                self.t = self.T0
+                self.begun(name)
+                self.t = self.T0 + 40 * 86400
+                self.save(self.maker)
+                there = self.cloud.add_widget(name, hosts)
+                there["created_on"] = self.cloud.stamp(made_on) if type(made_on) is int and made_on > 9 else made_on
+                self.cloud.calls.clear()
+                if taken:
+                    self.assertTrue(self.new(name, *self.WORDS[1:])["ok"], self.said[-1])
+                    self.assertEqual(self.held(name), there["secret"])
+                else:
+                    self.stopped(self.NOT_MADE, name, *self.WORDS[1:])
+                    self.assertEqual((self.record(name), self.held(name)), (self.note(name, self.T0), None))
+                    self.assertEqual([c for c in self.sent("GET") if "?" not in c[1]], [])
+                self.assertEqual(self.sent("POST"), [])
+        name = "Widget none"                                    # nothing there: a note of now, before its request
+        self.t = self.T0
+        self.begun(name)
+        self.t = self.T0 + 40 * 86400
+        seen = []
+
+        def look(method, path, status, answer):
+            if method == "POST":
+                seen.append(self.record(name))
+            return (502, "") if method == "POST" else (status, answer)
+        self.cloud.say = look
+        self.stopped("does not know whether it was made", name, *self.WORDS[1:])
+        self.cloud.say = None
+        self.assertEqual(seen, [self.note(name, self.t)])
+        self.assertTrue(self.new(name, *self.WORDS[1:])["ok"], self.said[-1])
+
+    def test_a_stop_of_the_door_after_any_request_still_gives_one_widget(self):
+        """The door ends in the middle of the call, after each of its requests and before each of its two writes: the
+        next call of the agent has the one widget, with its secret."""
+        class Gone(BaseException):
+            pass
+        real, open_ones, n = self.cloud.http, 0, 0
+        ways = [("write_json", 1), ("write_secret_file", 1), ("write_json", 2)]     # the note, the secret, the record
+        while ways or n is not None:
+            part, count = ways.pop() if ways else (None, n + 1)
+            name, before, left = f"Widget {part or 'request'} {count}".replace("_", "-"), len(self.cloud.widgets), [count]
+            if os.path.exists(self.root + door.KEYS_FILE):
+                os.remove(self.root + door.KEYS_FILE)           # so that the door asks for the kind of the key again
+
+            def ends():
+                left[0] -= 1
+                if not left[0]:
+                    raise Gone()
+
+            def http(method, url, headers, data, **more):
+                got = real(method, url, headers, data)
+                ends()
+                return got
+            with self.subTest(name), contextlib.ExitStack() as stack:
+                if part:
+                    write = getattr(door, part)
+
+                    def stop(path, *args, **more):
+                        if "widget" in os.path.basename(path):
+                            ends()
+                        return write(path, *args, **more)
+                    stack.enter_context(patch.object(door, part, stop))
+                else:
+                    n = count
+                    self.door.http = http
+                try:
+                    self.new(name, *self.WORDS[1:])
+                    self.assertIsNone(part)
+                    self.assertEqual(count, len(self.asks) + 7)     # each request of the call had its turn
+                    n = None
+                except Gone:
+                    open_ones += len(self.cloud.widgets) > before and self.held(name) is None
+            self.door.http = real
+            with self.subTest(name, again=True):
+                self.assertTrue(self.new(name, *self.WORDS[1:])["ok"], self.said[-1])
+                self.assertEqual((len(self.cloud.widgets), self.held(name)), (before + 1, self.cloud.widgets[-1]["secret"]))
+                self.assertNotIn("asked", self.record(name))
+            for token in self.cloud.tokens.values():            # a key whose call never ended ends by itself
+                token["gone"] = token.get("gone") or token["name"] != "maker"
+        self.assertEqual(open_ones, 3)          # after Cloudflare made it, and before each of the two writes then
+
+    def test_no_words_of_cloudflare_bring_out_a_key_of_the_call(self):
+        """The new key's value, whatever its form, inside Cloudflare's error text of the request that makes it; and
+        that value inside the error text of each request about a widget."""
+        real, good, sent = self.cloud.http, "cfat_work", []
+        for value in ("K3yOfTheCall" * 3, "K3yOfTheCall", "K3yOfTheCall " * 40, "K3yOfTheCall" * 40, "K3yOfTheCall\r\nX: y"):
+            for status, change in ((200, {"id": None}), (500, {}), (400, {}), (200, {"policies": None})):
+                with self.subTest(value=value[:30], status=status, change=change):
+                    def http(method, url, headers, data, **more):
+                        if method != "POST" or not url.endswith("/tokens"):
+                            return real(method, url, headers, data)
+                        said = [{"message": f"no {value}!"}, {"message": [value]}, {"message": f"for {self.maker}"}]
+                        got, answer = real(method, url, headers, data)
+                        return status, dict(answer, success=status == 200, errors=said,
+                                            result=dict(answer["result"], value=value, **change))
+                    self.door.http = http
+                    got = self.new()
+                    self.assertFalse(got["ok"], got)
+                    self.assertNotIn("K3yOf", json.dumps(got))
+                    self.assertNotIn(self.maker, json.dumps(got))
+                    if "policies" not in change or len(value) != 36:
+                        self.assertIn("no (a key)!", got["why"])
+        self.door.http = lambda method, url, headers, data, **more: \
+            (500, {"success": False, "errors": [{"message": f"kept {good}1_xxxxxxxx for you"}], "result": None}) \
+            if method == "POST" and url.endswith("/tokens") else real(method, url, headers, data)
+        self.assertIn("kept (a key) for you", self.new()["why"])                # and one that comes in the text alone
+        self.door.http, made = real, self.cloud.made
+        for t in self.cloud.tokens.values():        # the ones whose id no answer gave end by themselves
+            t["gone"] = t["gone"] if "gone" in t else t["name"] != "maker"
+        real_new = self.cloud.new
+
+        def plain(account, body):                   # a key of no known form, so that only its own value finds it
+            status, answer = real_new(account, body)
+            old, value = answer["result"]["value"], f"K3yOfTheCall{self.cloud.made:03}" + "z" * 25
+            self.cloud.tokens[value] = self.cloud.tokens.pop(old)
+            sent.append(value)
+            return status, dict(answer, result=dict(answer["result"], value=value))
+        self.cloud.new = plain
+        self.cloud.add_widget("There", ["app.example.com", "www.example.com"])
+        self.begun("There")
+        for name, method, part in (("New", "GET", "list"), ("New", "POST", "list"), ("There", "GET", "one")):
+            for status in (400, 500, 200):
+                with self.subTest(name=name, method=method, part=part, status=status):
+                    self.cloud.say = lambda how, path, was, answer, status=status, method=method, part=part: (
+                        status, {"success": False, "errors": [{"message": f"no {sent[-1]}!"}], "result": None}) \
+                        if how == method and (path == self.where) == (part == "list") else (was, answer)
+                    self.assertIn("no (a key)!", self.stopped("Cloudflare", name, *self.WORDS[1:]))
+                    self.assertNotIn("K3yOf", json.dumps(self.said[-1]))
+                    self.cloud.widgets[1:] = []
+        self.assertEqual(len(sent), self.cloud.made - made)
+        self.assertEqual((self.held("New"), self.record("There")), (None, self.note("There")))
+
+    def plain_keys(self):
+        """Keys of a form that nobody knows, the saved one and the ones that it makes: only the value itself finds
+        them in a text."""
+        real_new, value = self.cloud.new, "S4vedKeyOf" + "q" * 30
+        self.cloud.tokens[value] = self.cloud.tokens.pop(self.maker)
+        self.maker = value
+        self.save(value)
+
+        def plain(account, body):
+            status, answer = real_new(account, body)
+            old, value = answer["result"]["value"], f"K3yOfTheCall{self.cloud.made:03}" + "z" * 25
+            self.cloud.tokens[value] = self.cloud.tokens.pop(old)
+            return status, dict(answer, result=dict(answer["result"], value=value))
+        self.cloud.new = plain
+
+    def test_no_error_text_shows_the_key_that_carried_the_request(self):
+        """Cloudflare's 400 can repeat the header of a request. Each request of the call, and each one with which the
+        door makes its work key of a day, answers an error with its own Authorization in the text."""
+        self.plain_keys()
+        real = self.cloud.http
+        for ask, own in ((lambda n, status: self.new(f"Widget {n} {status}", *self.WORDS[1:]), self.where),
+                         (lambda n, status: self.zones(), "/zones?")):
+            for status in (400, 401, 403, 500, 200):
+                n = 0
+                while True:
+                    n += 1
+                    sent, hit = [], []
+
+                    def http(method, url, headers, data, **more):
+                        sent.append((method, url))
+                        if len(sent) == n and "/zones?" not in url:
+                            hit.append((method, url))
+                        if (method, url) in hit:            # and each time that the door sends this one again
+                            return status, {"success": False, "result": None, "errors": [
+                                {"message": f"Invalid request headers: {headers['Authorization']}"}]}
+                        return real(method, url, headers, data)
+                    for path in (door.KEYS_FILE, door.WIDGETS_FILE):
+                        if os.path.exists(self.root + path):
+                            os.remove(self.root + path)
+                    self.door.http = http
+                    with self.subTest(own=own, status=status, n=n):
+                        got = ask(n, status)
+                        shown = json.dumps(got) + json.dumps(self.door.record.after(0)) + self.printed.getvalue()
+                        for part in ("S4vedKeyOf", "K3yOfTheCall"):
+                            self.assertNotIn(part, shown)
+                    if len(sent) < n or not hit:
+                        break
+                self.assertGreater(n, 7 if own == self.where else 13)
+        self.door.http = real
+        self.assertIn("Invalid request headers: Bearer (a key)", json.dumps(self.said))
+
+    def test_a_key_whose_value_is_no_key_s_ends_and_is_never_sent(self):
+        """A value with a line end or a space makes http.client raise an error whose words hold the whole header."""
+        real = self.cloud.http
+        for value, was in (("v" * 30 + "\n", 200), ("v" * 20 + "\r\nX: y", 200), ("v " * 15, 200), ("\u00e9" * 30, 200),
+                           ("v" * 19, 200), ("v" * 401, 200), ("", 200), (7, 200), (None, 200), (["v" * 30], 200), (None, 201)):
+            with self.subTest(value=value, was=was):
+                def http(method, url, headers, data, **more):
+                    self.assertTrue(headers["Authorization"].startswith("Bearer cfat_"), "a request with that value")
+                    status, answer = real(method, url, headers, data)
+                    return (was, dict(answer, result=dict(answer["result"], value=value))) \
+                        if method == "POST" and url.endswith("/tokens") else (status, answer)
+                self.door.http = http
+                self.stopped(f"Cloudflare made the door a key with no value that it can use ({was}). That key is deleted")
+        self.assertEqual((self.sent("GET"), self.sent("POST")), ([], []))
+
+    def test_a_key_that_comes_with_201_is_used_and_ended(self):
+        real = self.cloud.http
+        self.door.http = lambda method, url, headers, data, **more: \
+            (201, real(method, url, headers, data)[1]) if url.endswith("/tokens") else real(method, url, headers, data)
+        self.assertTrue(self.new()["ok"], self.said[-1])
+        self.ended()
+        self.assertEqual((self.held(), self.cloud.made), (self.cloud.widgets[0]["secret"], 1))
+        self.cloud.change = lambda policies: []
+        self.stopped("does not show the rights and the one account that the door asked for", "Other", *self.WORDS[1:])
+
+    def test_an_error_while_an_answer_is_read_is_an_answer_that_did_not_come(self):
+        """The door's own request gives an error of the network inside the body of an error answer as it comes: the key
+        of the call ends, whatever request it was."""
+        real = self.cloud.http
+        self.cloud.add_widget("There", ["app.example.com", "www.example.com"])
+        self.begun("There")
+        for error in (TimeoutError("timed out"), ConnectionResetError(104, "reset"), ValueError("Invalid header value"),
+                      http.client.IncompleteRead(b"{")):
+            for name, method, tail in (("New", "GET", "/verify"), ("New", "GET", "per_page=1000"), ("New", "POST", "widgets"),
+                                       ("There", "GET", "-001"), ("New", "POST", "/tokens")):
+                with self.subTest(error=type(error).__name__, method=method, tail=tail):
+                    def cut(how, url, headers, data, **more):
+                        got = real(how, url, headers, data)
+                        if how == method and url.endswith(tail) and not (
+                                tail == "/verify" and headers["Authorization"] == "Bearer " + self.maker):
+                            raise error
+                        return got
+                    self.door.http, made = cut, self.cloud.made
+                    got = self.new(name, *self.WORDS[1:])
+                    self.assertEqual((got["ok"], got["kind"], self.cloud.made), (False, "rule", made + 1), got)
+                    self.assertIn("(599)", got["why"])
+                    if tail != "/tokens":           # the one answer that names the key to end
+                        self.ended()
+                    self.cloud.named(f"work{made + 1}")["gone"] = True
+                    self.assertEqual(self.record(name), self.note(name) if self.record(name) else None)
+                    self.cloud.widgets[1:] = []
+
+    def test_a_key_for_another_account_than_the_door_s_file_names_makes_nothing(self):
+        self.names_file("c" * 32)
+        self.cloud.tokens[self.maker]["accounts"] = [self.account]
+        got = self.new()
+        self.assertFalse(got["ok"], got)
+        self.assertEqual((self.cloud.made, self.sent("POST")), (0, []))
+
+    def test_the_key_of_the_call_ends_after_each_kind_of_failure(self):
+        """Each fault, where it comes, and what the agent reads. In each case the key is deleted, the door keeps no
+        secret, and a call after it makes the one widget."""
+        def cut(method, path, status, answer):
+            raise http.client.IncompleteRead(b'{"result": {"secret": "0x4AAF00AAAABn0R22HWm098HVBjh')
+
+        def broken(method, path, status, answer):
+            raise MemoryError("a fault that is no word of Cloudflare's")
+        verify, again = f"/accounts/{self.account}/tokens/verify", "send the same call again"
+        for part, fault, words in (
+                ("verify", 500, "the new work key does not sign in at Cloudflare (500)"),
+                ("GET", 500, "did not list the account's widgets (500): a fault of the stand-in: the door made none"),
+                ("GET", 403, "did not list the account's widgets (403)"),
+                ("GET", (200, "<html>"), "did not list the account's widgets (200): the door made none"),
+                ("GET", (200, []), "did not list the account's widgets (200)"),
+                ("GET", (200, {"success": True, "result": {}}), "did not list the account's widgets (200)"),
+                ("GET", (200, {"success": True, "result": ["a"]}), "did not list the account's widgets (200)"),
+                ("GET", (200, {"success": False, "result": []}), "did not list the account's widgets (200)"),
+                ("GET", cut, "did not list the account's widgets (599)"),
+                ("GET", broken, None),
+                ("POST", 400, "refused the new widget (400): a fault of the stand-in: nothing was made"),
+                ("POST", 403, "refused the new widget (403)"),
+                ("POST", broken, None)):
+            with self.subTest(part=part, fault=fault if isinstance(fault, int) else str(fault)[:40]):
+                self.cloud.widgets.clear()
+                self.cloud.fault, self.cloud.say = {}, None
+                if part == "verify":
+                    real = self.cloud.http
+                    self.door.http = lambda method, url, headers, data, **more: (500, {}) if url.endswith(verify) and \
+                        headers["Authorization"] != "Bearer " + self.maker else real(method, url, headers, data)
+                else:
+                    self.cloud.say = lambda method, path, status, answer, part=part, fault=fault: \
+                        (status, answer) if method != part else fault(method, path, status, answer) if callable(fault) \
+                        else fault if isinstance(fault, tuple) else \
+                        (fault, {"success": False, "errors": [{"message": "a fault of the stand-in"}]})
+                if words is None:
+                    self.assertRaises(MemoryError, self.new)
+                    self.ended()
+                else:
+                    self.stopped(words)
+                self.assertEqual((self.record(), self.held()),
+                                 (self.note("Shop sign-up") if (part, fault) == ("POST", broken) else None, None))
+                self.door.http, self.cloud.say = self.cloud.http, None
+        self.cloud.widgets.clear()
+        self.assertTrue(self.new()["ok"], self.said[-1])
+        self.assertEqual(len(self.cloud.widgets), 1)
+        self.assertNotIn(again, self.said[-1]["out"])
+
+    def test_a_key_that_does_not_show_what_was_asked_is_deleted_and_makes_nothing(self):
+        for change in (lambda policies: [dict(p, permission_groups=p["permission_groups"] + [{"id": "f" * 31 + "2"}])
+                                         for p in policies],
+                       lambda policies: [dict(p, resources={"com.cloudflare.api.account." + "c" * 32: "*"})
+                                         for p in policies], lambda policies: []):
+            self.cloud.change = change
+            self.stopped("does not show the rights and the one account that the door asked for")
+        self.cloud.change, self.cloud.no_value = None, True
+        self.stopped("Cloudflare made the door a key with no value that it can use (200)")
+        self.assertEqual((self.sent("GET"), self.sent("POST")), ([], []))
+
+    def test_a_new_key_that_cloudflare_does_not_take_yet_gets_its_time(self):
+        """Cloudflare can answer 401 or 403 to a new key for a minute after its verify said active. It did nothing
+        then, so the door sends the request again, and only so often."""
+        left = {"GET": 3, "POST": 2}
+        real = self.cloud.http
+
+        def http(method, url, headers, data, **more):
+            if "/challenges/widgets" in url and left[method]:
+                left[method] -= 1
+                return 401 if left[method] % 2 else 403, {"success": False, "errors": [{"message": "Invalid"}]}
+            return real(method, url, headers, data)
+        self.door.http = http
+        self.assertTrue(self.new()["ok"], self.said[-1])
+        self.assertEqual((len(self.cloud.widgets), self.slept), (1, [door_providers.CF_WIDGET_PAUSE] * 5))
+        self.slept.clear()
+        left["GET"] = 100
+        self.stopped("did not list the account's widgets", "Other", *self.WORDS[1:])
+        self.assertEqual(self.slept, [door_providers.CF_WIDGET_PAUSE] * (door_providers.CF_WIDGET_TRIES - 1))
+        self.assertLess(sum(self.slept) * 3, door_providers.CF_WIDGET_LIFE)
+
+    def test_a_key_that_cloudflare_does_not_delete_is_said_with_its_end(self):
+        real = self.cloud.http
+        self.door.http = lambda method, url, headers, data, **more: \
+            (503, "no") if method == "DELETE" else real(method, url, headers, data)
+        ends = time.strftime("%H:%M UTC", time.gmtime(self.T0 + 900))
+        words = (". But Cloudflare did not take the delete of the door's key for this call (503): the door asked for that "
+                 f"key with the one right Turnstile Sites Write, and it ends by itself at {ends}")
+        got = self.new()
+        self.assertTrue(got["ok"], got)
+        self.assertTrue(got["out"].endswith(words), got)
+        self.assertEqual([(e["outcome"], e["why"].partition(": ")[2]) for e in self.lines("key-end")],
+                         [("failed", f"Cloudflare did not delete it (503), and it ends by itself at {ends}")])
+        self.cloud.say = lambda *_: (500, {})                       # a failure of the call says it too
+        self.assertTrue(self.new("Other", *self.WORDS[1:])["why"].endswith(words), self.said[-1])
+        self.cloud.say, self.cloud.no_value = None, True            # and one of the key itself
+        self.assertTrue(self.new("Other", *self.WORDS[1:])["why"].endswith(words), self.said[-1])
+        self.door.http = lambda method, url, headers, data, **more: \
+            (599, "cut") if url.endswith("/tokens") else real(method, url, headers, data)
+        got = self.new("Other", *self.WORDS[1:])
+        self.assertIn(f"nobody holds its value, and it ends by itself at {ends}", got["why"])
+
+    def test_a_stop_about_the_key_of_the_call_says_what_became_of_the_key(self):
+        ends = time.strftime("%H:%M UTC", time.gmtime(self.T0 + 900))
+        left = (". But Cloudflare did not take the delete of the door's key for this call (503): the door asked for that "
+                f"key with the one right Turnstile Sites Write, and it ends by itself at {ends}")
+        for why, words in self.UNUSED.items():
+            for deletes, end in ((None, ". That key is deleted"), (404, ". That key is deleted"), (503, left)):
+                if why != "not kept":                       # the door keeps no key of one call
+                    with self.subTest(why=why, deletes=deletes):
+                        self.unused(why, deletes)
+                        self.assertEqual(self.new()["why"], words + end)
+        self.assertEqual((self.sent("GET"), self.sent("POST"), self.record()), ([], [], None))
+        self.unused(None)
+        self.cloud.say = lambda *_: (500, {})               # the key was good: only a delete that fails is worth a word
+        self.assertEqual(self.new()["why"], "Cloudflare did not list the account's widgets (500): the door made none")
+        self.assertTrue(self.cloud.named(f"work{self.cloud.made}")["gone"])
+
+    def test_a_list_with_a_row_that_has_no_name_makes_no_widget(self):
+        """Such a row could be the widget itself, so the door cannot say that it is not there."""
+        there = {k: v for k, v in self.cloud.add_widget("Shop sign-up", ["app.example.com"]).items()
+                 if k not in ("name", "secret")}
+        self.cloud.widgets.clear()
+        for row in (there, dict(there, name=None), dict(there, name=7), dict(there, name=["Shop sign-up"]), {}):
+            for rows in ([row], [dict(there, name="Another"), row]):
+                with self.subTest(rows=rows):
+                    self.cloud.say = lambda method, path, status, answer, rows=rows: \
+                        (status, dict(answer, result=rows)) if method == "GET" else (status, answer)
+                    self.assertEqual(self.stopped("Cloudflare did not list the account's widgets"),
+                                     "Cloudflare did not list the account's widgets (200): the door made none")
+                    self.assertEqual((self.sent("POST"), self.cloud.widgets, self.record()), ([], [], None))
+
+    def test_a_lost_answer_makes_no_second_widget(self):
+        """Cloudflare made the widget and its answer did not come, or came broken: the call does not know, says so, and
+        the same call again finds the widget by its name and takes its secret from there."""
+        def cut(status, answer):
+            raise http.client.IncompleteRead(json.dumps(answer).encode())
+        lost = {"no answer": lambda s, a: (599, "cannot reach api.cloudflare.com"), "a gateway": lambda s, a: (502, "<html>"),
+                "cut": cut, "broken": lambda s, a: (200, json.dumps(a)[:-3]),
+                "whole and no JSON": lambda s, a: (200, json.dumps(a) + "}"), "nothing": lambda s, a: (200, {}),
+                "no secret": lambda s, a: (200, dict(a, result={k: v for k, v in a["result"].items() if k != "secret"})),
+                "a secret of two lines": lambda s, a: (200, dict(a, result=dict(a["result"], secret="a" * 20 + "\nB=1"))),
+                "no site key": lambda s, a: (200, dict(a, result=dict(a["result"], sitekey=None))),
+                "another name": lambda s, a: (200, dict(a, result=dict(a["result"], name="x"))),
+                "other hosts": lambda s, a: (200, dict(a, result=dict(a["result"], domains=["x.example.com"]))),
+                "no success": lambda s, a: (200, dict(a, success=False)),
+                "a list": lambda s, a: (200, dict(a, result=[a["result"]])), "null": lambda s, a: (200, None),
+                "an error with it": lambda s, a: (500, dict(a, success=False, errors=[
+                    {"message": f"kept {a['result']['secret']} of {a['result']['sitekey']}"}])),
+                "a limit": lambda s, a: (429, {"success": False, "errors": [{"message": "slow down"}]})}
+        for n, (why, change) in enumerate(lost.items(), 1):
+            with self.subTest(why):
+                name = f"Widget {n:02}"
+                self.cloud.say = lambda method, path, status, answer, change=change: \
+                    change(status, answer) if method == "POST" else (status, answer)
+                self.stopped("so the door does not know whether it was made. Send the same call again: it looks for the "
+                             "widget first, and makes no second one", name, *self.WORDS[1:])
+                self.assertEqual((len(self.cloud.widgets), self.record(name)), (n, self.note(name)))
+                self.cloud.say = None
+                got = self.new(name, *self.WORDS[1:])
+                self.assertTrue(got["ok"], got)
+                self.assertEqual((len(self.cloud.widgets), self.held(name)), (n, self.cloud.widgets[-1]["secret"]))
+                self.assertIn(self.cloud.widgets[-1]["sitekey"], got["out"])
+        self.assertIn("kept (a key) of (a key)", json.dumps(self.said))
+
+    def test_no_answer_of_cloudflare_brings_the_secret_out(self):
+        """An error, a broken body and an answer of another shape, each with the secret in it, to each request about a
+        widget: tearDown searches the answers, the record and the door's files for it."""
+        one = self.cloud.add_widget("Shop sign-up", ["app.example.com", "www.example.com"])
+        self.begun()
+        other = self.cloud.add_widget("Shop sign-up 2", ["app.example.com"])
+        other["secret"] = "secret-of-another-form-098HVBjh"
+        for secret in (one["secret"], other["secret"]):
+            said = {"success": False, "errors": [{"code": 1, "message": f"no {secret}!"}, {"message": [secret]}, secret],
+                    "messages": [secret], "result": {"secret": secret}}
+            for part in (self.where + "?", f"{self.where}/{one['sitekey']}", self.where):
+                for status, answer in ((400, said), (500, said), (200, said), (500, dict(said, result=[{"secret": secret}])),
+                                       (200, json.dumps(said) + "}"), (500, json.dumps(said)), (403, said), (200, [secret]),
+                                       (200, {"success": True, "result": secret}), (200, {"success": True, "result": [secret]})):
+                    with self.subTest(part=part, status=status, answer=str(answer)[:30]):
+                        real = self.cloud.http
+
+                        def http(method, url, headers, data, **more):
+                            if method == "POST" and url.endswith("widgets"):
+                                self.assertEqual(part, self.where)
+                            tail = url.removeprefix("https://api.cloudflare.com/client/v4")
+                            return (status, answer) if (tail == part or part[-1] == "?" and tail.startswith(part)) \
+                                else real(method, url, headers, data)
+                        self.door.http = http
+                        self.stopped("Cloudflare", *(self.WORDS if part != self.where else ("New", *self.WORDS[1:])))
+                        self.assertEqual((self.record(), self.held(), self.held("New"), len(self.cloud.widgets)),
+                                         (self.note("Shop sign-up"), None, None, 2))
+                        self.door.http = real
+        self.assertIn("(a key)", json.dumps(self.said))
+
+    def test_a_widget_that_is_there_is_taken_only_when_it_is_exactly_the_one_asked_for(self):
+        hosts = ["www.example.com", "app.example.com"]          # Cloudflare's own order
+        for name in ("Shop sign-up 2", "shop sign-up", "My Shop sign-up"):
+            self.cloud.add_widget(name, hosts)                  # its filter gives each of these too
+        self.assertTrue(self.new()["ok"], self.said[-1])
+        self.assertEqual((len(self.cloud.widgets), self.held()), (4, self.cloud.widgets[-1]["secret"]))
+        self.assertIn("0x4AAF00AAAABn0R22HWm-004", self.said[-1]["out"])
+        for name, domains, mode in (("One", ["app.example.com"], "managed"), ("Two", hosts + ["x.example.com"], "managed"),
+                                    ("Three", hosts, "invisible"), ("Four", None, "managed"), ("Five", hosts, None)):
+            with self.subTest(name):
+                there = self.cloud.add_widget(name, domains, mode)
+                self.stopped(self.NOT_MADE, name, *self.WORDS[1:])
+                self.begun(name)                        # the door made it, and somebody changed it at Cloudflare
+                why = self.stopped("with other hosts or another mode, and the door changes none", name, *self.WORDS[1:])
+                self.assertEqual(f"({mode}, {', '.join(domains or ())})" in why, bool(domains and mode), why)
+                self.assertEqual(self.sent("GET")[-1][1].partition("?")[0], self.where)     # and its secret is not read
+                self.assertIs(self.cloud.widgets[-1], there)
+        for _ in range(2):
+            self.cloud.add_widget("Twice", hosts)
+        self.stopped("the account has 2 widgets with the name 'Twice'", "Twice", *self.WORDS[1:])
+        self.cloud.add_widget("Odd", hosts)["sitekey"] = "../tokens"
+        self.stopped("no site key that the door can use", "Odd", *self.WORDS[1:])
+        self.assertEqual(len(self.sent("POST")), 1)
+
+    def test_a_widget_that_changes_between_the_list_and_its_read_is_not_taken(self):
+        self.cloud.add_widget("Shop sign-up", ["app.example.com", "www.example.com"])
+        self.begun()
+        for change in ({"domains": ["x.example.com"]}, {"mode": "invisible"}, {"name": "x"}, {"secret": None},
+                       {"secret": "a b" * 10}, {"sitekey": "0x4AAF00AAAABn0R22HWm-999"}):
+            with self.subTest(change=change):
+                self.cloud.say = lambda method, path, status, answer, change=change: \
+                    (status, dict(answer, result=dict(answer["result"], **change)) if path != self.where else answer)
+                self.stopped("did not give the widget 'Shop sign-up' whole (200): send the same call again")
+                self.assertEqual(self.record(), self.note("Shop sign-up"))
+        self.cloud.say = None
+        self.assertTrue(self.new()["ok"])
+        self.assertEqual((len(self.cloud.widgets), self.held()), (1, self.cloud.widgets[0]["secret"]))
+
+    def test_a_list_that_is_one_full_page_stops_the_call(self):
+        """What a full page leaves out can be the widget itself, so the door makes none beside it."""
+        for n in range(1000):
+            self.cloud.add_widget(f"Shop sign-up {n}", ["app.example.com"])
+        for told in (True, False):                      # also when the answer does not say how long a page is
+            self.cloud.say = None if told else lambda method, path, status, answer: (
+                status, {k: v for k, v in answer.items() if k != "result_info"})
+            self.stopped("Cloudflare lists 1000 widgets with a name like 'Shop sign-up', which is one full page")
+        self.cloud.say = None
+        self.cloud.widgets[999:] = []
+        self.cloud.page_of_widgets = 50                 # and a page that Cloudflare makes shorter than was asked
+        self.stopped("Cloudflare lists 50 widgets with a name like 'Shop sign-up', which is one full page")
+        self.assertEqual(self.sent("POST"), [])
+        self.cloud.page_of_widgets = None
+        self.assertTrue(self.new()["ok"], self.said[-1])
+
+    def test_a_widget_of_another_agent_is_that_agent_s_alone(self):
+        self.assertTrue(self.new()["ok"], self.said[-1])
+        self.cloud.calls.clear()
+        for words in (self.WORDS, (*self.WORDS[:3], "none"), ("Shop sign-up", "invisible", *self.WORDS[2:])):
+            self.stopped("the door keeps a widget 'Shop sign-up' of this account for another agent", *words, address=TWO)
+        self.assertEqual((self.cloud.calls, self.record()["agent"]), ([], "ops-one"))
+        # the same widget at Cloudflare through a second name of the account in the door's file, or after a lost record
+        held = door.read_json(door.WIDGETS_FILE, {})
+        door.write_json(door.WIDGETS_FILE, {"cloudflare:second": held["cloudflare:one"]})
+        self.stopped("the door keeps the widget 'Shop sign-up' for another agent", address=TWO)
+        self.assertEqual([c[1] for c in self.sent("GET") if "?" not in c[1]], [])           # its secret is not read
+        self.assertTrue(self.new()["ok"], self.said[-1])                    # the agent itself gets it back
+        self.assertEqual((len(self.cloud.widgets), self.held()), (1, self.cloud.widgets[0]["secret"]))
+
+    def test_a_secret_that_the_door_cannot_keep_is_taken_from_cloudflare_by_the_next_call(self):
+        for part, good in (("write_secret_file", 0), ("write_json", 1)):        # 1: the note before the request
+            with self.subTest(part):
+                real, left = getattr(door, part), [good]
+
+                def full(path, *args, **more):
+                    if "widget" in os.path.basename(path):
+                        left[0] -= 1
+                        if left[0] < 0:
+                            raise OSError(28, "No space left on device")
+                    return real(path, *args, **more)
+                name = f"For {part}"
+                with patch.object(door, part, full):
+                    self.stopped("the door could not keep its secret (OSError): send the same call again", name,
+                                 *self.WORDS[1:])
+                self.assertEqual(self.record(name), self.note(name))
+                made = len(self.cloud.widgets)
+                self.assertTrue(self.new(name, *self.WORDS[1:])["ok"], self.said[-1])
+                self.assertEqual((len(self.cloud.widgets), self.held(name)), (made, self.cloud.widgets[-1]["secret"]))
+        path = self.door.widget_path("cloudflare:one", name)
+        other = self.door.widget_path("cloudflare:one", "For write_secret_file")
+        for why, spoil in (("gone", lambda: os.remove(path)), ("another's", lambda: shutil.copy(other, path)),
+                           ("not whole", lambda: open(path, "wb").write(b"x")),
+                           ("another value", lambda: door.write_secret_file(path, "v" * 30, target="cloudflare:one")),
+                           ("another account's", lambda: door.write_secret_file(path, self.cloud.widgets[-1]["secret"],
+                                                                                target="cloudflare:two"))):
+            with self.subTest(why):
+                spoil()
+                self.assertIsNone(self.held(name))
+                self.assertTrue(self.new(name, *self.WORDS[1:])["ok"], self.said[-1])
+                self.assertEqual((len(self.cloud.widgets), self.held(name)), (made, self.cloud.widgets[-1]["secret"]))
+
+    def test_a_record_that_the_door_cannot_read_is_no_empty_one(self):
+        self.assertTrue(self.new()["ok"], self.said[-1])
+        path = self.root + door.WIDGETS_FILE
+        for body in ("", "[]", '{"cloudflare:one": []}', '{"cloudflare:one": {"a": 1}}', '{"cloudflare:one": {"a": {}}}'):
+            with self.subTest(body=body):
+                with open(path, "w") as f:
+                    f.write(body)
+                self.cloud.calls.clear()
+                self.stopped("the door cannot read its record of the Turnstile widgets", address=TWO)
+                self.assertEqual((self.cloud.calls, slurp(path, "r")), ([], body))
+
+    def test_no_other_form_of_the_door_reaches_the_secret(self):
+        self.assertTrue(self.new()["ok"], self.said[-1])
+        site_key, path = self.cloud.widgets[0]["sitekey"], self.door.widget_path("cloudflare:one", "Shop sign-up")
+        name = os.path.basename(path)
+        self.assertEqual((door.read_json(door.MINTED_FILE, {}).get(site_key), self.work()), (None, None))
+        for key_id in (site_key, name, name.removeprefix("widget-"), "Shop sign-up", "cloudflare:one\nShop sign-up"):
+            self.assertFalse(self.door.minted(key_id))
+            self.assertRaises(door_providers.Stop, self.door.minted_secret, key_id)
+            self.assertRaises(Exception, self.door.secret, key_id)
+            digest = hashlib.sha256(key_id.encode()).hexdigest()
+            for target, op, args in (
+                    ("backblaze:one", "key-place", ("web-1", "/etc/one.env", key_id, f"A=id:{digest}", f"B=key:{digest}")),
+                    ("github:one-org", "secret", ("shop", "TURNSTILE", key_id, "key"))):
+                got = self.call(ONE, target, op, *args)
+                self.assertFalse(got["ok"], got)
+        self.cloud.calls.clear()
+        for method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+            for tail in ("", f"/{site_key}", f"/{site_key}/rotate_secret"):
+                for where in (self.where + tail, "/accounts/{account_id}/challenges/widgets" + tail,
+                              f"/accounts/{self.account}/Challenges/Widgets" + tail):
+                    with self.subTest(method=method, where=where):
+                        got = self.call(ONE, "cloudflare:one", "change", method, where, content=b"{}")
+                        self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
+                        if method != "GET":
+                            self.assertIn("a Turnstile widget's answer carries its secret", got["why"])
+        self.assertEqual((self.cloud.calls, len(self.cloud.widgets)), ([], 1))
+
+
+class WidgetSettingPath(AppSettingsPath):
+    """The secret of a widget on the whole path into an app's settings: env-new and env-add with source key take the
+    one of a widget that this agent made for exactly this app and this name, and nobody else's."""
+    SETTING = "WEB_TURNSTILE_SECRET_KEY"
+
+    def setUp(self):
+        super().setUp()
+        self.cloud = Cloud(time.time)
+        self.door.http = self.cloud.http
+        self.hold(ref(1), next(iter(self.cloud.tokens)))
+        data = json.loads(json.dumps(door.read_json(door.ACCESS_FILE, {})))
+        del data["credentials"]["cloudflare:one"]["account_id"]
+        data["agents"]["ops-two"]["providers"] = ["cloudflare:one"]
+        self.write_access(data)
+        self.said = []
+
+    def tell(self, *args, address=ONE, target="web-1"):
+        self.said.append(self.call(address, target, *args))
+        return self.said[-1]
+
+    def widget(self, settings, name="Shop sign-up", address=ONE):
+        got = self.tell("turnstile-new", name, "managed", "app.example.com", settings, address=address,
+                        target="cloudflare:one")
+        self.assertTrue(got["ok"], got)
+        return self.cloud.widgets[-1]["secret"]
+
+    def tearDown(self):
+        for w in self.cloud.widgets:
+            self.assertNotIn(w["secret"], json.dumps(self.said) + slurp(self.root + door.RECORD_FILE, "r"))
+        super().tearDown()
+
+    def older(self, env):
+        "An older app shop-api of the host, whose service file names this settings file."
+        os.makedirs(self.host + os.path.dirname(env), mode=0o755)
+        with open(self.host + env, "w") as f:
+            f.write("PORT=8080\n")
+        os.chmod(self.host + env, 0o640)
+        os.chown(self.host + env, -1, os.getgid())
+        with open(self.host + "/etc/systemd/system/shop-api.service", "w") as f:
+            f.write(f"[Service]\nUser={pwd.getpwuid(os.getuid()).pw_name}\nGroup={grp.getgrgid(os.getgid()).gr_name}\n"
+                    f"EnvironmentFile={env}\n")
+
+    def test_env_new_and_env_add_take_the_secret_of_a_widget_for_exactly_this_app_and_name(self):
+        secret = self.widget(f"shop:{self.SETTING},shop:API_TURNSTILE_SECRET_KEY")
+        for n, (op, name) in enumerate((("env-new", self.SETTING), ("env-add", "API_TURNSTILE_SECRET_KEY")), 1):
+            got = self.tell(op, "shop", name, "key")
+            self.assertTrue(got["ok"], got)
+            self.assertEqual((len(self.sent), self.sent[-1]), (n, secret.encode()))
+            self.assertIn(f"from the key that the door holds for app:shop:{name}", got["out"])
+        self.assertEqual(self.settings(), f"{self.SETTING}={secret}\nAPI_TURNSTILE_SECRET_KEY={secret}\n")
+        for app, name in (("shop", "OTHER_TURNSTILE_SECRET_KEY"), ("shop-api", self.SETTING), ("sho", self.SETTING)):
+            got = self.tell("env-add", app, name, "key")
+            self.assertIn(f"no key of yours is saved for the door as app:{app}:{name}: ask the owner for it with "
+                          f"request_secret, with door app:{app}:{name}, or make a widget for it with turnstile-new",
+                          got["why"])
+        self.assertTrue(self.tell("env-new", "shop", "SESSION_SECRET", "random")["ok"])
+        self.assertNotEqual(self.sent[-1], secret.encode())
+        self.assertEqual(len(self.sent), 3)
+
+    @unittest.skipUnless(hasattr(fcntl, "F_SETLEASE"), "a lease on a file is Linux's own")
+    def test_one_widget_fills_two_apps_and_an_older_one(self):
+        secret, env = self.widget(f"shop:{self.SETTING},shop-api:{self.SETTING}"), "/var/www/shop-api-nonroot/shared/.env"
+        self.assertTrue(self.tell("env-new", "shop", self.SETTING, "key")["ok"], self.said[-1])
+        self.older(env)
+        self.assertTrue(self.tell("env-add", "shop-api", self.SETTING, "key")["ok"], self.said[-1])
+        self.assertEqual(self.sent[-1], secret.encode())
+        self.assertEqual(slurp(self.host + env, "r"), f"PORT=8080\n{self.SETTING}={secret}\n")
+        got = self.tell("exec", "cat", env)             # nobody reads it back, the widget's agent included
+        self.assertFalse(got["ok"], got)
+        self.assertIn(f"{env} is an app tree or a secret path, which nothing in the box reads", json.dumps(got))
+        self.assertEqual(self.settings(), f"{self.SETTING}={secret}\n")
+
+    def test_a_widget_of_another_agent_fills_nothing(self):
+        self.widget(f"shop:{self.SETTING}", address=TWO)
+        got = self.tell("env-add", "shop", self.SETTING, "key")
+        self.assertIn(f"no key of yours is saved for the door as app:shop:{self.SETTING}", got["why"])
+        self.assertNotIn("Shop sign-up", got["why"])
+        self.assertEqual((self.sent, self.settings()), ([], ""))
+
+    def owner_saves(self, *settings):
+        "The owner saved one key for each of these settings of the app shop, and ops-one holds them."
+        for n, name in enumerate(settings, 21):         # no app gets a key that two names share
+            self.hold(ref(n), "a-saved-key")
+            self.names({f"app:shop:{name}": ref(n)})
+
+    def owner_s_key_goes(self):
+        "env-new and env-add each send the owner's key, and say so, and the app's settings file has it."
+        for op, name in (("env-new", self.SETTING), ("env-add", "API_TURNSTILE_SECRET_KEY")):
+            got = self.tell(op, "shop", name, "key")
+            self.assertTrue(got["ok"], got)
+            self.assertEqual(self.sent[-1], b"a-saved-key")
+            self.assertIn(f"from the key that the door holds for app:shop:{name}", got["out"])
+            self.assertIn(f"{name}=a-saved-key\n", self.settings())
+
+    def test_a_saved_key_goes_before_a_widget_and_one_for_another_agent_is_refused(self):
+        third = "THIRD_TURNSTILE_SECRET_KEY"
+        secret = self.widget(f"shop:{self.SETTING},shop:API_TURNSTILE_SECRET_KEY,shop:{third}")
+        name = f"app:shop:{third}"
+        self.owner_saves(self.SETTING, "API_TURNSTILE_SECRET_KEY", third)       # after the widget took the setting
+        data = json.loads(json.dumps(door.read_json(door.ACCESS_FILE, {})))
+        data["agents"]["ops-one"]["providers"].remove(name)         # the owner saved this one for another agent
+        self.write_access(data)
+        for op in ("env-new", "env-add"):
+            self.assertIn(f"the door holds two keys for shop:{third}: the one that the owner saved as {name}, and the "
+                          f"secret of the widget 'Shop sign-up', and it does not choose",
+                          self.tell(op, "shop", third, "key")["why"])
+        self.assertEqual((self.sent, self.settings()), ([], ""))
+        self.owner_s_key_goes()
+        self.names({name: None})                                    # the owner takes that one back: the widget's goes
+        self.assertTrue(self.tell("env-add", "shop", third, "key")["ok"], self.said[-1])
+        self.assertEqual(self.sent, [b"a-saved-key"] * 2 + [secret.encode()])
+
+    def test_a_widget_s_record_never_stops_the_key_that_the_owner_saved_before(self):
+        self.owner_saves(self.SETTING, "API_TURNSTILE_SECRET_KEY")
+        self.widget("none")
+        self.widget("none", "Shop two")
+        held = door.read_json(door.WIDGETS_FILE, {})
+        for row in held["cloudflare:one"].values():
+            row["settings"] = ["shop:API_TURNSTILE_SECRET_KEY", f"shop:{self.SETTING}"]
+        door.write_json(door.WIDGETS_FILE, held)
+        self.owner_s_key_goes()
+
+    def test_a_record_that_cannot_be_read_never_stops_the_owner_s_key(self):
+        self.owner_saves(self.SETTING, "API_TURNSTILE_SECRET_KEY")
+        with open(self.root + door.WIDGETS_FILE, "w") as f:
+            f.write("{")
+        self.owner_s_key_goes()
+
+    def test_turnstile_new_takes_no_setting_that_has_the_owner_s_key(self):
+        api = "API_TURNSTILE_SECRET_KEY"
+        self.owner_saves(self.SETTING, api)
+        for settings, saved, more in (
+                (f"shop-api:{self.SETTING},shop:{self.SETTING}", f"shop:{self.SETTING}", ""),
+                (f"shop:{self.SETTING}", f"shop:{self.SETTING}", ", with none in its place"),
+                (f"shop:{self.SETTING},shop:{api}", f"shop:{self.SETTING}, shop:{api}", ", with none in its place")):
+            for address in (ONE, TWO):                              # whose key it is does not matter
+                with self.subTest(settings=settings, address=address):
+                    got = self.tell("turnstile-new", "Shop sign-up", "managed", "app.example.com", settings,
+                                    address=address, target="cloudflare:one")
+                    self.assertEqual((got["ok"], got["kind"]), (False, "refused"), got)
+                    self.assertTrue(got["why"].endswith(
+                        f"the owner saved a key for {saved}, and that key goes there before a widget's secret. The same "
+                        f"call without {saved} works{more}"), got)
+        self.assertEqual((self.cloud.calls, self.cloud.widgets, os.path.exists(self.root + door.WIDGETS_FILE)),
+                         ([], [], False))
+        self.owner_s_key_goes()
+        self.widget(f"shop-api:{self.SETTING}")                     # the same call without it
+        self.widget("none", "Shop two")
+
+    def test_one_widget_has_one_record_under_two_names_of_its_account_and_after_a_new_name(self):
+        data = json.loads(json.dumps(door.read_json(door.ACCESS_FILE, {})))
+        data["credentials"]["cloudflare:second"] = dict(data["credentials"]["cloudflare:one"])
+        data["agents"]["ops-one"]["providers"].append("cloudflare:second")
+        self.write_access(data)
+        self.widget("none", "Shop two")                             # another widget, whose record stays
+        secret = self.widget(f"shop:{self.SETTING},shop:API_TURNSTILE_SECRET_KEY")
+        old, real = self.door.widget_path("cloudflare:one", "Shop sign-up"), door.write_json
+        held = door.read_json(door.WIDGETS_FILE, {})                # and a row of another account, which stays too
+        held["cloudflare:else"] = {"Shop sign-up": dict(held["cloudflare:one"]["Shop sign-up"], account_id="c" * 32,
+                                                        settings=[])}
+        door.write_json(door.WIDGETS_FILE, held)
+        door.write_secret_file(self.door.widget_path("cloudflare:else", "Shop sign-up"), "v" * 30)
+
+        def rows():
+            return {(target, name): of[name] for target, of in door.read_json(door.WIDGETS_FILE, {}).items() for name in of}
+
+        def files():
+            return {os.path.join(self.root + door.SECRETS_DIR, name) for name in os.listdir(self.root + door.SECRETS_DIR)
+                    if name.startswith("widget-")}
+
+        def again(name="Shop sign-up"):
+            return self.tell("turnstile-new", name, "managed", "app.example.com",
+                             f"shop:{self.SETTING},shop:API_TURNSTILE_SECRET_KEY", target="cloudflare:second")
+
+        def full(path, *args, **more):
+            if path == door.WIDGETS_FILE:
+                raise OSError(28, "No space left on device")
+            return real(path, *args, **more)
+        before = rows()
+        with patch.object(door, "write_json", full):                # the new record is not on the disk: the old one serves
+            self.assertIn("could not keep its secret (OSError)", again()["why"])
+        self.assertEqual((rows(), self.door.widget("cloudflare:one", "Shop sign-up")["value"]), (before, secret))
+
+        def seen(path, *args, **more):
+            self.assertTrue(os.path.exists(old))
+            return real(path, *args, **more)
+        with patch.object(door, "write_json", seen):                # and its secret goes after the new record is there
+            self.assertTrue(again()["ok"], self.said[-1])
+        two, other = ("cloudflare:one", "Shop two"), ("cloudflare:else", "Shop sign-up")
+        self.assertEqual(set(rows()), {two, other, ("cloudflare:second", "Shop sign-up")})
+        self.assertEqual(files(), {self.door.widget_path(*row) for row in rows()})
+        self.assertTrue(self.tell("env-add", "shop", self.SETTING, "key")["ok"], self.said[-1])
+        self.cloud.widgets[-1]["name"] = "Shop renamed"             # somebody gave the widget another name at Cloudflare
+        self.assertTrue(again("Shop renamed")["ok"], self.said[-1])
+        self.assertEqual(set(rows()), {two, other, ("cloudflare:second", "Shop renamed")})
+        self.assertEqual([rows()[row] for row in (two, other)], [before[row] for row in (two, other)])
+        self.assertEqual(files(), {self.door.widget_path(*row) for row in rows()})
+        self.assertTrue(self.tell("env-add", "shop", "API_TURNSTILE_SECRET_KEY", "key")["ok"], self.said[-1])
+        self.assertEqual((self.sent, len(self.cloud.widgets)), ([secret.encode()] * 2, 2))
+
+    def test_two_widgets_for_one_setting_are_refused(self):
+        self.widget(f"shop:{self.SETTING}")
+        secret = self.widget(f"shop:{self.SETTING}", "Shop two")
+        got = self.tell("env-add", "shop", self.SETTING, "key")
+        self.assertIn(f"2 widgets of yours give shop:{self.SETTING} their secret: 'Shop sign-up', 'Shop two'", got["why"])
+        self.assertEqual(self.sent, [])
+        self.widget("none")
+        self.assertTrue(self.tell("env-add", "shop", self.SETTING, "key")["ok"], self.said[-1])
+        self.assertEqual(self.sent, [secret.encode()])
+
+    def test_the_record_is_read_again_when_the_value_goes_out(self):
+        """Between the decision and the host's turn a call can change whose the secret is, and what it fills."""
+        self.widget(f"shop:{self.SETTING}")
+        real, before = self.door.setting, door.read_json(door.WIDGETS_FILE, {})
+
+        def saved():
+            self.names({f"app:shop:{self.SETTING}": ref(21)})
+        for why, change, words in (
+                ("other settings", {"settings": []}, "changed in this moment"),
+                ("another agent", {"agent": "ops-two"}, "changed in this moment"),
+                ("another value", {"value_mark": "x"}, "cannot read the secret of the widget 'Shop sign-up'"),
+                ("a saved key", saved, "changed in this moment")):
+            with self.subTest(why):
+                held = json.loads(json.dumps(before))
+
+                def setting(access, value):
+                    if callable(change):
+                        change()
+                    else:
+                        held["cloudflare:one"]["Shop sign-up"].update(change)
+                        door.write_json(door.WIDGETS_FILE, held)
+                    return real(self.door.access(), value)
+                door.write_json(door.WIDGETS_FILE, before)
+                with patch.object(self.door, "setting", setting):
+                    got = self.tell("env-add", "shop", self.SETTING, "key")
+                self.assertFalse(got["ok"], got)
+                self.assertIn(words, got["why"])
+                self.assertEqual((self.sent, self.settings()), ([], ""))
+
+    def test_a_record_that_cannot_be_read_stops_a_turnstile_setting_and_no_other(self):
+        self.widget(f"shop:{self.SETTING}")
+        with open(self.root + door.WIDGETS_FILE, "w") as f:
+            f.write("{")
+        self.assertIn("cannot read its record of the Turnstile widgets",
+                      self.tell("env-add", "shop", self.SETTING, "key")["why"])
+        self.assertTrue(self.key()["ok"])
+        self.assertEqual(self.sent, [self.KEY.encode()])
 
 
 class Vault(DoorCase):

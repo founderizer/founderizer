@@ -8373,7 +8373,7 @@ class AppUnitAndSettings(AppShape):
                                "it when it next starts")
         self.assertNotIn("q83v", said)
         said = self.call("env-new", "shop", "STRIPE_SECRET_KEY", "key", data='sk_a b"c$d\\e`'.encode())
-        self.assertIn("the key that the owner saved as app:shop:STRIPE_SECRET_KEY", said)
+        self.assertIn("the key that the door holds for app:shop:STRIPE_SECRET_KEY", said)
         self.assertEqual(self.get("/var/www/shop/shared/.env"),
                          'SESSION_SECRET=q83v+/9z==\nSTRIPE_SECRET_KEY="sk_a b\\"c\\$d\\\\e\\`"\n')
         self.assertEqual(os.stat(self.tmp + "/var/www/shop/shared/.env").st_mode & 0o777, 0o600)
@@ -8539,8 +8539,8 @@ class AppUnitAndSettings(AppShape):
             for p in never:
                 patches.enter_context(p)
             said = self.add()
-        self.assertEqual(said, "WEB_TURNSTILE_SECRET_KEY is in shop-api's settings, from the key that the owner saved "
-                               "as app:shop-api:WEB_TURNSTILE_SECRET_KEY: the app reads it when it next starts")
+        self.assertEqual(said, "WEB_TURNSTILE_SECRET_KEY is in shop-api's settings, from the key that the door holds for "
+                               "app:shop-api:WEB_TURNSTILE_SECRET_KEY: the app reads it when it next starts")
         self.whole(self.AFTER)
         self.assertEqual(did, [("write", self.AFTER[len(self.BEFORE):].encode(), True, True, True),
                                ("fsync", True, True, True)])
@@ -8569,8 +8569,8 @@ class AppUnitAndSettings(AppShape):
                 self.add("shop-api", name, source)
             self.assertEqual(str(refused.exception),
                              "shop-api is an older app, which app-new did not make: env-add gives it only a setting "
-                             "whose name ends in _TURNSTILE_SECRET_KEY, and only from key, the key that the owner "
-                             f"saved as app:shop-api:{name}")
+                             "whose name ends in _TURNSTILE_SECRET_KEY, and only from key, the key that the door "
+                             f"holds for app:shop-api:{name}")
         os.chmod(self.tmp + self.OLDER, 0o640)
         for name, source in (("SESSION_SECRET", "random"), (self.KEY, "random"), (self.KEY, "key")):
             with self.subTest(env_new=name, source=source), self.assertRaises(ROOT.Refused) as refused:
@@ -8948,6 +8948,61 @@ class AppUnitAndSettings(AppShape):
                 self.add()
                 start = text_there + ("\n" if text_there and text_there[-1] != "\n" else "")
                 self.whole(f"{start}{self.KEY}={self.SECRET.decode()}\n")
+
+    @LEASED
+    def test_a_settings_file_in_etc_is_none_that_env_add_knows(self):
+        self.older(units=[])
+        os.mkdir(self.tmp + "/etc/shop-api")
+        self.put("/etc/shop-api/app.env", self.BEFORE, 0o640)
+        self.put("/etc/systemd/system/shop-api.service",
+                 OLDER_UNIT.replace("-/var/www/shop-api-nonroot/shared/.env", "/etc/shop-api/app.env"))
+        self.assertRaisesRegex(ROOT.Refused, f"^{self.UNKNOWN}$", self.add)
+        self.assertNotIn("app.env", self.call("app-check", "shop-api"))
+        self.assertEqual(self.get("/etc/shop-api/app.env"), self.BEFORE)
+        self.whole()
+
+    def key_file(self, path):
+        "A file of root's with one key, and the words of a call that gives the key a new value there."
+        os.makedirs(os.path.dirname(self.tmp + path), exist_ok=True)
+        self.put(path, self.BEFORE, 0o600)
+        return "place", path, "BILLING_OPS_TOKEN", hashlib.sha256(b"tok-of-before").hexdigest()
+
+    def test_place_goes_through_no_folder_that_a_box_writes(self):
+        """A link there, as the file's own name or as a folder above it, also behind another link: root would put a copy
+        of the file where the box reads it, or a program could change the link while root works."""
+        self.older()
+        (_, there, name, old), spare = self.key_file("/etc/vector/b2.env"), ROOT.BACKUPS
+        for made, asked in (({f"{spare}/x": there}, f"{spare}/x"),
+                            ({f"{spare}/d": "/etc/vector"}, f"{spare}/d/b2.env"),
+                            ({"/srv/shop": f"{spare}/d", f"{spare}/d": "/etc/vector"}, "/srv/shop/b2.env"),
+                            ({"/srv/shop": f"..{spare}/up", f"{spare}/up": "../../../etc"}, "/srv/shop/vector/b2.env"),
+                            ({}, f"{spare}/x"), ({}, "/etc/ufw/x.rules"), ({}, "/var/log/nginx/x")):
+            with self.subTest(asked=asked, made=made):
+                for folder in (spare, "/srv"):
+                    shutil.rmtree(self.tmp + folder, True)
+                    os.makedirs(self.tmp + folder)
+                for link, to in made.items():
+                    os.symlink(self.tmp + to if to.startswith("/") else to, self.tmp + link)
+                if made:
+                    self.assertTrue(os.path.samefile(self.tmp + asked, self.tmp + there))
+                self.assertRaisesRegex(ROOT.Refused, "goes through a folder that exec writes: no key is placed there",
+                                       self.call, "place", asked, name, old, data=b"tok-new")
+                self.assertEqual(sorted(os.listdir(self.tmp + spare)),
+                                 sorted(os.path.basename(link) for link in made if link.startswith(spare)))
+                self.assertEqual(self.get(there), self.BEFORE)
+
+    def test_place_writes_where_keys_stand_today(self):
+        "Also through a link that no box can make. A refusal of log-ship's own file would end each new host's log sync."
+        self.older()
+        os.makedirs(self.tmp + "/srv", exist_ok=True)
+        os.symlink(self.tmp + "/etc/vector", self.tmp + "/srv/own")
+        for path in (ROOT.LOG_SHIP_ENV, "/etc/credstore/ops-log-ship.env", "/etc/default/vector", "/etc/vector/b2.env",
+                     "/etc/devops-backup/b2-creds.env", "/etc/log-store/reader.env", "/srv/own/b2.env"):
+            with self.subTest(path):
+                self.assertEqual(self.call(*self.key_file(path), data=b"tok-new"),
+                                 f"BILLING_OPS_TOKEN in {path} has its new value")
+                self.assertEqual(self.get(path), self.BEFORE.replace("tok-of-before", "tok-new"))
+        self.assertTrue(os.path.islink(self.tmp + "/srv/own"))
 
     @LEASED
     def test_the_folder_of_all_apps_that_root_s_own_group_writes_is_taken(self):

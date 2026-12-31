@@ -196,8 +196,9 @@ class Decision:
         self.write = more.get("write", kind in ("rule", "own", "full"))
         self.route, self.needs, self.level = more.get("route"), more.get("needs"), more.get("level")
         self.plan = more.get("plan")            # what the door runs: a provider's requests, a commit, a deploy
-        # what the door sends on the host's stdin: (random, None) or (key, app:<app>:<NAME>) for a setting (N4), and
-        # (runner, <owner>/<repo>, <runner name>) for a runner (N6)
+        # what the door sends on the host's stdin: (random, None) or (key, app:<app>:<NAME>) for a setting (N4), or
+        # (widget, <provider account>, <widget's name>, <agent>, <app>:<NAME>) for one, and (runner, <owner>/<repo>,
+        # <runner name>) for a runner (N6)
         self.value = more.get("value")
         # what a call hash covers besides the call's own content: a prune's list, which the door made (X3)
         self.hash_content = more.get("hash_content")
@@ -557,16 +558,35 @@ def decide_host(access, agent, me, host, op, args, never, content=None, lookups=
         return refused(f"log-ship on {host} ships {host}'s own journal: its first word is {host}, not {checked[0]}",
                        **common)
     value = None
-    if op in DOOR_VALUE:            # N4: 32 random bytes of the door, or the key that the owner saved for this setting
+    # N4: 32 random bytes of the door, or the key that it holds for this setting: the one that the owner saved for this
+    # agent, and only where there is none, the secret of a Turnstile widget that this agent made for exactly this app
+    # and name (turnstile-new)
+    if op in DOOR_VALUE:
         if content:
-            return refused(f"{op} takes no content: the door makes the value, or sends the owner's key", **common)
+            return refused(f"{op} takes no content: the door makes the value, or sends the key that it holds", **common)
         value = ("random", None)
         if checked[2] == "key":
-            name = f"app:{checked[0]}:{checked[1]}"
-            if name not in (me.get("providers") or []) or name not in (access.get("credentials") or {}):
+            setting = f"{checked[0]}:{checked[1]}"
+            name, widgets = f"app:{setting}", []
+            given, saved = name in (me.get("providers") or []), name in (access.get("credentials") or {})
+            # the owner's key goes with no look at the widgets, so neither one of them nor their record can stop it
+            if not (given and saved) and checked[1].endswith(OPS_ROOT.OLDER_SETTING):
+                widgets = ((lookups or {}).get("widgets") or (lambda setting: []))(setting)
+            if widgets and (given or saved):
+                return refused(f"the door holds two keys for {setting}: the one that the owner saved as {name}, and "
+                               f"the secret of the widget {widgets[0][1]!r}, and it does not choose. The owner takes "
+                               f"the saved one back, or turnstile-new of that widget gets the same words with no {setting}",
+                               **common)
+            if len(widgets) > 1:
+                return refused(f"{len(widgets)} widgets of yours give {setting} their secret: "
+                               f"{', '.join(repr(w[1]) for w in widgets)}. Send turnstile-new again, with no {setting}"
+                               f", for each one that is not meant", **common)
+            if not widgets and not (given and saved):
                 return refused(f"no key of yours is saved for the door as {name}: ask the owner for it with "
-                               f"request_secret, with door {name}", **common)
-            value = ("key", name)
+                               f"request_secret, with door {name}" +
+                               (", or make a widget for it with turnstile-new" if checked[1].endswith(
+                                   OPS_ROOT.OLDER_SETTING) else ""), **common)
+            value = ("widget", *widgets[0], agent, setting) if widgets else ("key", name)
     elif op == REVIEW_KEY_FORM:     # the caller's own saved key, and only to the hub's own server
         if content:
             return refused(f"{op} takes no content: the door sends the key that the owner saved as {checked[0]}",

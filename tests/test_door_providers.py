@@ -7,6 +7,7 @@ import base64
 import calendar
 import hashlib
 import http.client
+import io
 import json
 import time
 import unittest
@@ -494,8 +495,7 @@ class Cloudflare(Provider):
         self.assertEqual(json.loads(stub.calls[0]["body"]),
                          {"files": ["https://cdn.example.com/sdk.js"], "hosts": ["cdn.example.com"]})
         for path in (f"/zones/{ZONE}/rulesets/{'e' * 32}", f"/accounts/{'b' * 32}/r2/buckets/media",
-                     f"/accounts/{'b' * 32}/challenges/widgets/abc", f"/accounts/{'b' * 32}/workers/scripts/edge",
-                     f"/zones/{ZONE}/email/routing/rules"):
+                     f"/accounts/{'b' * 32}/workers/scripts/edge", f"/zones/{ZONE}/email/routing/rules"):
             with self.subTest(path=path):
                 self.assertEqual(self.decide("change", "PUT", path, content=b"{}").kind, "own")
         # D25 (plan v55, "Not listed"): a write that is not listed is the agent's own call, new access for a person
@@ -503,6 +503,10 @@ class Cloudflare(Provider):
         self.assertEqual(self.decide("change", "POST", f"/accounts/{'b' * 32}/access/apps", content=b"{}").kind,
                          "own")
         self.assertEqual(self.decide("change", "POST", "/user/tokens", content=b"{}").kind, "refused")
+        # nor the answer of a Turnstile widget, which carries the widget's secret (31 December 2026)
+        d = self.decide("change", "PUT", f"/accounts/{'b' * 32}/challenges/widgets/abc", content=b"{}")
+        self.assertEqual(d.kind, "refused")
+        self.assertIn("a Turnstile widget's answer carries its secret", d.why)
 
 
 class GitHub(Provider):
@@ -2040,6 +2044,20 @@ class NotListed(Provider):
             with self.subTest(body=body):
                 self.assertEqual(self.decide("change", "PUT", path, content=body, target="cloudflare:one").kind, "refused")
         self.assertEqual(self.decide("runs", "..", target="github:one-org").kind, "refused")
+
+    def test_an_error_whose_body_does_not_come_whole_is_an_answer_that_did_not_come(self):
+        import urllib.error
+        for error in (TimeoutError("timed out"), ConnectionResetError(104, "Connection reset by peer")):
+            class Cut(io.BytesIO):
+                def read(self, *_):
+                    raise error
+
+            class Opener:
+                def open(self, req, timeout):
+                    raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, Cut())
+            with self.subTest(type(error).__name__), patch.object(door_providers, "_HTTP_OPENER", Opener()):
+                self.assertEqual(door_providers.http("GET", "https://api.example.com/a", {}, None),
+                                 (599, f"cannot reach api.example.com: {error}"))
 
     def test_http_redirects_strip_auth_headers_cross_host_and_block_downgrade(self):
         import urllib.error, urllib.request

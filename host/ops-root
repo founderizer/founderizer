@@ -2297,6 +2297,8 @@ def do_place(req, data):
     value = (data or b"").decode("utf-8", "replace").strip()
     if not value or "\n" in value or len(value) > 4096:
         raise Refused("place needs the new value on stdin, one line")
+    if by_box_folder(path):
+        raise Refused(f"the way to {path} goes through a folder that exec writes: no key is placed there")
     try:
         st = os.stat(P(path))
         with open(P(path), encoding="utf-8") as f:
@@ -2320,6 +2322,20 @@ def do_place(req, data):
             with contextlib.suppress(OSError):
                 os.remove(temp)
     return f"{name} in {path} has its new value"
+
+
+def by_box_folder(path):
+    """True when a name on the way to the path, each link followed as the kernel does, is in a place that a box writes:
+    a program of a box can put a link there, or change one while root works."""
+    at, todo, links = "/", path.split("/"), 0
+    while todo and links <= 40:
+        above, at = at, os.path.normpath(os.path.join(at, todo.pop(0)))
+        if listed({at}, BOX_WRITES):
+            return True
+        if os.path.islink(P(at)):
+            to, links = os.readlink(P(at)).removeprefix(ROOT), links + 1
+            at, todo = "/" if to.startswith("/") else above, to.split("/") + todo
+    return links > 40
 
 
 def check_place(args):
@@ -6755,7 +6771,7 @@ def check_env(args, name):
                       "the unit sets those")
     if source not in ENV_SOURCES:
         raise Refused(f"the value comes from the door: random (32 random bytes, in base64) or key (the key that the "
-                      f"owner saved for the door as app:{app}:{key})")
+                      f"door holds for app:{app}:{key})")
     return [app, key, source]
 
 
@@ -7023,7 +7039,7 @@ def add_setting(req, data):
     if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or (os.geteuid() == 0 and st.st_uid != 0):
         raise Refused(f"{n['env']} is not root's file of mode 0600: app-check says what is wrong")
     replace(n["env"], with_setting(app, text, name, value), 0o600)
-    said = "32 random bytes of the door" if source == "random" else f"the key that the owner saved as app:{app}:{name}"
+    said = "32 random bytes of the door" if source == "random" else f"the key that the door holds for app:{app}:{name}"
     return f"{name} is in {app}'s settings, from {said}: the app reads it when it next starts"
 
 
@@ -7049,8 +7065,9 @@ def do_env_add(req, data):
 # An older app came to its host before app-new: it has no record in APPS. A /var/www/<app> from before its -nonroot
 # folder can still be there, and nothing here opens it. Its one settings file is /var/www/<app>-nonroot/shared/.env:
 # code makes that path from the app's name, and no caller gives one. The file counts only when a service file that only
-# root writes names exactly it (older_units). Then env-add adds one Turnstile secret to it, from the key that the owner
-# saved for this app and this name, and app-check says how the file stands.
+# root writes names exactly it (older_units). Then env-add adds one Turnstile secret to it, from the key that the door
+# holds for this app and this name: one that the owner saved, or the secret of a Turnstile widget. app-check says how
+# the file stands.
 #
 # The app's own user can own the file and its folder: it can put another file or a link under each name at any moment,
 # and a program of it can save the file. So root opens each folder with no link followed and works on the open file. It
@@ -7418,14 +7435,14 @@ def add_older_setting(older, req, data):
     (env, units), (app, name, source) = older, req["args"]
     if not name.endswith(OLDER_SETTING) or source != "key":
         raise Refused(f"{app} is an older app, which app-new did not make: env-add gives it only a setting whose name "
-                      f"ends in {OLDER_SETTING}, and only from key, the key that the owner saved as app:{app}:{name}")
+                      f"ends in {OLDER_SETTING}, and only from key, the key that the door holds for app:{app}:{name}")
     value = setting_value(data)
     with older_settings(env, units, write=True) as (fd, text, lease):
         old, new = text.encode(), with_setting(app, text, name, value, settings_read(text)[0])
         if len(new) > OLDER_MAX:
             raise Refused(f"{env} would be larger than {OLDER_MAX // 1024} KiB")
         older_write(env, fd, lease, old, new[len(old):])
-    return (f"{name} is in {app}'s settings, from the key that the owner saved as app:{app}:{name}: the app reads it "
+    return (f"{name} is in {app}'s settings, from the key that the door holds for app:{app}:{name}: the app reads it "
             f"when it next starts")
 
 

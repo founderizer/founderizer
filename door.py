@@ -120,6 +120,7 @@ REPO_APPS_FILE = STATE + "/repo-apps.json"  # the GitHub Apps of one repository 
 REPO_APPS_DIR = STATE + "/repo-apps"         # their keys, one file each, mode 400, this user only
 ACCOUNTS_FILE = STATE + "/accounts.json"    # the Cloudflare account of a token whose credential names none (plan N1)
 KEYS_FILE = STATE + "/keys.json"            # what each saved Cloudflare key is, and the work keys that the door made
+WIDGETS_FILE = STATE + "/widgets.json"      # the Turnstile widgets of turnstile-new: whose each is, and no secret
 KEY_SAID_AGAIN = 600                        # seconds before the same failure of a work key gets a second record line
 NAMES_FILE = STATE + "/names.json"          # the first name of each reference, and the marks of provider and db keys
 NAMES_ENTRIES_CAP = 65536                   # generous overflow guard on new entries; existing entries keep working
@@ -1719,6 +1720,7 @@ class Door:
         self.off_on_lost = None                 # when this process last said that it cannot read off-on.json
         self.off_on_late = {}                   # target -> a newer note than the disk's: a full disk took no write
         self.key_locks, self.key_failures = {}, {}      # one call of an account makes its work key; what failed last
+        self.widget_lock = threading.Lock()     # one turnstile-new at a time in the whole door
         self.access_cache = (None, None)
         self.manage_peers = False         # the service enables this before it accepts a call
         # The last round's peers, the OS users of its boxes, its access file, and the time.monotonic() that ends them
@@ -1924,11 +1926,13 @@ class Door:
     def setting(self, access, value):
         """The value of an app's new setting (new-projects plan N4), as bytes for the host's stdin: 32 random bytes in
         base64, or the key that the owner saved for the door as app:<app>:<NAME>, and never a provider's or database's
-        key.
+        key; or the secret of a Turnstile widget (widget_setting).
 
         The name in the door's file is the hub's word, so it is not enough: the key goes to the host only when any
         central-vault target bound into its sealed envelope matches, under the first name of its reference, and never
         when its value is a key that the door held for a provider or a database (keep_names)."""
+        if value[0] == "widget":
+            return self.widget_setting(access, *value[1:])
         source, name = value
         if source == "random":
             return base64.b64encode(secrets.token_bytes(32))
@@ -2798,6 +2802,8 @@ class Door:
                  # hub, door or fleet for a host whose root opens keys of the whole fleet (own_server), else None
                  "own_server": lambda h: own_server(own_servers(access), h),
                  "made_repo": lambda name: self.repo_record("made", name),
+                 # env-new and env-add with source key: the widgets of turnstile-new that take a setting
+                 "widgets": lambda setting: self.widgets_for(agent, setting),
                  # backup-script-install and safety-file-install (door_targets.devops_source): a commit of the
                  # caller's devops repository, and the host's own file, which a new one is compared with
                  "safety_file": lambda host, word: self.safety_file(access, host, word),
@@ -2998,6 +3004,103 @@ class Door:
                 held["work"][target] = dict({k: v for k, v in made.items() if k != "value"}, at=round(now()))
             write_json(KEYS_FILE, held)
 
+    def widget_path(self, target, name):
+        """The file of one widget's secret. Its name is of its own kind: no key that the door minted and no reference
+        of the owner's leads to it, so key-place, secret and env-new with the owner's key cannot reach it."""
+        return os.path.join(P(SECRETS_DIR), "widget-" + hashlib.sha256(f"{target}\n{name}".encode()).hexdigest())
+
+    def widgets(self):
+        """The record of the widgets that turnstile-new made, {provider account: {name: facts}}. A row with the time
+        `asked` holds a note too (note_widget), and with no site key it is that note alone. The record says whose each
+        secret is, so a file that is there and cannot be read is no empty one: the call stops."""
+        try:
+            with open(P(WIDGETS_FILE), encoding="utf-8") as f:
+                held = json.load(f)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            held = None
+        if not isinstance(held, dict) or not all(
+                isinstance(of, dict) and all(isinstance(w, dict) and isinstance(w.get("settings"), list)
+                                             for w in of.values()) for of in held.values()):
+            raise door_providers.Stop(f"the door cannot read its record of the Turnstile widgets ({WIDGETS_FILE}), "
+                                      f"which says whose secret each one is")
+        return held
+
+    def widget(self, target, name):
+        """The record of one widget, with its secret as `value`, or None. When the door cannot read the secret, or its
+        file is not the one that the record names (value_mark), there is no value: turnstile-new then takes it from
+        Cloudflare again."""
+        record = (self.widgets().get(target) or {}).get(name)
+        if record is None:
+            return None
+        try:
+            value, bound, _ = read_secret_record(self.widget_path(target, name))
+        except (OSError, ValueError):
+            value = bound = None
+        if value and bound == target and door_providers.key_mark(value) == record.get("value_mark"):
+            return dict(record, value=value)
+        return {k: record[k] for k in record if k != "value"}
+
+    def keep_widget(self, target, record, secret):
+        """A widget that is at Cloudflare: its secret in the door's own secrets first, and then its record. app=False:
+        a second guard, so that the file is never read as the owner's key of an app.
+
+        One widget has one record, the last one: each other row with its site key in the same account goes, whether
+        another name of that account in the door's file has it or the widget had another name, for widgets_for counts
+        each row as a widget. The secret's file of such a row goes after the record is on the disk."""
+        write_secret_file(self.widget_path(target, record["name"]), secret, target=target, app=False)
+        with self.lock:
+            held = self.widgets()
+            before = [(t, name) for t, of in held.items() for name, w in of.items()
+                      if (t, name) != (target, record["name"]) and
+                      all(w.get(k) == record[k] for k in ("account_id", "sitekey"))]
+            for t, name in before:
+                del held[t][name]
+            held.setdefault(target, {})[record["name"]] = dict(
+                record, value_mark=door_providers.key_mark(secret), at=round(now()))
+            write_json(WIDGETS_FILE, held, sync=True)
+            for t, name in before:
+                with contextlib.suppress(OSError):      # one that stays is sealed, and no record leads to it
+                    os.remove(self.widget_path(t, name))
+
+    def note_widget(self, target, name, agent):
+        """The note that the door asks Cloudflare for this widget now, on the disk before it does: `asked`, in the
+        record of the widget that it had under this name, or as a row of its own, which gives no secret to anything.
+        keep_widget puts the whole record in its place. agent None: Cloudflare made none, so the note goes."""
+        with self.lock:
+            held = self.widgets()
+            of = held.setdefault(target, {})
+            row = of.pop(name, None) or {"name": name, "agent": agent, "settings": []}
+            row.pop("asked", None)
+            if agent is not None:
+                row["asked"] = round(now())
+            if agent is not None or row.get("sitekey"):
+                of[name] = row
+            write_json(WIDGETS_FILE, held, sync=True, named=True)
+
+    def widget_agent(self, site_key):
+        "The agent whose widget has this site key, in whatever account and under whatever name, or None."
+        return next((w.get("agent") for of in self.widgets().values() for w in of.values()
+                     if w.get("sitekey") == site_key), None)
+
+    def widgets_for(self, agent, setting):
+        "Each (provider account, name) of the widgets that this agent made for this one setting, <app>:<NAME>."
+        return [(target, name) for target, of in sorted(self.widgets().items()) for name, w in sorted(of.items())
+                if w.get("agent") == agent and setting in w["settings"]]
+
+    def widget_setting(self, access, target, name, agent, setting):
+        """The secret of a widget, for the host's stdin. The decision found it in the record (door_targets), and a call
+        in between can have changed that, so the door reads the record again now."""
+        if f"app:{setting}" in (access.get("credentials") or {}) or \
+                self.widgets_for(agent, setting) != [(target, name)]:
+            raise Refused(f"what the door holds for {setting} changed in this moment: send the same call again")
+        secret = (self.widget(target, name) or {}).get("value")
+        if not secret:
+            raise Refused(f"the door cannot read the secret of the widget {name!r} of {target}: send its turnstile-new "
+                          f"with the same words again, which takes it from Cloudflare")
+        return secret.encode()
+
     def key_said(self, target, action, outcome, why):
         """One line of the record for a work key that the door made or ended. A failure with the same words is said
         once in KEY_SAID_AGAIN seconds, so a call that an agent sends again and again fills no record."""
@@ -3018,6 +3121,10 @@ class Door:
                 "work_key": lambda: self.work_key(target),
                 "keep_work_key": lambda made: self.keep_work_key(target, made),
                 "key_lock": self.held(self.key_locks, target), "now": now, "sleep": time.sleep,
+                "widget_lock": self.widget_lock, "widget": lambda name: self.widget(target, name),
+                "keep_widget": lambda record, secret: self.keep_widget(target, record, secret),
+                "note_widget": lambda name, agent: self.note_widget(target, name, agent),
+                "widget_agent": self.widget_agent,
                 "off_on": lambda: self.off_on_note(target),
                 "keep_off_on": lambda note: self.keep_off_on(target, note),
                 "said": lambda action, outcome, why: self.key_said(target, action, outcome, why),
