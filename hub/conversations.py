@@ -427,6 +427,7 @@ def person_remove(pid, t0):
         links_gone_rows(person=pid)     # D24: their links' rows, while their Founderizer rows name the links
         pages = pages_person_rows(pid, kept)    # artifacts stage 1/2 (D24, D69): their shares and their rows
         DB.execute("DELETE FROM person_handles WHERE person=?", (pid,))
+        chat_pair_gone_rows()
         reminder_person_rows(convs, t0)         # WAKEUPS-INTERFACE.md 8: their reminders, with their words
         removed_commands_rows(pid, convs, cleared, items, w1_duties=w1_ids, w1_watches=w1_watches)   # and the owner's own commands about all of these
         telegram_person_rows(pid)               # CHAT-APPS.md 19.4: their invites
@@ -1110,18 +1111,24 @@ def removed_ids_rows(pid, convs, sends, t0):
     with why, as a reply that waited does. Each message item for them loses its text too, so that Send again refuses
     it (ui_outbound_again). The record that a message came in stays, with the chat app's own number of it, so the
     same message never comes in twice. Their wrong link codes of the last hour (link_failures, by the forms of their
-    handles since each handle was added, when a form is no handle or alias of the owner or of another person) go."""
+    handles since each handle was added, when a form is no handle or alias of the owner or of another person) go. The
+    two WhatsApp IDs of their last message (chat_pairs) stay with no name while a handle of somebody else is one of them
+    (chat_pair_gone_rows)."""
     in_transaction("removed_ids_rows")
     ids = set(sends)
     DB.execute("UPDATE chat_in SET chat='', sender=NULL WHERE person=?", (pid,))
     ids |= {r["id"] for r in DB.execute("SELECT id FROM chat_out WHERE person=?", (pid,)).fetchall()}
-    for h in DB.execute("SELECT app, handle, alias, added FROM person_handles WHERE person=?", (pid,)).fetchall():
+    handles = DB.execute("SELECT app, handle, alias, added FROM person_handles WHERE person=?", (pid,)).fetchall()
+    for h in handles:
         forms = [s for s in (h["handle"], h["alias"]) if s and not owner_handle(h["app"], s) and not DB.execute(
             "SELECT 1 FROM person_handles WHERE app=? AND person<>? AND (handle=? OR alias=?)",
             (h["app"], pid, s, s)).fetchone()]
         if forms:
             DB.execute(f"DELETE FROM link_failures WHERE app=? AND ts>=? AND sender IN ({','.join('?' * len(forms))})",
                        (h["app"], (h["added"] or 0) - 1, *forms))
+    for h in handles:       # as when he removes each one alone
+        handle_moved_rows(h["app"], h["handle"], pid, t0, given=False)
+    DB.execute("UPDATE chat_pairs SET person=0 WHERE person=?", (pid,))
     every = [r["account"] for r in DB.execute("SELECT DISTINCT account FROM chat_in").fetchall()]
     for c in convs:
         sent = [r["msg_id"] for r in DB.execute("SELECT msg_id FROM conversation_messages WHERE conversation=? AND "
@@ -4470,21 +4477,21 @@ def contact_person(agent, ref):
 
 def contact_route(agent, person, row_of=q1):
     """(conversation or None, account, chat, recipient) of a message that this agent writes to this person: the chat
-    of their conversation with this agent, while its account is still this agent's; else, on Discord, the person's
-    own handle on an enabled Discord account of this agent, which opens their conversation. WhatsApp only in a chat
-    that the person already uses: a first message there breaks its terms, and the link must stay quiet. On Telegram,
-    as on Discord, the person's own handle on an enabled Telegram account of this agent. None when there is no such
-    way. row_of(sql, args) reads one row: read_row inside a transaction, as a start text is (contacts_start_text),
-    which reads and writes nothing else; q1 elsewhere. Its name is no function's of the hub, so that the commit check
-    of test_write_atomic, which follows calls by name, follows none from here. mail_reaches passes read_row: tools_for
-    reads it for the mail question."""
+    of their conversation with this agent, while its account is still this agent's and the chat is still theirs
+    (person_chat); else, on Discord, the person's own handle on an enabled Discord account of this agent, which opens
+    their conversation. WhatsApp only in a chat that the person already uses: a first message there breaks its terms,
+    and the link must stay quiet. On Telegram, as on Discord, the person's own handle on an enabled Telegram account
+    of this agent. None when there is no such way. row_of(sql, args) reads one row: read_row inside a transaction, as
+    a start text is (contacts_start_text), which reads and writes nothing else; q1 elsewhere. Its name is no
+    function's of the hub, so that the commit check of test_write_atomic, which follows calls by name, follows none
+    from here. mail_reaches passes read_row: tools_for reads it for the mail question."""
     conf = chat_apps()
 
     def serves(aid):
         acc = conf.get(aid)
         return bool(acc and chat_enabled(acc) and acc["agents"] == [agent])
     conv = row_of("SELECT * FROM conversations WHERE person=? AND agent=?", (person["id"], agent))
-    if conv and conv["chat"] and serves(conv["account"]):
+    if conv and conv["chat"] and serves(conv["account"]) and person_chat(person["id"], conv["account"], conv["chat"]):
         return conv, conv["account"], conv["chat"], None
     handle = row_of("SELECT handle FROM person_handles WHERE person=? AND app='discord' ORDER BY added DESC LIMIT 1",
                     (person["id"],))
@@ -5621,21 +5628,25 @@ def reminder_person_rows(convs, t0):
 
 def send_conversation(t, send):
     """(conversation, person) of a reminder while it may still go: the conversation open, the person neither blocked
-    nor without this agent, and its account still this agent's own and on. Else (None, None)."""
+    nor without this agent, its account still this agent's own and on, and its chat still theirs (person_chat). Else
+    (None, None)."""
     conv = read_row("SELECT * FROM conversations WHERE id=?", (send.get("conversation"),))
     person = read_row("SELECT * FROM people WHERE id=?", (conv["person"],)) if conv else None
     acc = conversation_place(conv) if conv else None
     if not conv or conv["agent"] != t["agent"] or conv["state"] != "open" or not conv["chat"] or person is None or \
             person["blocked"] is not None or not person_may(person["id"], t["agent"]) or not acc or \
-            not chat_enabled(acc) or acc["agents"] != [t["agent"]]:
+            not chat_enabled(acc) or acc["agents"] != [t["agent"]] or \
+            not person_chat(person["id"], conv["account"], conv["chat"]):
         return None, None
     return conv, person
 
 
 def reminder_held(t, send):
-    """Why one run of a reminder only skips, or None: the owner paused its conversation, or turned its account off,
-    while the person is there, not blocked and still has the agent, and the account is still the agent's own. Each
-    of those can come back, so the reminder stays; anything else that stops it ends it (send_way). read_row only."""
+    """Why one run of a reminder only skips, or None: the owner paused its conversation or turned its account off, or
+    the chat is no longer known as the person's (person_chat), while the person is there, not blocked and still has the
+    agent, and the account is still the agent's own. Each of those can come back (the person's next message, also from
+    another account of theirs, moves the conversation there), so the reminder stays; anything else that stops it ends
+    it (send_way). read_row only."""
     conv = read_row("SELECT * FROM conversations WHERE id=?", (send.get("conversation"),))
     person = read_row("SELECT * FROM people WHERE id=?", (conv["person"],)) if conv else None
     acc = conversation_place(conv) if conv else None
@@ -5647,6 +5658,8 @@ def reminder_held(t, send):
         return "The owner paused the conversation, so nothing was sent."
     if conv["state"] == "open" and not chat_enabled(acc):
         return "The chat account was off, so nothing was sent."
+    if conv["state"] == "open" and not person_chat(person["id"], conv["account"], conv["chat"]):
+        return "The chat was no longer known as the person's, so nothing was sent."
     return None
 
 

@@ -620,6 +620,16 @@ CREATE TABLE IF NOT EXISTS chat_counts(day TEXT NOT NULL, account TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS chat_places(account TEXT NOT NULL, chat TEXT NOT NULL, kind TEXT NOT NULL, title TEXT,
   username TEXT, status TEXT NOT NULL, can_post INTEGER NOT NULL, added_by TEXT, moved_to TEXT, updated REAL NOT NULL,
   PRIMARY KEY(account, chat));
+-- The two IDs of a WhatsApp account, its number and its hidden one, as the newest message that named one of them with
+-- another one said it (chat_pair_rows): whose a chat under either ID is (person_chat). person: whose that message was,
+-- at: when it came (handle_at). person is 0 once the owner removed them whole, so that a number that they wrote from
+-- is not taken for somebody else's again; then the row stays while a handle there is one of the two
+-- (chat_pair_gone_rows).
+-- number_gone 1: the owner removed the number from somebody since (handle_moved_rows, or settle_handles_gone for an
+-- older hub), so this pair says whose the chat under the hidden ID is, and no more whose the one under the number is,
+-- until a message names both again.
+CREATE TABLE IF NOT EXISTS chat_pairs(number TEXT PRIMARY KEY, hidden TEXT NOT NULL UNIQUE, person INTEGER NOT NULL,
+  at REAL NOT NULL, number_gone INTEGER);
 CREATE TABLE IF NOT EXISTS agent_messages(id INTEGER PRIMARY KEY, sender TEXT NOT NULL, sender_task INTEGER,
   recipient TEXT NOT NULL, text TEXT NOT NULL, in_reply_to INTEGER, created REAL NOT NULL, read_at REAL,
   request_id TEXT NOT NULL, depth INTEGER NOT NULL DEFAULT 0, event_id INTEGER, UNIQUE(sender, request_id));
@@ -631,8 +641,10 @@ CREATE TABLE IF NOT EXISTS agent_messages(id INTEGER PRIMARY KEY, sender TEXT NO
 -- git, because they hold other people's names, handles and words, and every agent reads the checkout.
 -- bound: since when an outside identity was bound to the person, kept when that handle goes (the trigger
 -- person_bound_kept, person_bound): a removal never makes a later bind of theirs a first one (UI-API.md 1.395).
+-- handle_gone: when the owner last removed a WhatsApp account from the person, or something that the hub knew of one
+-- ended (ids_end_rows, person_chat).
 CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, note TEXT,
-  daily INTEGER, blocked REAL, added REAL NOT NULL, bound REAL);
+  daily INTEGER, blocked REAL, added REAL NOT NULL, bound REAL, handle_gone REAL);
 CREATE TABLE IF NOT EXISTS person_handles(app TEXT NOT NULL, handle TEXT NOT NULL, person INTEGER NOT NULL,
   alias TEXT, name TEXT, added REAL NOT NULL, PRIMARY KEY(app, handle));
 CREATE TABLE IF NOT EXISTS person_agents(person INTEGER NOT NULL, agent TEXT NOT NULL, added REAL NOT NULL,

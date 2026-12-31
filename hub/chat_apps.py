@@ -3032,6 +3032,9 @@ def chat_inbound(m):
             return None
         if DB.execute("SELECT 1 FROM chat_in WHERE account=? AND msg_id=?", (account, m["id"])).fetchone():
             return "duplicate"
+        # one ID in a group's message says nothing of whose the chat under it is
+        if acc["app"] == "whatsapp" and (m["sender_alt"] or not m["group"]):
+            chat_pair_rows(t0, m["sender"], m["sender_alt"])
         result, request_id = chat_route(account, acc, m, t0, hit, preview)
         # the person whom it came from (owner API 1.232: person_remove takes their chat ids by this key); the owner's
         # own message is no person's, and nor is a link code that made its sender the owner (chat_route ran first)
@@ -3100,6 +3103,7 @@ def chat_item(r):
 
 
 GONE_HANDLE = "this chat is no longer known as the owner's"     # chat_out.error of a message that so stays in the app
+GONE_PERSON = "this chat is no longer known as this person's"   # and of one for a person, at a chat of theirs before
 
 
 def item_owned(r):
@@ -3120,8 +3124,8 @@ def item_owned(r):
       is the owner's while a handle has that ID as its ID or its alias. A first word that was queued before 10
       November 2026 by rule 1 has no request either: on WhatsApp its chat is checked in the same way, and on
       Discord, where it has no recipient, it is given as before.
-    - Every other item is given as before: an item of a person's conversation, a fixed reply of the hub (one of its
-      own sentences, in answer to the message that asked), and a link or unlink item."""
+    - Every other item is given as before: an item for a person, whose own check is person_chat (chat_batch), a fixed
+      reply of the hub (one of its own sentences, in answer to the message that asked), and a link or unlink item."""
     if r["kind"] == "message" and r["report"] is not None and r["reply_to"] is not None:
         report = read_row("SELECT agent FROM owner_reports WHERE id=? AND pushed=1", (r["report"],))
         if report:
@@ -3141,8 +3145,9 @@ def item_owned(r):
 def chat_give(t0, limit=50, files=False):
     """The queued items for the bridge, oldest first; none while Pause all is on. A message item is sending from now;
     the other kinds are done when given out. A typing item older than its seconds expires instead. An item for the
-    owner at a chat that is not the owner's now is not given (item_owned): a message fails, so that the app shows it
-    as not sent, with the reason, and a signal of a read expires. One batch of `limit` (chat_batch)."""
+    owner at a chat that is not the owner's now (item_owned), or for a person at one that is not theirs now
+    (person_chat), is not given: a message fails, so that the app shows it as not sent, with the reason, and a signal
+    of a read expires. One batch of `limit` (chat_batch)."""
     return chat_batch(t0, limit, files)[0]
 
 
@@ -3163,8 +3168,10 @@ def chat_batch(t0, limit=50, files=False):
             if r["kind"] == "typing" and t0 - r["created"] > (r["seconds"] or 0):
                 DB.execute("UPDATE chat_out SET state='expired', updated=? WHERE id=?", (t0, r["id"]))
                 continue
-            if not item_owned(r):
-                gone = ("failed", GONE_HANDLE) if r["kind"] == "message" else ("expired", None)
+            why = GONE_HANDLE if not item_owned(r) else GONE_PERSON if r["person"] is not None and \
+                not person_chat(r["person"], r["account"], r["chat"], r["recipient"]) else None
+            if why:
+                gone = ("failed", why) if r["kind"] == "message" else ("expired", None)
                 DB.execute("UPDATE chat_out SET state=?, error=?, updated=? WHERE id=?", (*gone, t0, r["id"]))
                 continue
             if r["kind"] == "message" and r["files"] and not chat_files_there(r):     # CHAT-APPS.md 20

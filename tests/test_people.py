@@ -5,6 +5,7 @@ table and its route, the setting contacts.v2, and the one conversion of the old 
 in-process hub with a temporary database and git repository; no bridge, no platform, no model and no live hub."""
 import base64
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -16,6 +17,7 @@ from unittest.mock import patch
 import fleet
 from leftovers import scratch_home
 import hub
+import query_plans
 import test_chat_apps
 import test_ui_api
 
@@ -850,6 +852,1017 @@ class Conversations(People):
         self.assertEqual(self.read(), "No unread messages. Wait for the next signal.")
         self.assertIsNotNone(hub.q1("SELECT read_at FROM conversation_messages WHERE id=1")["read_at"])
         self.assertEqual([i["kind"] for i in self.out()[-2:]], ["typing", "read"])     # the person sees it arrive
+
+    # ---- a chat account that the owner removed from the person (person_chat)
+    HIDDEN, LAST = "111222333@lid", "777888999@lid"     # hidden IDs: one sorts before ANA and SECOND, one after them
+    SECOND = "34600111888@s.whatsapp.net"               # another number of the person
+    KEPT = ("all", "one ID", "one ID, no person")       # what the hub keeps of a message, or an older one kept
+
+    def answers(self, text, **context):
+        """The agent reads what is new and answers the person's newest message with `text`: the refusal, or None."""
+        self.read(**context)
+        mine = hub.q1("SELECT id FROM conversation_messages WHERE who='person' ORDER BY id DESC LIMIT 1")["id"]
+        said, error = self.tool("reply", text=text, in_reply_to=f"CM-{mine}", **context)
+        return said if error else None
+
+    def replies(self, text):
+        """As answers, when somebody else wrote since: the agent answers what Laura wrote last in her conversation."""
+        mine = hub.q1("SELECT MAX(id) n FROM conversation_messages WHERE who='person' AND conversation=?", (self.cid,))
+        said, error = self.tool("reply", text=text, in_reply_to=f"CM-{mine['n']}")
+        return said if error else None
+
+    def writes(self, sender, alt=None, kept="all", text="Hello", account="whatsapp-studio", chat=None):
+        """The person writes under this ID, and the bridge names the other one of a WhatsApp account, or none. kept:
+        what the hub has of the message then. One of before chat_pairs did not keep that it named two IDs, and learned
+        the other ID only for the row of the sender's own one; one of before owner API 1.232 kept no person."""
+        before = hub.q("SELECT alias FROM person_handles WHERE handle=?", (alt,))
+        self.assertEqual(self.inbound(text=text, account=account, sender=sender, sender_alt=alt,
+                                      chat=chat or sender)[0], "stored")
+        if kept != "all":
+            hub.q("DELETE FROM chat_pairs")
+            for row in before:
+                hub.q("UPDATE person_handles SET alias=? WHERE handle=?", (row["alias"], alt))
+        if kept == "one ID, no person":
+            hub.q("UPDATE chat_in SET person=NULL")
+
+    def counted_as(self):
+        """The person whose the newest message is."""
+        return hub.q1("SELECT person FROM chat_in ORDER BY id DESC LIMIT 1")["person"]
+
+    def nothing_known(self):
+        """No WhatsApp account is on anybody's list, and the hub knows nothing of one."""
+        for table in ("person_handles", "chat_pairs"):
+            hub.q(f"DELETE FROM {table}")
+        hub.q("UPDATE people SET handle_gone=NULL")
+
+    def unsent(self):
+        """The text of each message that the hub did not give to the bridge as its chat is no longer the person's."""
+        return [r["text"] for r in hub.q("SELECT text FROM chat_out WHERE kind='message' AND state='failed' AND "
+                                         "error='this chat is no longer known as this person''s' ORDER BY id")]
+
+    def takes(self, handle, app="whatsapp"):
+        """The owner removes this account from the person on the People page."""
+        self.assertEqual(self.handle(self.person["id"], app=app, handle=handle, delete=True)[0], 200)
+
+    def older_takes(self, handle, app="whatsapp"):
+        """As takes, on a hub of before chat_pairs: the row goes, and the line of the log is all that says when."""
+        with patch.object(hub, "handle_moved_rows"), patch.object(hub, "chat_pair_gone_rows"):
+            self.takes(handle, app)
+        hub.q("UPDATE log SET what=REPLACE(what, 'handle from P-', 'handle of P-') WHERE id=(SELECT MAX(id) FROM log "
+              "WHERE agent='owner' AND what LIKE 'removed a % handle %')")       # the words of that hub
+
+    def gives(self, handle, app="whatsapp"):
+        self.assertEqual(self.handle(self.person["id"], app=app, handle=handle)[0], 200)
+
+    def test_nothing_goes_to_a_chat_account_that_the_owner_removed_from_the_person(self):
+        """The owner removes Laura's number on the People page: somebody else has it now, or nothing may go there. No
+        message goes to it from then on: not the one that waited for the bridge, no typing and no read signal, no
+        later reply, of which the tool says that it did not go, and no Send again, also of an item of before owner API
+        1.232, which names no person. The owner sees that each was not sent, and why. Once he gives her the number
+        again, a reply goes there. Bug: the agent's words reach whoever has the number now, and the tool says that it
+        sent them."""
+        self.assertIsNone(self.answers("I asked him."))
+        self.assertEqual(self.texts()[-1], "I asked him.")
+        self.writes(ANA, text="And the invoice?")
+        self.assertIsNone(self.answers("It is 88 euros."))
+        self.writes(ANA, text="Is it paid?")
+        self.read()
+        self.takes(ANA)
+        marc = self.add(name="Marc", handles=[{"app": "whatsapp", "handle": ANA}])["id"]       # it is Marc's now
+        self.assertEqual(self.out(), [])
+        self.assertEqual(self.unsent(), ["It is 88 euros."])
+        self.assertEqual([r["state"] for r in hub.q("SELECT state FROM chat_out WHERE kind<>'message' ORDER BY id DESC "
+                                                    "LIMIT 4")], ["expired"] * 4)      # two reads: typing and read
+        mine = hub.q1("SELECT id FROM conversation_messages WHERE who='person' ORDER BY id DESC LIMIT 1")["id"]
+        text, error = self.tool("reply", text="Yes, it is.", in_reply_to=f"CM-{mine}")
+        self.assertTrue(error, text)
+        self.assertIn("Nothing was sent: the chat of this conversation is no longer known as Laura's", text)
+        self.assertEqual(hub.q("SELECT 1 FROM chat_out WHERE text='Yes, it is.'"), [])
+        item = hub.q1("SELECT id FROM chat_out WHERE text='It is 88 euros.'")["id"]
+        for again in (2, 3):
+            code, data = self.post(f"/ui/outbound/{item}/again")
+            self.assertEqual((code, data["outbound"]["state"]), (200, "queued"), data)
+            self.assertEqual(self.out(), [])
+            self.assertEqual(self.unsent(), ["It is 88 euros."] * again)
+            hub.q("UPDATE chat_out SET person=NULL WHERE id=?", (item,))
+        self.assertEqual(self.handle(marc, delete=True)[0], 200)
+        self.gives(ANA)
+        self.assertFalse(self.tool("reply", text="Yes, it is.", in_reply_to=f"CM-{mine}")[1])
+        self.assertEqual(self.texts()[-1], "Yes, it is.")
+
+    def test_a_reply_goes_to_the_hidden_id_of_a_number_while_the_person_has_the_number(self):
+        """WhatsApp can give a chat under a hidden ID, and only the message says whose number it is. Her number is still
+        hers, so a reply goes to that chat, also when an older hub took her message and did not keep that, or not even
+        its person. It is the chat of her number, so the first line does not go there again. Once the owner removes the
+        number, none goes, and a number that he adds later is another one. Bug: a check of the chat's own ID stops each
+        good reply there; or a removed number stays hers because the hub cannot tell; or she reads the first line
+        twice."""
+        self.out()
+        self.writes(self.LAST, ANA)
+        self.assertIsNone(self.answers("Once."))
+        self.assertEqual(self.texts(), ["Once."])
+        for kept in self.KEPT:
+            with self.subTest(kept):
+                self.writes(self.LAST, ANA, kept)
+                self.assertIsNone(self.answers(f"Hello, {kept}."))
+                self.assertEqual(self.texts()[-1], f"Hello, {kept}.")
+                self.writes(self.LAST, ANA, kept, text="Bye")
+                self.assertIsNone(self.answers(f"Bye, {kept}."))
+                self.assertEqual(hub.q1("SELECT alias FROM person_handles")["alias"],
+                                 self.LAST if kept == "all" else None)
+                self.takes(ANA)
+                self.gives(self.SECOND)
+                self.assertEqual(self.texts(), [])
+                self.assertEqual(self.unsent()[-1:], [f"Bye, {kept}."])
+                self.takes(self.SECOND)
+                self.gives(ANA)
+
+    def test_the_number_of_another_phone_of_theirs_does_not_keep_the_chat_of_a_removed_one(self):
+        """Laura has two phones and writes from one of them, and her chat comes under its number or its hidden ID. The
+        owner removes that number and gives it to Marc: nothing goes to that chat, although her other number was there
+        when she wrote, whatever the hub knows of the two, and also once she writes from the other phone, of which her
+        list has both IDs. Bug: the removed number stays hers because she has another one, and whoever has it now gets
+        her answer."""
+        self.gives(self.SECOND)
+        for sender, alt in ((ANA, None), (ANA, self.HIDDEN), (self.HIDDEN, ANA)):
+            for kept in self.KEPT:
+                for known, on in ((None, False), (None, True), (self.LAST, False)):     # the other hidden ID of hers
+                    with self.subTest(sender=sender, alt=alt, kept=kept, known=known, on=on):
+                        hub.q("UPDATE person_handles SET alias=? WHERE handle=?", (known, self.SECOND))
+                        self.writes(sender, alt, kept)
+                        said = f"To {sender}, {alt}, {kept}, {known}, {on}."
+                        self.assertIsNone(self.answers(said))
+                        self.takes(ANA)
+                        marc = self.add(name="Marc", handles=[{"app": "whatsapp", "handle": ANA}])["id"]
+                        if on:
+                            self.gives(self.LAST)
+                            self.writes(self.LAST)
+                        self.assertNotIn(said, self.texts())
+                        self.assertEqual(self.unsent()[-1:], [said])
+                        if on:
+                            self.takes(self.LAST)
+                        self.assertEqual(self.handle(marc, delete=True)[0], 200)
+                        self.gives(ANA)
+
+    def test_a_reply_goes_while_they_have_one_of_the_two_ids_of_the_phone(self):
+        """WhatsApp gives one phone two IDs, its number and a hidden one. While a reply waits, the owner tidies Laura's
+        list up: he removes the hidden ID that he cannot read, and her number is there, or he adds it before or after;
+        or he puts the hidden ID in place of the number; or her phone got another number, and he removes the old one or
+        puts the new one, or the hidden ID that the hub knows it by, in its place. She still has the phone, so the reply
+        goes to its chat, whichever ID the list names first. Bug: a second row of one phone, or the row that her
+        messages came under, once it is gone, stops her replies until she writes."""
+        for hidden in (self.HIDDEN, self.LAST):
+            for n, (listed, messages, acts) in enumerate((
+                    ((ANA, hidden), [(hidden, ANA)], [(self.takes, hidden)]),
+                    ((hidden,), [(hidden, ANA)], [(self.gives, ANA), (self.takes, hidden)]),
+                    ((hidden,), [(hidden, ANA)], [(self.takes, hidden), (self.gives, ANA)]),
+                    ((ANA,), [(hidden, ANA)], [(self.gives, hidden), (self.takes, ANA)]),
+                    ((ANA,), [(hidden, ANA)], [(self.gives, hidden), (self.takes, hidden)]),
+                    ((ANA, self.SECOND), [(hidden, ANA), (hidden, self.SECOND)], [(self.takes, ANA)]),
+                    # her messages from the new number come under the old one, whose hidden ID the hub learned
+                    ((ANA,), [(ANA, hidden), (hidden, self.SECOND)], [(self.gives, self.SECOND), (self.takes, ANA)]),
+                    ((ANA,), [(ANA, hidden), (self.SECOND, hidden)], [(self.takes, ANA), (self.gives, self.SECOND)]),
+                    ((ANA,), [(ANA, hidden), (self.SECOND, hidden)], [(self.gives, hidden), (self.takes, ANA)]),
+                    # the hub learned the hidden ID from her message, and kept less of the next one (an older hub)
+                    ((ANA, hidden), [(ANA, hidden), (hidden, ANA, "one ID")], [(self.takes, hidden)]),
+                    ((hidden,), [(ANA, hidden)], []),       # she writes from a number that the list does not have ...
+                    ((ANA,), [(hidden, ANA), (self.SECOND, hidden)], []),       # ... and from her new one,
+                    ((ANA,), [(hidden, ANA), (self.SECOND, hidden)], [(self.writes, hidden)]))):    # ... once more
+                with self.subTest(hidden=hidden, listed=listed, messages=messages):
+                    self.nothing_known()
+                    for one in listed:
+                        self.gives(one)
+                    for message in messages:
+                        self.writes(*message)
+                    said = f"Reply {n} to {hidden}."
+                    self.assertIsNone(self.answers(said))
+                    for act, one in acts:
+                        act(one)
+                    self.assertEqual(self.texts()[-1:], [said])
+
+    def test_what_the_owner_says_of_an_id_comes_before_what_the_hub_learned(self):
+        """The hub learns the other ID of a WhatsApp account from its messages. Laura's list has both IDs of her phone,
+        and the owner removes the number, which he added before she wrote or after: the chat under the number is not
+        hers any more until she writes there again, and who else writes from it is not taken for her. And a hidden ID
+        that he gives to Marc is Marc's, with its chat, though the hub learned it as the other ID of her number; or it
+        is of Marc's phone now, by his number and his messages. Bug: an ID that the owner took from her, or gave to
+        somebody else, stays hers by what the hub learned, and the words of one person go to the other, or to nobody."""
+        self.gives(self.HIDDEN)
+        for first in (False, True):
+            if not first:
+                self.takes(ANA)
+            self.writes(self.HIDDEN, ANA)
+            self.writes(ANA, self.HIDDEN)
+            self.assertIsNone(self.answers(f"To your number, {first}."))
+            if not first:
+                self.gives(ANA)
+            self.takes(ANA)
+            self.assertEqual([i for i in self.out() if i["chat"] == ANA], [])
+            self.assertEqual(self.unsent()[-1:], [f"To your number, {first}."])
+            self.assertEqual(self.wrote(text="Who is this?", sender="444555666@lid", sender_alt=ANA), "ignored")
+            self.assertEqual(hub.q("SELECT * FROM chat_pairs"), [])         # no ID of a stranger is kept
+            self.writes(ANA, self.HIDDEN)
+            self.assertIsNone(self.answers("To your number again."))
+            self.assertEqual(self.texts()[-1:], ["To your number again."])
+            self.gives(ANA)
+        self.takes(self.HIDDEN)
+        self.writes(ANA, self.LAST)
+        self.writes(self.LAST, ANA)
+        self.assertIsNone(self.answers("To the hidden ID."))
+        marc = self.add(name="Marc", handles=[{"app": "whatsapp", "handle": self.LAST}])["id"]
+        self.assertNotIn("To the hidden ID.", self.texts())
+        self.assertEqual(self.unsent()[-1:], ["To the hidden ID."])
+        self.writes(self.LAST, text="Marc here")
+        self.assertEqual(self.counted_as(), marc)
+        self.assertEqual(self.handle(marc, handle=self.LAST, delete=True)[0], 200)
+        self.assertEqual(self.handle(marc, handle=self.SECOND)[0], 200)
+        self.writes(self.LAST, self.SECOND, text="This is my number")
+        self.assertIsNone(self.answers("To Marc.", context=("test-generation", "conversation", str(hub.q1(
+            "SELECT id FROM conversations WHERE person=?", (marc,))["id"]))))
+        self.assertEqual(self.texts()[-1:], ["To Marc."])
+
+    def test_a_phone_with_ids_of_two_people_is_whose_the_owner_said_last(self):
+        """WhatsApp gives one phone two IDs, and the owner's list can have one of them at Laura and one at Marc: her
+        number went to Marc's phone, or the owner gave it to Marc and left the hidden ID, which he cannot read, at
+        Laura. The phone is whose he said last, whichever ID comes first: its messages count as theirs, and their answer
+        goes there, also when he takes the other ID off the other one's list, and what waits for the other one does not
+        go. An ID on his list says it before one that only the hub learned; when the hub learned both, the hidden ID
+        says it, because a number can go to another phone. Bug: the words for Laura go to Marc, or the answer to Marc
+        never goes, because one ID sorts first or the bridge names it first."""
+        laura, marc = self.person["id"], self.add(name="Marc", role="employee")["id"]
+
+        def counts_as(who, sender, alt, then=lambda: None):
+            self.writes(sender, alt)
+            self.assertEqual(self.counted_as(), who)
+            said = f"Answer {hub.q1('SELECT MAX(id) n FROM chat_in')['n']}."
+            self.assertIsNone(self.answers(said, context=("test-generation", "conversation", str(hub.q1(
+                "SELECT id FROM conversations WHERE person=?", (who,))["id"]))))
+            then()
+            self.assertEqual(self.texts()[-1:], [said])
+
+        for hidden in (self.HIDDEN, self.LAST):
+            for sender, alt in ((hidden, ANA), (ANA, hidden)):
+                for first, last in ((laura, marc), (marc, laura)):
+                    for one, other in ((hidden, ANA), (ANA, hidden)):
+                        with self.subTest(sender=sender, alt=alt, first=first, one=one):
+                            self.nothing_known()
+                            self.assertEqual(self.handle(first, handle=one)[0], 200)
+                            self.assertEqual(self.handle(last, handle=other)[0], 200)
+                            counts_as(last, sender, alt, lambda: self.handle(first, handle=one, delete=True))
+                with self.subTest("the owner gives her number to Marc", sender=sender, alt=alt):
+                    self.nothing_known()
+                    self.gives(ANA)
+                    self.gives(hidden)
+                    self.writes(sender, alt)
+                    said = f"Laura, under {sender}, {alt}."
+                    self.assertIsNone(self.answers(said))
+                    self.takes(ANA)
+                    self.assertEqual(self.handle(marc, handle=ANA)[0], 200)
+                    self.assertEqual(self.texts(), [])
+                    self.assertEqual(self.unsent()[-1:], [said])
+                    self.takes(hidden)
+                    self.gives(hidden)          # he says again that the phone is Laura's
+                    counts_as(laura, sender, alt)
+        for first, last in ((laura, marc), (marc, laura)):
+            self.nothing_known()
+            for who in (first, last):
+                self.assertEqual(self.handle(who, handle=self.HIDDEN if who == laura else self.SECOND)[0], 200)
+            self.writes(self.HIDDEN, ANA)               # the hub learns the number at Laura's hidden ID ...
+            self.writes(self.SECOND, self.LAST)         # ... and Marc's hidden ID at his number
+            for sender, alt in ((self.LAST, ANA), (ANA, self.LAST)):
+                with self.subTest("what the hub learned", first=first, sender=sender):
+                    counts_as(marc, sender, alt)
+        self.nothing_known()
+        self.gives(ANA)
+        self.assertEqual(self.handle(marc, handle=self.SECOND)[0], 200)
+        self.writes(self.SECOND, self.LAST)
+        for sender, alt in ((self.LAST, ANA), (ANA, self.LAST)):
+            with self.subTest("what he said before what the hub learned", sender=sender):
+                counts_as(laura, sender, alt)
+
+    def test_a_phone_that_two_people_had_is_the_others_again_when_one_of_them_loses_it(self):
+        """The owner knows Laura by her number and gave Marc the hidden ID of the same phone later, so the phone is
+        Marc's and what waits for Laura there does not go. He takes the hidden ID from Marc, or removes Marc whole: the
+        phone is Laura's again, and the next answer goes to her chat, although Marc wrote last. Bug: a person who is
+        removed takes what the hub knows of the phone of somebody else with them, and her answers stop."""
+        for whole in (False, True):
+            with self.subTest(whole=whole):
+                self.nothing_known()
+                self.gives(ANA)
+                self.writes(self.HIDDEN, ANA)
+                self.read()
+                marc = self.add(name="Marc", handles=[{"app": "whatsapp", "handle": self.HIDDEN}])["id"]
+                self.writes(self.HIDDEN, ANA, text="Marc here")
+                self.assertEqual(self.counted_as(), marc)
+                self.assertIn("no longer known as Laura's", self.replies("Is it you?") or "it went")
+                gone = self.change(marc, delete=True) if whole else self.handle(marc, handle=self.HIDDEN, delete=True)
+                self.assertEqual(gone[0], 200, gone)
+                self.assertIsNone(self.replies(f"It is you, {whole}."))
+                self.assertEqual(self.texts()[-1:], [f"It is you, {whole}."])
+        # Nothing of a removed person stays: not when he took the ID off their list first, and what somebody else's list
+        # keeps, because it has the other ID of the phone, goes with that.
+        for sender, alt in ((ANA, self.HIDDEN), (self.HIDDEN, ANA)):
+            for first, eva in ((False, None), (True, None), (False, "her number"), (False, "whole")):
+                with self.subTest("nothing of a removed person stays", sender=sender, first=first, eva=eva):
+                    self.nothing_known()
+                    marc = self.add(name="Marc", handles=[{"app": "whatsapp", "handle": self.HIDDEN}])["id"]
+                    self.writes(sender, alt)
+                    if first:
+                        self.assertEqual(self.handle(marc, handle=self.HIDDEN, delete=True)[0], 200)
+                    if eva:
+                        her = self.add(name="Eva", handles=[{"app": "whatsapp", "handle": ANA}])["id"]
+                    self.assertEqual(self.change(marc, delete=True)[0], 200)
+                    if eva == "her number":
+                        self.assertEqual(self.handle(her, handle=ANA, delete=True)[0], 200)
+                        self.assertEqual(hub.q("SELECT * FROM chat_pairs"), [])
+                    if eva:
+                        self.assertEqual(self.change(her, delete=True)[0], 200)
+                    self.assertEqual(hub.q("SELECT * FROM chat_pairs"), [])
+        # He knew her by the hidden ID, and her old chat is under a number of before. Then he gave Marc the number that
+        # her phone has now, and he removes Marc whole: the hub still knows that her phone left the old number
+        self.nothing_known()
+        self.gives(self.HIDDEN)
+        self.writes(self.SECOND, self.HIDDEN, "one ID")
+        self.read()
+        marc = self.add(name="Marc", handles=[{"app": "whatsapp", "handle": ANA}])["id"]
+        self.writes(ANA, self.HIDDEN, text="Marc here")
+        self.assertEqual(self.counted_as(), marc)
+        self.assertEqual(self.change(marc, delete=True)[0], 200)
+        self.assertIn("no longer known as Laura's", self.replies("Is it you?") or "it went")
+
+    def test_an_id_that_the_owner_gave_to_somebody_else_does_not_fall_back_to_the_person(self):
+        """The hub learned a number, or a hidden ID, as the other ID of Laura's account, and the owner gives it to Marc.
+        It is no longer hers then: no customer action takes the number as hers (action_bind), and what waits for her
+        chat there does not go. Later he removes it from Marc, or Marc whole: it is nobody's, so who writes from it is
+        a stranger, and no answer to Laura goes there until she writes there again. Bug: the hub still knows the ID as
+        Laura's, so a stranger, or Marc, writes as her and reads the answers to her."""
+        for given, hers, new in ((ANA, self.HIDDEN, self.LAST), (self.HIDDEN, ANA, self.SECOND)):
+            for whole in (False, True):
+                with self.subTest(given=given, whole=whole):
+                    self.nothing_known()
+                    self.gives(hers)
+                    self.writes(hers, given)
+                    self.writes(given, hers)
+                    self.assertIsNone(self.answers(f"It waits, {given}, {whole}."))
+                    self.writes(given, hers, text="And tomorrow?")
+                    marc = self.add(name="Marc", handles=[{"app": "whatsapp", "handle": given}] if whole else [])["id"]
+                    if not whole:
+                        self.assertEqual(self.handle(marc, handle=given)[0], 200)
+                    self.assertEqual(tuple(hub.q1("SELECT handle, alias FROM person_handles WHERE person=?",
+                                                  (self.person["id"],))), (hers, None))
+                    self.assertEqual(self.texts(), [])
+                    self.assertEqual(self.unsent()[-1:], [f"It waits, {given}, {whole}."])
+                    gone = self.change(marc, delete=True) if whole else self.handle(marc, handle=given, delete=True)
+                    self.assertEqual(gone[0], 200, gone)
+                    if given == ANA:            # it can be at any phone now; a hidden ID is of her phone again
+                        self.assertIn("no longer known as Laura's", self.answers("Is it you?") or "it went")
+                    self.assertEqual(self.wrote(text="Who is this?", sender=given, sender_alt=new), "ignored")
+                    self.assertIn("no longer known as Laura's", self.answers("Tomorrow too.") or "it went")
+                    self.writes(given, hers, text="Hello?")
+                    self.assertIsNone(self.answers("Yes, tomorrow."))
+                    self.assertEqual(self.texts()[-1:], ["Yes, tomorrow."])
+
+        for old in (True, False):
+            for whole in (False, True):
+                with self.subTest("he gave her number to Marc on an older hub" if old else "no row knew her number",
+                                  whole=whole):
+                    self.nothing_known()
+                    self.gives(self.HIDDEN)
+                    if old:
+                        self.writes(self.HIDDEN, ANA)           # her row learns it
+                    self.writes(ANA, self.HIDDEN, "one ID")
+                    said = f"An old one waits, {old}, {whole}."
+                    self.assertIsNone(self.answers(said))
+                    marc = self.add(name="Marc")["id"]
+                    if old:
+                        hub.q("INSERT INTO person_handles(app,handle,person,added) VALUES('whatsapp',?,?,?)",
+                              (ANA, marc, hub.now()))
+                    else:
+                        self.assertEqual(self.handle(marc, handle=ANA)[0], 200)
+                    gone = self.change(marc, delete=True) if whole else self.handle(marc, handle=ANA, delete=True)
+                    self.assertEqual(gone[0], 200, gone)
+                    self.assertNotIn(said, self.texts())
+                    self.assertEqual(self.wrote(text="Who is this?", sender=ANA), "ignored")
+
+    def test_a_number_that_comes_with_another_hidden_id_has_left_the_account_of_a_row(self):
+        """The hidden ID stays with its WhatsApp account, and a number can go to another account. The owner knows Laura
+        by her number, and the hub learned her hidden ID; he knows Marc by his hidden ID, or by a number of which the
+        hub learned it, and added him first. Her number goes to Marc's phone: what he writes from it is his. Or the
+        owner knows Laura by her hidden ID only, and the hub learned her number: a stranger who has it now is not
+        her. While no other row knows the sender, the number that he said is hers, also with a new hidden ID. Bug:
+        Marc, or a stranger, writes as Laura and reads the answers to her, though the message shows another account."""
+        laura, marc = self.person["id"], self.add(name="Marc", role="employee")["id"]
+        for his, added in ((self.HIDDEN, False), (self.LAST, False), (self.SECOND, False), (self.LAST, True)):
+            for sender in (ANA, "hidden"):
+                hidden = self.LAST if his == self.SECOND else his
+                hers = self.HIDDEN if hidden == self.LAST else self.LAST
+                form = (ANA, hidden) if sender == ANA else (hidden, ANA)
+                with self.subTest(his=his, sender=sender, added=added):
+                    self.nothing_known()
+                    self.assertEqual(self.handle(marc, handle=his)[0], 200)
+                    self.gives(ANA)
+                    self.writes(self.SECOND, hidden)        # the hub learns his other ID ...
+                    self.writes(ANA, hers)                  # ... and hers
+                    if added:
+                        self.gives(hers)                    # the owner adds it too
+                    self.writes(*form)
+                    self.assertEqual(self.counted_as(), marc)
+        self.nothing_known()
+        self.gives(self.HIDDEN)
+        self.writes(self.HIDDEN, ANA)
+        for form in ((ANA, self.LAST), (self.LAST, ANA)):
+            self.assertEqual(self.wrote(text="Who is this?", sender=form[0], sender_alt=form[1]), "ignored")
+            self.assertEqual(hub.q("SELECT * FROM chat_pairs"), [])        # no ID of a stranger is kept
+        self.takes(self.HIDDEN)
+        self.gives(ANA)
+        for hidden in (self.HIDDEN, self.LAST):
+            for form in ((ANA, hidden), (hidden, ANA)):
+                self.writes(*form)
+                self.assertEqual(self.counted_as(), laura)
+
+    def test_a_number_that_somebody_else_writes_from_is_not_theirs_until_they_write_from_it_again(self):
+        """The owner knows Laura and Marc by the hidden IDs of their accounts, and Laura wrote from a number. The number
+        goes to another phone, and a message says so: it names the number with another hidden ID, from Marc or from a
+        stranger, to this agent, to another one or to a group, under either ID. What waits for Laura at the number
+        does not go, and nor does the next answer to her, also when her messages are of before the update, or once the
+        owner removed Marc; until she writes from it again. So it is with the chat of her hidden ID, when he knows her
+        by her number and that account has a number of Marc's now, or one that nobody knows and the hub had not
+        learned the account as hers. A message that names one ID says nothing of the phone, and an account that the
+        hub learned as hers can have a new number. Bug: whoever has her number or her account now reads the answers
+        to her."""
+        hub.TEAM["agents"]["editor"] = dict(hub.TEAM["agents"]["studio"])
+        hub.TEAM["chat_apps"]["whatsapp-editor"] = dict(test_chat_apps.WHATSAPP_STUDIO, agents=["editor"])
+        stranger, marcs, new = "444555666@lid", "34600111777@s.whatsapp.net", "34600111555@s.whatsapp.net"
+        number, hidden = (ANA, self.HIDDEN), (self.HIDDEN, self.SECOND)     # how she writes; the owner knows the second
+        for n, (hers, kept, account, named, removed, stays) in enumerate((
+                (number, "all", "studio", (ANA, self.LAST), False, False),              # Marc
+                (number, "all", "studio", (self.LAST, ANA), False, False),
+                (number, "one ID", "studio", (ANA, self.LAST), False, False),
+                (number, "all", "studio", (ANA, self.LAST), True, False),               # ... and the owner removes him
+                (number, "one ID", "studio", (self.LAST, ANA), True, False),
+                (number, "all", "studio", (ANA, stranger), False, False),
+                (number, "all", "studio", (stranger, ANA), False, False),
+                (number, "all", "editor", (ANA, stranger), False, False),               # to another agent
+                (number, "all", "group", (ANA, stranger), False, False),
+                (number, "all", "group", (self.LAST, ANA), False, False),
+                (number, "all", "group", (ANA, None), False, True),
+                (number, "one ID", "studio", (ANA, stranger), False, False),
+                (number, "one ID, no person", "editor", (stranger, ANA), False, False),
+                (number, "all", "studio", (ANA, None), False, True),
+                (number, "one ID", "studio", (ANA, None), False, True),
+                (hidden, "all", "studio", (self.HIDDEN, marcs), False, False),
+                (hidden, "all", "studio", (self.HIDDEN, marcs), True, False),
+                (hidden, "all", "editor", (marcs, self.HIDDEN), False, False),
+                (hidden, "one ID", "studio", (self.HIDDEN, marcs), False, False),
+                (hidden, "one ID", "studio", (self.HIDDEN, new), False, False),
+                (hidden, "all", "studio", (self.HIDDEN, new), False, True))):
+            with self.subTest(hers=hers, kept=kept, account=account, named=named, removed=removed):
+                self.nothing_known()
+                self.gives(hers[1])
+                marc = self.add(name="Marc", handles=[{"app": "whatsapp", "handle": h}
+                                                      for h in (self.LAST, marcs)])["id"]
+                self.writes(*hers, kept)
+                self.assertIsNone(self.answers(f"It waits, {n}."))
+                self.writes(*hers, kept, text="And tomorrow?")
+                self.read()
+                self.inbound(text="Hello?", account=f"whatsapp-{'studio' if account == 'group' else account}",
+                             sender=named[0], sender_alt=named[1], group=account == "group",
+                             chat="120363000@g.us" if account == "group" else named[0])
+                if removed:
+                    self.assertEqual(self.change(marc, delete=True)[0], 200)
+                if stays:
+                    self.assertEqual(self.texts()[-1:], [f"It waits, {n}."])
+                else:
+                    self.assertNotIn(f"It waits, {n}.", self.texts())
+                    self.assertEqual(self.unsent()[-1:], [f"It waits, {n}."])
+                    self.assertIn("no longer known as Laura's", self.replies(f"Yes, {n}.") or "it went")
+                    self.writes(*hers, text="Hello?")
+                self.read()
+                self.assertIsNone(self.replies(f"Yes, {n}."))
+                self.assertEqual(self.texts()[-1:], [f"Yes, {n}."])
+                if not removed:
+                    self.assertEqual(self.change(marc, delete=True)[0], 200)
+        # Her old chat is under the hidden ID of her number, and the hub did not keep that. Marc's account has her
+        # number now, as his message says, and then a new one. That says nothing for her old chat
+        self.nothing_known()
+        self.gives(ANA)
+        self.add(name="Marc", handles=[{"app": "whatsapp", "handle": self.LAST}])
+        self.writes(self.HIDDEN, ANA, "one ID")
+        self.assertIsNone(self.answers("It is hers by her number."))
+        self.assertEqual(self.texts()[-1:], ["It is hers by her number."])
+        self.writes(self.HIDDEN, ANA, "one ID", text="And the invoice?")
+        self.read()
+        for number in (ANA, self.SECOND):
+            self.writes(number, self.LAST)
+            self.assertIn("no longer known as Laura's", self.replies(f"Is it {number}?") or "it went")
+
+    def test_a_number_that_a_removed_person_wrote_from_is_not_somebody_elses_again_at_once(self):
+        """The owner knows Laura by her number, and the hub learned her hidden ID. The number goes to Marc's phone, and
+        he writes from it. From then on no answer to her goes there, also when an old message of hers comes in once
+        more, or one that names the number alone and so counts as hers. The owner removes Marc, whole or his own
+        number alone: the phone is still his, so what waits for Laura does not go, and what he writes is a stranger's,
+        not hers. Once she writes from the number again, also with a new account, the answer goes. Bug: the removal
+        takes away what the hub knew of the phone, so Marc writes as Laura and reads the answers to her."""
+        for whole in (False, True):
+            for sender, alt in ((ANA, self.LAST), (self.LAST, ANA)):
+                for hers in (self.HIDDEN, "444555666@lid"):
+                    with self.subTest(whole=whole, sender=sender, hers=hers):
+                        self.nothing_known()
+                        self.gives(ANA)
+                        marc = self.add(name="Marc", handles=[{"app": "whatsapp", "handle": self.SECOND}])["id"]
+                        self.writes(self.SECOND, self.LAST)     # the hub learns his hidden ID ...
+                        old = self.inbound(text="Hello", account="whatsapp-studio", sender=ANA, chat=ANA,
+                                           sender_alt=self.HIDDEN)[1]       # ... and hers
+                        self.assertIsNone(self.answers("It waits."))
+                        self.writes(sender, alt)
+                        self.assertEqual(self.counted_as(), marc)
+                        self.assertEqual(self.bridge("/bridge/inbound", old)[1]["result"], "duplicate")
+                        self.assertNotIn("It waits.", self.texts())
+                        self.assertEqual(self.unsent()[-1:], ["It waits."])
+                        self.writes(ANA, text="One ID")
+                        self.assertEqual(self.counted_as(), self.person["id"])
+                        self.assertIn("no longer known as Laura's", self.answers("Is it you?") or "it went")
+                        gone = self.change(marc, delete=True) if whole else \
+                            self.handle(marc, handle=self.SECOND, delete=True)
+                        self.assertEqual(gone[0], 200, gone)
+                        self.assertIn("no longer known as Laura's", self.replies("Is it you now?") or "it went")
+                        self.assertEqual(self.wrote(text="Marc here", sender=sender, sender_alt=alt), "ignored")
+                        self.assertEqual([tuple(r) for r in hub.q("SELECT number, hidden, person FROM chat_pairs")],
+                                         [(ANA, self.LAST, 0 if whole else marc)])
+                        self.writes(ANA, hers, text="Laura here")
+                        self.assertEqual(self.counted_as(), self.person["id"])
+                        self.assertIsNone(self.answers("It is you."))
+                        self.assertEqual(self.texts()[-1:], ["It is you."])
+                        if not whole:
+                            self.assertEqual(self.change(marc, delete=True)[0], 200)
+                            self.writes(ANA, hers, text="And the invoice?")
+
+    def test_a_number_that_the_owner_takes_off_somebodys_list_stays_at_the_account_of_the_person(self):
+        """A number on Marc's list is at Laura's phone, as her message says, and the hub knows her account by another
+        number of hers. The owner takes the number off Marc's list, or removes Marc whole: that says nothing of Laura's
+        account, so what waits for her at the number goes, and so does the next answer. Bug: she gets no answer until a
+        message names both IDs of her phone again."""
+        for whole in (False, True):
+            for sender, alt in ((ANA, self.HIDDEN), (self.HIDDEN, ANA)):
+                with self.subTest(whole=whole, sender=sender):
+                    self.nothing_known()
+                    marc = self.add(name="Marc", handles=[{"app": "whatsapp", "handle": ANA}])["id"]
+                    self.writes(ANA, self.LAST)
+                    self.gives(self.SECOND)
+                    self.writes(self.SECOND, self.HIDDEN)
+                    self.writes(sender, alt, text="This is my number now")
+                    self.assertEqual(self.counted_as(), self.person["id"])
+                    self.assertIsNone(self.answers("Saved."))
+                    self.writes(sender, alt, text="And the invoice?")
+                    gone = self.change(marc, delete=True) if whole else self.handle(marc, handle=ANA, delete=True)
+                    self.assertEqual(gone[0], 200, gone)
+                    self.assertEqual(self.texts()[-1:], ["Saved."])
+                    self.assertIsNone(self.answers("It is paid."))
+                    self.assertEqual(self.texts()[-1:], ["It is paid."])
+                    if not whole:
+                        self.assertEqual(self.change(marc, delete=True)[0], 200)
+
+    def test_a_phone_stays_its_persons_when_the_hub_forgets_which_account_a_number_had(self):
+        """The owner has Marc by the hidden ID of his phone, and Laura, whom he added after him, by her number. The
+        number goes to Marc's phone. His messages count as his, because the hub knows her account by another hidden ID,
+        and it forgets that one when the owner gives it to Nora, or when it comes with a number of hers. That says
+        nothing of Marc's phone: what waits for him goes, and his messages stay his, until the owner says the number
+        again. Bug: they count as Laura's from then on, and the answers to her go to his phone."""
+        laura = self.person["id"]
+        marc, nora = (self.add(name=one, role="employee")["id"] for one in ("Marc", "Nora"))
+
+        def answers(who, said):
+            self.assertIsNone(self.answers(said, context=("test-generation", "conversation", str(hub.q1(
+                "SELECT id FROM conversations WHERE person=?", (who,))["id"]))))
+
+        for his, hers in ((self.HIDDEN, self.LAST), (self.LAST, self.HIDDEN)):
+            for named in ((ANA, his), (his, ANA)):
+                for given in (True, False):
+                    for first, last in (((marc, his), (laura, ANA)), ((laura, ANA), (marc, his))):
+                        with self.subTest(his=his, named=named, given=given, last=last):
+                            self.nothing_known()
+                            for pid, one in (first, last, *(() if given else ((nora, self.SECOND),))):
+                                self.assertEqual(self.handle(pid, handle=one)[0], 200)
+                            self.writes(ANA, hers)
+                            self.assertEqual(self.counted_as(), laura)
+                            if last[0] == laura:        # else her message is the last one that named her number
+                                self.writes(*named)
+                                self.assertEqual(self.counted_as(), marc)
+                                answers(marc, "It waits.")
+                            if given:
+                                self.assertEqual(self.handle(nora, handle=hers)[0], 200)
+                            else:
+                                self.writes(self.SECOND, hers)
+                                self.assertEqual(self.counted_as(), nora)
+                            if last[0] == laura:
+                                self.assertIn("It waits.", self.texts())
+                            self.writes(*named)
+                            self.assertEqual(self.counted_as(), marc)
+                            answers(marc, "To his phone.")
+                            self.assertEqual(self.texts()[-1:], ["To his phone."])
+                            self.takes(ANA)
+                            self.gives(ANA)             # the owner says that the number is Laura's now
+                            self.writes(*named)
+                            self.assertEqual(self.counted_as(), laura)
+                            answers(laura, "To hers.")
+                            self.assertEqual(self.texts()[-1:], ["To hers."])
+        # his phone with another number says nothing of this one, of which the owner said last that it is Laura's
+        self.nothing_known()
+        for pid, one in ((marc, self.HIDDEN), (laura, ANA)):
+            self.assertEqual(self.handle(pid, handle=one)[0], 200)
+        for number, who in ((self.SECOND, marc), (ANA, laura)):
+            self.writes(number, self.HIDDEN)
+            self.assertEqual(self.counted_as(), who)
+
+    def test_each_message_of_a_phone_that_two_have_on_their_list_gets_its_answer(self):
+        """The two IDs of one phone are on two lists: the owner added one person twice, each time from a message that
+        named one ID, or he gave Laura's number to Marc and left the hidden ID, which he cannot read, at her. Each
+        message counts as one of the two, whichever IDs it names, and the answer to them goes to its chat. A message in
+        a group, which has no answer, changes nothing. Bug: the answer to a message that names one ID is refused,
+        because the last one that named both was the other one's."""
+        laura, marc = self.person["id"], self.add(name="Marc", role="employee")["id"]
+
+        def gets_an_answer(*form):
+            self.writes(*form)
+            who, said = self.counted_as(), f"Answer {hub.q1('SELECT MAX(id) n FROM chat_in')['n']}."
+            self.assertIsNone(self.answers(said, context=("test-generation", "conversation", str(hub.q1(
+                "SELECT id FROM conversations WHERE person=?", (who,))["id"]))), (form, who))
+            return who, said
+
+        number, hidden, both, turned = (ANA,), (self.HIDDEN,), (ANA, self.HIDDEN), (self.HIDDEN, ANA)
+        for moved, first, last, one, other in (
+                (False, laura, marc, self.HIDDEN, ANA), (False, laura, marc, ANA, self.HIDDEN),
+                (False, marc, laura, self.HIDDEN, ANA), (True, laura, marc, self.HIDDEN, ANA)):
+            self.nothing_known()
+            if moved:
+                self.gives(ANA)
+            self.assertEqual(self.handle(first, handle=one)[0], 200)
+            if moved:
+                self.writes(*both)
+                self.takes(ANA)
+            self.assertEqual(self.handle(last, handle=other)[0], 200)
+            hub.q("INSERT INTO chat_pairs(number, hidden, person, at) VALUES(?,?,?,0)",
+                  (self.SECOND, "444555666@lid", last))
+            for form in (hidden, number, both, number, turned, hidden, turned, number, both, hidden):
+                with self.subTest(moved=moved, first=first, one=one, form=form):
+                    who, said = gets_an_answer(*form)
+                    self.assertEqual(who, last if len(form) > 1 or form == (other,) else first)
+                    self.assertEqual(self.texts()[-1:], [said])
+            for form in (both, turned):
+                with self.subTest("a message in a group", moved=moved, first=first, one=one, form=form):
+                    said = gets_an_answer(*form)[1]
+                    self.assertEqual(self.inbound(text="Hi all", account="whatsapp-studio", sender=one,
+                                                  chat="120363000@g.us", group=True)[0], "ignored")
+                    self.assertEqual(self.texts()[-1:], [said])
+            # and what the hub knows of another phone stays
+            self.assertEqual(len(hub.q("SELECT 1 FROM chat_pairs WHERE number=?", (self.SECOND,))), 1)
+        # Marc's number, from which Laura wrote too, is at an account now that the hub does not know: the owner said
+        # that the number is Marc's, and her message says nothing of this account
+        self.nothing_known()
+        for pid, one in ((laura, self.HIDDEN), (marc, ANA)):
+            self.assertEqual(self.handle(pid, handle=one)[0], 200)
+        for form, pid in (((ANA, self.LAST), marc), (both, laura), (("444555666@lid", ANA), marc)):
+            who, said = gets_an_answer(*form)
+            self.assertEqual(who, pid, form)
+            self.assertEqual(self.texts()[-1:], [said])
+
+    def test_the_older_number_of_their_account_is_not_theirs_any_more(self):
+        """The owner knows Laura by the hidden ID of her account, and she wrote from a number. Then her account has a
+        new number, and a message of hers says so, under either ID. What waits for her at the old number does not go:
+        somebody else can have it soon, and who writes from it with no second ID is a stranger. The next answer goes to
+        her new chat, a message from the new number alone is hers, and once she writes from the old number again, that
+        chat is hers. So it is when the new number is on Marc's list and the message counts as his: the phone is the
+        same. Bug: the hub keeps the first number that it learned."""
+        self.takes(ANA)
+        self.gives(self.HIDDEN)
+        marc = self.add(name="Marc", role="employee")["id"]
+        for n, (kept, named, his) in enumerate((
+                ("one ID", (self.SECOND, self.HIDDEN), False), ("one ID", (self.HIDDEN, self.SECOND), False),
+                ("all", (self.SECOND, self.HIDDEN), False), ("all", (self.HIDDEN, self.SECOND), False),
+                ("one ID", (self.SECOND, self.HIDDEN), True), ("all", (self.HIDDEN, self.SECOND), True))):
+            with self.subTest(kept=kept, named=named, his=his):
+                hub.q("UPDATE person_handles SET alias=NULL")
+                hub.q("DELETE FROM chat_pairs")
+                self.writes(ANA, self.HIDDEN, kept)
+                self.assertIsNone(self.answers(f"It waits, {n}."))
+                if his:
+                    self.assertEqual(self.handle(marc, handle=self.SECOND)[0], 200)
+                self.writes(*named, text="This is my new number")
+                self.assertNotIn(f"It waits, {n}.", self.texts())
+                self.assertEqual(self.unsent()[-1:], [f"It waits, {n}."])
+                self.assertEqual(self.wrote(text="Who is this?", sender=ANA), "ignored")
+                self.writes(self.SECOND)
+                self.assertEqual(self.counted_as(), marc if his else self.person["id"])
+                if not his:
+                    self.writes(*named)
+                    self.assertIsNone(self.answers(f"Saved, {n}."))
+                    item = [i for i in self.out() if i["kind"] == "message"][-1]
+                    self.assertEqual((item["text"], item["chat"]), (f"Saved, {n}.", named[0]))
+                self.writes(ANA, self.HIDDEN)
+                self.assertIsNone(self.answers(f"Yes, {n}."))
+                self.assertEqual(self.texts()[-1:], [f"Yes, {n}."])
+                if his:
+                    self.assertEqual(self.handle(marc, handle=self.SECOND, delete=True)[0], 200)
+        # Her account has a third number now, as her message to another agent says. The owner knows her by the first
+        # one, and by the hidden ID of another phone of hers, whose number the hub does not know.
+        hub.TEAM["agents"]["editor"] = dict(hub.TEAM["agents"]["studio"])
+        hub.TEAM["chat_apps"]["whatsapp-editor"] = dict(test_chat_apps.WHATSAPP_STUDIO, agents=["editor"])
+        self.nothing_known()
+        for one in (ANA, self.LAST):
+            self.gives(one)
+        for number in (ANA, self.SECOND, self.SECOND):
+            self.writes(number, self.HIDDEN)
+        self.assertIsNone(self.answers("To her second number."))
+        self.wrote(account="whatsapp-editor", sender="34600111777@s.whatsapp.net", sender_alt=self.HIDDEN)
+        self.assertNotIn("To her second number.", self.texts())
+        self.assertEqual(self.unsent()[-1:], ["To her second number."])
+        # She has two phones, and the hub knew the account of the first one with another hidden ID before. She wrote
+        # under the hidden ID that it has now; her next message, to another agent, names the number with a third one.
+        self.nothing_known()
+        for one in (ANA, self.SECOND):
+            self.gives(one)
+        for named in ((ANA, self.LAST), (self.HIDDEN, ANA)):
+            self.writes(*named)
+        self.assertIsNone(self.answers("To her hidden ID."))
+        self.wrote(account="whatsapp-editor", sender=ANA, sender_alt="444555666@lid")
+        self.assertNotIn("To her hidden ID.", self.texts())
+        self.assertEqual(self.unsent()[-1:], ["To her hidden ID."])
+
+    def test_a_removal_of_which_the_hub_kept_no_time_leaves_only_what_can_be_theirs(self):
+        """An older hub removed one of Laura's two WhatsApp accounts, and not even its log says so: a stop came before
+        the line (the next test has the line). Her old message names one ID. The hub takes its chat for hers only while
+        that ID can be the other one of an account that she has, and not Marc: of the other form, there before the
+        message, and with no other ID that the hub knows. An ID that the owner gives to Marc is his, and when the hub
+        had learned it as hers, that says nothing for her old chats. A message that says both its IDs needs no such
+        guess. Bug: another number keeps the chat of an account that is gone or is Marc's now, or she loses each chat of
+        before the update."""
+        marc, his = self.add(name="Marc")["id"], "34600111666@s.whatsapp.net"
+        for listed, sender, kept, known, gone, marcs, hers in (
+                ((ANA, self.SECOND), self.HIDDEN, "one ID", None, None, his, True),     # Marc's was never hers
+                ((ANA, self.SECOND), self.HIDDEN, "one ID", self.LAST, ANA, None, False),   # SECOND has another one
+                ((ANA, self.SECOND), self.HIDDEN, "one ID", self.LAST, ANA, self.LAST, False),      # ... Marc gets it
+                ((ANA, self.SECOND), self.HIDDEN, "one ID, no person", None, ANA, self.HIDDEN, False),
+                ((ANA,), self.HIDDEN, "one ID", None, ANA, None, False),                # SECOND came after the message
+                ((ANA, self.SECOND), ANA, "one ID", None, ANA, None, False),            # a number is not another number
+                ((ANA, JORDI), self.HIDDEN, "one ID", None, ANA, None, False),         # ... nor is a Discord account
+                ((self.HIDDEN, self.SECOND), self.HIDDEN, "all", None, self.HIDDEN, None, False)):
+            with self.subTest(listed=listed, sender=sender, known=known, marcs=marcs):
+                self.nothing_known()
+                self.assertEqual(self.handle(marc, handle="34600111777@s.whatsapp.net")[0], 200)
+                for one in listed:
+                    self.gives(one, "discord" if one == JORDI else "whatsapp")
+                self.writes(sender, ANA if sender == self.HIDDEN else None, kept)
+                said = f"To {sender}, {listed}, {known}, {marcs}."
+                if self.SECOND not in listed:
+                    self.gives(self.SECOND)
+                self.assertIsNone(self.answers(said))        # the agent's answer says nothing of whose it is
+                hub.q("UPDATE person_handles SET alias=? WHERE handle=?", (known, self.SECOND))
+                hub.q("DELETE FROM person_handles WHERE handle=?", (gone,))
+                if marcs:
+                    self.assertEqual(self.handle(marc, handle=marcs)[0], 200)
+                self.assertEqual(self.texts()[-1:], [said] if hers else [])
+        # Marc wrote from her account with his number, and has another account now: hers had a number that is not the
+        # one of her old chat
+        self.nothing_known()
+        self.gives(self.HIDDEN)
+        self.writes(self.SECOND, self.HIDDEN, "one ID")
+        self.assertIsNone(self.answers("To her old number."))
+        self.assertEqual(self.handle(marc, handle=ANA)[0], 200)
+        for hidden in (self.HIDDEN, self.LAST):
+            self.writes(hidden, ANA, text="Marc here")
+            self.assertEqual(self.counted_as(), marc)
+        self.assertEqual(self.texts(), [])
+        # ... and hers is of another hidden ID, as her message to an agent that she does not have says: the hub learns
+        # nothing for her list from such a message
+        self.nothing_known()
+        for one in (ANA, self.SECOND):
+            self.gives(one)
+        self.writes(self.HIDDEN, ANA, "one ID")
+        self.assertIsNone(self.answers("To which phone?"))
+        hub.q("DELETE FROM person_handles WHERE handle=?", (ANA,))
+        hub.TEAM["agents"]["editor"] = dict(hub.TEAM["agents"]["studio"])
+        hub.TEAM["chat_apps"]["whatsapp-editor"] = dict(test_chat_apps.WHATSAPP_STUDIO, agents=["editor"])
+        self.assertEqual(self.wrote(account="whatsapp-editor", sender=self.SECOND, sender_alt=self.LAST), "ignored")
+        self.assertNotIn("To which phone?", self.texts())
+        self.assertEqual(self.unsent()[-1:], ["To which phone?"])
+
+    def test_a_removal_by_an_older_hub_counts_from_its_line_in_the_log(self):
+        """Laura has two numbers, and her old message names only the hidden ID of the first one. The owner removed that
+        number before the update, or while the hub was back on the older release: the hub's start takes the time from
+        the log's line, so nothing goes to that chat, although her other number could be its account. Her chat stays
+        hers when the line is of another account or person, or no line of the owner's, when she wrote after it, and
+        when nothing was removed. Bug: her other number keeps the chat of the phone that is somebody else's now; or
+        each person loses their old chat for a removal that says nothing of it."""
+        pid = self.person["id"]
+        line = f"removed a WhatsApp handle of P-{pid}"
+        for n, (way, hers) in enumerate({
+                "nothing": True, "removed": False, "removed after a rollback": False, "then she wrote": True,
+                "a Discord account": True, "another person": True, "an agent's line": True,
+                "a longer line": True}.items()):
+            with self.subTest(way):
+                self.nothing_known()
+                hub.kv_set(hub.HANDLE_LOG_READ, hub.q1("SELECT MAX(id) n FROM log")["n"])
+                for one, app in ((ANA, "whatsapp"), (self.SECOND, "whatsapp"), (JORDI, "discord")):
+                    self.gives(one, app)
+                self.writes(self.HIDDEN, ANA, "one ID")
+                said = f"It is ready, {n}."
+                self.assertIsNone(self.answers(said))
+                if way == "removed after a rollback":
+                    hub.settle_handles_gone()               # the update, before the older release runs again
+                if way.startswith(("removed", "then")):
+                    self.older_takes(ANA)
+                elif way == "a Discord account":
+                    self.older_takes(JORDI, "discord")
+                elif way != "nothing":
+                    hub.log(*{"another person": ("owner", line + "2"), "an agent's line": ("studio", line),
+                              "a longer line": ("owner", line + " and more")}[way])
+                if way == "then she wrote":
+                    self.writes(self.HIDDEN, self.SECOND, "one ID")
+                hub.settle_handles_gone()
+                self.assertEqual([t for t in self.texts() if t == said], [said] if hers else [])
+                self.assertEqual(self.unsent()[-1:] == [said], not hers)
+        # the owner removed her number, and the older hub still knows it as the second ID of her hidden one, which he
+        # had on her list too: another agent's old chat is under the number
+        for removed in (False, True):
+            with self.subTest(removed=removed):
+                self.nothing_known()
+                for one in (ANA, self.HIDDEN):
+                    self.gives(one)
+                self.writes(ANA, self.HIDDEN, "one ID")
+                said = f"To her number, {removed}."
+                self.assertIsNone(self.answers(said))
+                hub.q("UPDATE person_handles SET alias=? WHERE handle=?", (ANA, self.HIDDEN))
+                if removed:
+                    self.older_takes(ANA)
+                hub.settle_handles_gone()
+                self.assertEqual(self.texts()[-1:], [] if removed else [said])
+        # a later start moves no time back, and each start does it before the hub answers
+        self.takes(self.HIDDEN)
+        gone = hub.q1("SELECT handle_gone FROM people WHERE id=?", (pid,))["handle_gone"]
+        hub.settle_handles_gone()
+        self.assertGreaterEqual(hub.q1("SELECT handle_gone FROM people WHERE id=?", (pid,))["handle_gone"], gone)
+        source = inspect.getsource(hub.main)
+        self.assertLess(source.index("settle_handles_gone()"), source.index("hub_server(host, port, listener)"))
+
+    def test_a_number_that_an_older_hub_removed_is_nobody_s_by_a_pair_of_before(self):
+        """Laura's list has a number and the hidden ID of the same phone, and she wrote with both, so the hub has the
+        pair. Then the older release runs again for a while, and the owner removes the number there: after the update
+        nothing goes to the chat under it, until a message of hers names both IDs again, on either release. Her chat
+        under a number that the hub only learned stays hers when this release removes another number of hers. The same
+        when the message with both counted as Marc's, who had the hidden ID then, and it is hers now: the owner gave it
+        to her, or that release learned it with her new number. Bug: the hidden ID on her list keeps the chat of a
+        number that is somebody else's now; or she loses it for good; or each start takes a good chat from her."""
+        for way, hers in {"removed": False, "then she wrote": True, "another one, by this release": True}.items():
+            with self.subTest(way):
+                self.nothing_known()
+                for one in (self.SECOND if way.startswith("another") else ANA, self.HIDDEN):
+                    self.gives(one)
+                said = f"First, {way}."
+                self.writes(ANA, self.HIDDEN)
+                self.assertIsNone(self.answers(said))
+                hub.settle_handles_gone()               # the update, before the older release runs again
+                if way.startswith("another"):
+                    self.takes(self.SECOND)
+                else:
+                    self.older_takes(ANA)
+                if way == "then she wrote":
+                    with patch.object(hub, "chat_pair_rows"):       # that hub writes no pair
+                        self.writes(ANA, self.HIDDEN)
+                hub.settle_handles_gone()
+                self.assertEqual([t for t in self.texts() if t == said], [said] if hers else [])
+                self.assertEqual(self.unsent()[-1:] == [said], not hers)
+                self.writes(ANA, self.HIDDEN)
+                self.assertIsNone(self.answers(f"Again, {way}."))
+                self.assertEqual(self.texts()[-1:], [f"Again, {way}."])
+        marc = self.add(name="Marc")["id"]
+        for learned in (False, True):
+            with self.subTest(learned=learned):
+                self.nothing_known()
+                self.gives(ANA)
+                self.assertEqual(self.handle(marc, handle=self.HIDDEN)[0], 200)
+                self.writes(ANA, self.HIDDEN)
+                self.assertEqual(self.counted_as(), marc)
+                self.assertEqual(self.handle(marc, handle=self.HIDDEN, delete=True)[0], 200)
+                self.gives(self.SECOND if learned else self.HIDDEN)
+                said = f"To her old number, {learned}."
+                self.writes(ANA)
+                self.assertIsNone(self.answers(said))
+                hub.settle_handles_gone()
+                if learned:
+                    with patch.object(hub, "chat_pair_rows"):
+                        self.writes(self.SECOND, self.HIDDEN)
+                self.older_takes(ANA)
+                hub.settle_handles_gone()
+                self.assertNotIn(said, self.texts())
+                self.assertEqual(self.unsent()[-1:], [said])
+
+    def test_a_start_after_an_older_hub_holds_back_no_reply_to_an_account_that_is_still_hers(self):
+        """The older release ran for a while, the owner removed a WhatsApp account there, and Laura has not written
+        since. After the update the agent's reply still goes to her: when the account was Marc's, also when the hub only
+        learned her number; when it was another one of hers, and the number and the hidden ID of her phone are both on
+        her list; and when it was the old number of a phone whose new number is on her list. It makes no difference that
+        the message with both IDs counted as Marc's, who had the hidden ID then. Bug: a person whose account nobody
+        removed gets no answer until they write again."""
+        marc = self.add(name="Marc")["id"]
+        for way, listed, hers, taken in (
+                ("Marc's", (ANA,), ANA, None), ("Marc's, and hers is learned", (self.HIDDEN,), ANA, None),
+                ("another one of hers", (ANA, self.SECOND, self.HIDDEN), ANA, self.SECOND),
+                ("the old number", (ANA, self.SECOND, self.HIDDEN), self.SECOND, ANA)):
+            for marcs in (False, True) if hers in listed else (False,):
+                with self.subTest(way, marcs=marcs):
+                    self.nothing_known()
+                    for one in listed:
+                        self.assertEqual(self.handle(marc if marcs and one == self.HIDDEN else self.person["id"],
+                                                     handle=one)[0], 200)
+                    if marcs and self.HIDDEN not in listed:
+                        self.assertEqual(self.handle(marc, handle=self.HIDDEN)[0], 200)
+                    if taken == ANA:
+                        self.writes(ANA, self.HIDDEN)
+                    self.writes(hers, self.HIDDEN)
+                    self.assertEqual(self.counted_as(), marc if marcs else self.person["id"])
+                    if marcs:
+                        self.assertEqual(self.handle(marc, handle=self.HIDDEN, delete=True)[0], 200)
+                        if self.HIDDEN in listed:
+                            self.gives(self.HIDDEN)
+                        self.writes(hers)
+                    said = f"Removed: {way}, {marcs}."
+                    self.assertIsNone(self.answers(said))
+                    hub.settle_handles_gone()               # the update, before the older release runs again
+                    if taken:
+                        self.older_takes(taken)
+                    else:
+                        hub.log("owner", f"removed a WhatsApp handle of P-{marc}")
+                    hub.settle_handles_gone()
+                    self.assertEqual(self.texts()[-1:], [said])
+
+    def test_of_two_words_of_one_time_the_one_that_the_owner_added_last_counts(self):
+        """The two IDs of one phone are on the lists of Laura and Marc, with the same time. The one that the owner added
+        last says whose the phone is, whichever of the two it is. Bug: the order of an index says it, so a person's
+        words go to the other one's phone."""
+        marc = self.add(name="Marc")["id"]
+        for last in (marc, self.person["id"]):
+            for number_last in (False, True):
+                with self.subTest(marc=last == marc, number_last=number_last):
+                    self.nothing_known()
+                    first = marc if last != marc else self.person["id"]
+                    ids = (self.HIDDEN, ANA) if number_last else (ANA, self.HIDDEN)
+                    for who, one in zip((first, last), ids):
+                        self.assertEqual(self.handle(who, handle=one)[0], 200)
+                    hub.q("UPDATE person_handles SET added=1000")
+                    self.assertEqual(hub.person_at("whatsapp", ANA, self.HIDDEN)["id"], last)
+
+    def test_an_account_that_the_owner_removed_stops_only_what_goes_there(self):
+        """Laura writes from Discord, where the chat's ID is no handle, and then from WhatsApp, under a hidden ID. The
+        owner removes one of the two accounts: what waits for it does not go, and what waits for the other one does.
+        Her second Discord account does not keep the chat of the first. Of a chat that her conversation left before the
+        hub kept whose a message is, nothing says whose it is: a Discord chat goes as before, and the ID of a WhatsApp
+        chat is an account's, of nobody on the list. Bug: one removed account stops every message to her; or the Discord
+        chat stays hers because its ID says nothing."""
+        def says(at, kept):
+            self.writes(*{"discord": (JORDI, None), "whatsapp": (self.LAST, ANA)}[at], kept, account=f"{at}-studio",
+                        chat={"discord": "dm-7"}.get(at))
+        self.gives("500600701", "discord")
+        self.gives(JORDI, "discord")
+        for app, handle, other in (("discord", JORDI, "whatsapp"), ("whatsapp", ANA, "discord")):
+            for kept in self.KEPT[:2]:
+                with self.subTest(app, kept=kept):
+                    for at in (app, other):
+                        says(at, kept)
+                        self.assertIsNone(self.answers(f"To {at}, {kept}."))
+                    self.takes(handle, app)
+                    self.assertEqual(self.texts()[-1:], [f"To {other}, {kept}."])
+                    self.assertEqual(self.unsent()[-1:], [f"To {app}, {kept}."])
+                    self.gives(handle, app)
+        for left, at, gone, sent in (("discord", "whatsapp", (JORDI, "discord"), ["discord", "whatsapp"]),
+                                     ("whatsapp", "discord", (ANA, "whatsapp"), ["discord"]),
+                                     ("whatsapp", "discord", (JORDI, "discord"), []),
+                                     ("whatsapp", "discord", ("500600701", "discord"), ["whatsapp", "discord"])):
+            if gone[0] == "500600701":           # the hub learned the ID of the chat as the other one of her number
+                hub.q("UPDATE person_handles SET alias=? WHERE handle=?", (self.LAST, ANA))
+            for one in (left, at):
+                says(one, "one ID, no person")
+                self.assertIsNone(self.answers(f"To {one}, {left} left."))
+            self.takes(*gone)
+            self.assertEqual([t for t in self.texts() if "left" in t], [f"To {one}, {left} left." for one in sent])
+            self.gives(*gone)
+
+    def test_a_whatsapp_message_finds_the_pair_of_its_ids_by_an_index(self):
+        """A message of anybody asks for the pair of its IDs. A form that compared each pair with each handle took 300 ms
+        with 3,000 people, and the hub's other work waited."""
+        kept = query_plans.Kept(hub.DB)
+        with patch.object(hub, "DB", kept):
+            for old in ("one ID", "all"):
+                self.writes(self.HIDDEN, ANA, old)
+                self.assertIsNone(self.answers(f"To her, {old}."))
+                self.assertEqual(self.texts()[-1:], [f"To her, {old}."])
+            self.writes(ANA)
+        self.add(name="Marc", handles=[{"app": "whatsapp", "handle": self.HIDDEN}])
+        with patch.object(hub, "DB", kept):
+            self.writes(ANA, self.HIDDEN)       # two people have an ID of this phone
+        asked = {sql: args for sql, args in kept.ran if "chat_pairs" in sql and "WHERE" in sql}
+        self.assertEqual(len(asked), 6, list(asked))
+        for sql, args in asked.items():
+            query_plans.assert_no_scan(self, hub.DB, sql, args, tables=("chat_pairs",))
 
     def test_a_persons_file_opens_in_their_window_and_nowhere_else(self):
         """CHAT-APPS.md 8.1 (the owner, 20 November 2026: "pictures and files sohuld be allowed!"): a person's picture
@@ -2422,6 +3435,7 @@ class Binds(Roles):
         for name in hub.PERSON_BOUND_TRIGGERS:
             hub.q(f"DROP TRIGGER {name}")
         hub.q("ALTER TABLE people DROP COLUMN bound")
+        hub.q("ALTER TABLE people DROP COLUMN handle_gone")     # ... nor the one that a removal writes (person_chat)
         real = hub.sql_step
         with patch.object(hub, "sql_step", lambda sql, problems: problems.append(sql) if "COLUMN bound" in sql
                           else real(sql, problems)):

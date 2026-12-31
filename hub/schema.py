@@ -799,8 +799,9 @@ def migrate(schema_stepped=False):
         # by the part person_links only
         "person_links": {"kind": "TEXT", "ref": "TEXT", "features": "TEXT"},
         # the Door's ruling of 28 November 2026, 1 b: since when an outside identity was bound to the person
-        # (person_bound; the trigger below keeps it when the handle goes)
-        "people": {"bound": "REAL"},
+        # (person_bound; the trigger below keeps it when the handle goes); and when something that the hub knew of a
+        # WhatsApp account of theirs last ended (ids_end_rows)
+        "people": {"bound": "REAL", "handle_gone": "REAL"},
         # R15: a delivered file whose bytes the restored copy did not hold (outputs_not_copied)
         "task_output_files": {"lost": "REAL"},
         # R14: the tag of the row's value under the scan key (vault.scan_tag), with which the search finds it in one

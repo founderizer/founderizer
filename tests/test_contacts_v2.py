@@ -1430,6 +1430,7 @@ class Conversations(Base):
                 "'k1')", (w,))
         hub.ins("INSERT INTO rules(agent,tool,key,input,decision) VALUES('studio','Bash','k1','refund 4242','allow')")
         hub.q("UPDATE person_handles SET alias='77001@lid' WHERE handle=?", (ANA,))       # her other WhatsApp form
+        hub.q("INSERT INTO chat_pairs(number,hidden,person,at) VALUES(?,'77001@lid',?,0)", (ANA, ana))   # named together
         for sender, preview in ((ANA, "Calle Zafiro 7"), ("77001@lid", "Zafiro"), (BEA, "Good day from Bea")):
             hub.ins("INSERT INTO chat_ignored(account,sender,preview,ts) VALUES('whatsapp-studio',?,?,?)",
                     (sender, preview, t0))
@@ -1927,6 +1928,92 @@ class Conversations(Base):
         self.assertEqual(hub.q1("SELECT task FROM conversation_messages WHERE text='The export is ready.'")["task"], tid)
         text, error = self.tool("message_contact", here, person="Nobody", text="Hi", request_id=str(uuid.uuid4()))
         self.assertTrue(error)
+
+    def test_message_contact_goes_only_to_a_chat_account_that_the_person_still_has(self):
+        """The owner removes Pat's number on the People page. A message that the agent writes first finds no chat to Pat
+        then, and it goes to Pat's Discord account once the owner adds that one. A message that waits for the bridge
+        there does not go after he removes it too. Bug: the message goes to whoever has the number now, and the tool
+        says "Sent"; or Pat's other account is never tried."""
+        self.says(PAT, "Hello")
+        self.out()
+        _, here = self.normal_task()
+        self.reads(here, "Pat")
+        self.assertEqual(self.handle(self.pat["id"], handle=PAT, delete=True)[0], 200)
+        text, error = self.tool("message_contact", here, person="Pat", text="It is ready.",
+                                request_id=str(uuid.uuid4()))
+        self.assertTrue(error, text)
+        self.assertIn("There is no chat to Pat", text)
+        self.assertEqual(self.handle(self.pat["id"], app="discord", handle="600700811")[0], 200)
+        self.assertIn("Sent as CM-", self.ok("message_contact", here, person="Pat", text="It is ready.",
+                                             request_id=str(uuid.uuid4())))
+        self.assertEqual([(i["account"], i["recipient"], i["chat"]) for i in self.out() if i["kind"] == "message" and
+                          i["text"] == "It is ready."], [("discord-studio", "600700811", None)])
+        self.ok("message_contact", here, person="Pat", text="It is sold.", request_id=str(uuid.uuid4()))
+        self.assertEqual(self.handle(self.pat["id"], app="discord", handle="600700811", delete=True)[0], 200)
+        self.assertEqual(self.out(), [])
+        self.assertEqual(tuple(hub.q1("SELECT state, error FROM chat_out WHERE text='It is sold.'")),
+                         ("failed", "this chat is no longer known as this person's"))
+
+    def test_a_first_message_names_the_person_and_no_chat_on_discord_alone(self):
+        """An agent writes first to somebody who never wrote. On WhatsApp there is no way to them, so nothing waits for
+        the bridge. On Discord the message names their account and no chat, and it goes; they answer in a chat, and the
+        reply goes there. A message that waits while the owner takes that account from them and gives it to somebody
+        else does not go. Bug: the check of the chat (person_chat) reads the chat that such a message does not have, the
+        bridge gets an error in place of its items at each read, and no message of any chat app goes any more."""
+        kim, sam = self.person("Kim", "peer", KIM, app="discord")["id"], self.add(name="Sam")["id"]
+        _, here = self.normal_task()
+
+        def first(person, text):
+            return self.tool("message_contact", here, person=person, text=text, request_id=str(uuid.uuid4()))
+
+        def given():
+            return [(i["recipient"], i["chat"], i["text"]) for i in self.out() if i["kind"] == "message"]
+        self.assertIn("There is no chat to Pat", first("Pat", "It is ready.")[0])
+        self.assertEqual(hub.q1("SELECT COUNT(*) n FROM chat_out")["n"], 0)
+        self.assertFalse(first("Kim", "It is ready.")[1])
+        self.assertEqual(given()[-1:], [(KIM, None, "It is ready.")])
+        self.assertEqual(self.inbound(text="Thanks.", account="discord-studio", sender=KIM, chat="dm-9")[0], "stored")
+        said = hub.q1("SELECT * FROM conversation_messages WHERE who='person' ORDER BY id DESC LIMIT 1")
+        theirs = self.context(said["conversation"])
+        self.ok("read_messages", theirs)
+        self.ok("reply", theirs, text="You are welcome.", in_reply_to=f"CM-{said['id']}")
+        self.assertEqual(given(), [(None, "dm-9", "You are welcome.")])
+        hub.q("UPDATE conversations SET chat='' WHERE person=?", (kim,))        # as before their first answer
+        self.reads(here, "Kim")
+        self.assertFalse(first("Kim", "It is sold.")[1])
+        for person, gone in ((kim, True), (sam, False)):
+            code, data = self.handle(person, app="discord", handle=KIM, **({"delete": True} if gone else {}))
+            self.assertEqual(code, 200, data)
+        self.assertEqual(given(), [])
+        self.assertEqual(tuple(hub.q1("SELECT recipient, chat, state, error FROM chat_out WHERE text='It is sold.'")),
+                         (KIM, None, "failed", "this chat is no longer known as this person's"))
+
+    def test_a_first_message_on_telegram_goes_only_while_the_person_has_that_account(self):
+        """Tia wrote to the bot before the owner knew her, and he added her from the senders that nobody knows: no
+        message of hers names her, and the agent can write first. The owner removes that account while such a message
+        waits for the bridge: it does not go, and no Send again of it does. Bug: whoever has the account now reads what
+        the agent wrote to her."""
+        bot, tia = "7000000001", "222222222"
+        hub.TEAM["chat_apps"]["telegram-studio"] = {"app": "telegram", "label": "Studio", "agents": ["studio"],
+                                                    "unknown": "ignore"}
+        hub.q("INSERT INTO chat_status(account,state,user,name,at) VALUES('telegram-studio','connected',?,"
+              "'studio_bot',?)", (bot, hub.now()))
+        self.assertEqual(self.inbound(text="Hello?", account="telegram-studio", sender=tia, chat=tia,
+                                      id=f"{bot}:{tia}:1")[0], "ignored")
+        person = self.person("Tia", "peer", tia, app="telegram")["id"]
+        _, here = self.normal_task()
+        for text in ("It is ready.", "It is sold."):
+            self.ok("message_contact", here, person="Tia", text=text, request_id=str(uuid.uuid4()))
+            if text == "It is ready.":
+                self.assertEqual([(i["chat"], i["text"]) for i in self.out() if i["kind"] == "message"][-1:],
+                                 [(tia, "It is ready.")])
+        self.assertEqual(self.handle(person, app="telegram", handle=tia, delete=True)[0], 200)
+        self.assertEqual(self.out(), [])
+        item, state, error = hub.q1("SELECT id, state, error FROM chat_out WHERE text='It is sold.'")
+        self.assertEqual((state, error), ("failed", "this chat is no longer known as this person's"))
+        code, data = self.post(f"/ui/outbound/{item}/again")
+        self.assertEqual(code, 200, data)
+        self.assertEqual(self.out(), [])
 
     def test_a_first_line_that_did_not_go_comes_before_the_next_message_of_the_agent(self):
         """B5 piece 0w (review/firstmsg-R2b.md B3): the hub keeps the first line as not sent until the platform takes

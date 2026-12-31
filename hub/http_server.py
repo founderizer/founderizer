@@ -3779,6 +3779,7 @@ def main():
     error_reports_started(restored)     # W15: this start in the error report's health, and an early one after a fault
     settle_task_numbers()
     settle_attachment_numbers()     # a number that an older hub set free (the log), before the hub answers
+    settle_handles_gone()       # a WhatsApp account that an older hub removed (the log), before anything is sent
     settle_refused_until()      # the newest call of now: the sweep of the refused calls of before reads up to it
     settle_people_names()
     settle_narrowed_rows()      # person access plan, section 5: the marks of rows of before, before the hub answers

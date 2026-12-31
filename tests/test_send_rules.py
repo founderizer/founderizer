@@ -376,6 +376,20 @@ class SendRules(test_chat_apps.ChatApps):
             hub.TEAM["chat_apps"]["discord-studio"].pop("enabled")
         self.assertEqual((run["state"], run["reason"]), ("not_sent", "The chat account was off, so nothing was sent."))
         self.assertEqual(hub.q1("SELECT state FROM triggers WHERE id=?", (ids[1],))["state"], "active")
+        # the owner removed the chat account from Ana: a reminder never goes to it, and it stays for an account of hers
+        said, error = hub.call_tool("studio", "remind", {"request_id": str(uuid.uuid4()), "text": "Once",
+                                                         "schedule": {"kind": "once", "at": tomorrow}}, here)
+        self.assertFalse(error, said)
+        once = self.rule(said)[0]
+        self.assertEqual(self.post(f"/ui/people/{pid}/handles", app="discord", handle=ANA, delete=True)[0], 200)
+        for rule, state in ((ids[1], "active"), (once, "paused")):
+            run = self.due_now(rule)
+            self.assertEqual((run["state"], run["reason"], run["outbound"]),
+                             ("not_sent", "The chat was no longer known as the person's, so nothing was sent.", None))
+            self.assertEqual(hub.q1("SELECT state FROM triggers WHERE id=?", (rule,))["state"], state)
+        self.assertEqual(self.post(f"/ui/people/{pid}/handles", app="discord", handle=ANA)[0], 200)
+        self.assertEqual(self.due_now(ids[1])["state"], "started")
+        self.assertFalse(hub.call_tool("studio", "remind", {"request_id": str(uuid.uuid4()), "cancel": once}, here)[1])
         # a conversation with the agent's tools runs a task tool for its open conversation task: that session saves
         # no rule that sends, and sees and changes no person's reminder
         hub.TEAM["agents"]["studio"]["can"] = ["shell"]

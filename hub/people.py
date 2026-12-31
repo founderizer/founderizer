@@ -436,15 +436,173 @@ def cm_ref(n):
     return f"CM-{n}" if n else None
 
 
-def person_at(app, *handles):
-    """The person of one of these handles on that app, or None. DB.execute only: it runs inside chat_route's
-    transaction."""
+def hidden_ids(row):
+    """The hidden WhatsApp IDs that a row of person_handles knows, as its handle or as its alias."""
+    return {i for i in (row["handle"], row["alias"]) if i and i.endswith("@lid")}
+
+
+def handle_at(app, *handles):
+    """The row of person_handles that says whose a message with these handles on that app is, or None. The handles are
+    the IDs of one sender: WhatsApp gives one phone two, its number and a hidden one. The hidden one stays with its
+    account, and a number can go to another account. So a row that knows another hidden ID than these is of another
+    account, which this number has left: it counts only when the owner said the number, no other row knows the sender,
+    and the last message with these two IDs was not somebody else's, whom the owner can have removed since
+    (chat_pairs.person).
+
+    A handle is the owner's word and an alias only what the hub learned, so a row that has one of them as its handle
+    comes first. Of two such rows the newest word says it: the one that he added last, as he can have given a phone's
+    number to a colleague and left the hidden ID, which he cannot read, where it was, or the one whose the last message
+    with these two IDs was, when that came after it (chat_pairs.at). read_rows only, so it also runs inside a
+    transaction, as chat_route's."""
     handles = [h for h in handles if h]
     if not handles:
         return None
     marks = ",".join("?" * len(handles))
-    return DB.execute(f"SELECT p.* FROM people p JOIN person_handles h ON h.person=p.id WHERE h.app=? AND "
-                      f"(h.handle IN ({marks}) OR h.alias IN ({marks}))", (app, *handles, *handles)).fetchone()
+    rows = read_rows(f"SELECT * FROM person_handles WHERE app=? AND (handle IN ({marks}) OR alias IN ({marks})) "
+                     f"ORDER BY rowid DESC", (app, *handles, *handles))      # of one time, the one that he added last
+    hidden = {h for h in handles if h.endswith("@lid")}
+    same = [r for r in rows if not hidden or hidden_ids(r) <= hidden]
+    said = [r for r in same or rows if r["handle"] in handles]
+    wrote = {p["person"]: p["at"] for p in read_rows(
+        f"SELECT person, at FROM chat_pairs WHERE number IN ({marks}) AND hidden IN ({marks})",
+        (*handles, *handles))} if len(said) > 1 else {}
+    row = max(said or same, default=None, key=lambda r: max(r["added"], wrote.get(r["person"], 0)))
+    if row and not same and read_row("SELECT 1 FROM chat_pairs WHERE number=? AND hidden=? AND person<>?",
+                                     (row["handle"], min(hidden), row["person"])):
+        return None
+    return row
+
+
+def person_at(app, *handles):
+    """The person of one of these handles on that app, or None (handle_at)."""
+    row = handle_at(app, *handles)
+    return read_row("SELECT * FROM people WHERE id=?", (row["person"],)) if row else None
+
+
+def person_chat(pid, account, chat, recipient=None):
+    """False for a chat of a chat app that is no longer person P-<pid>'s: the owner removed the chat account that it
+    is of from them on the People page, because it is somebody else's now or nothing may go there. Each send asks it
+    again, as owner_since does for the owner's own chats. recipient: the Discord user whom an item names in place of
+    a chat.
+
+    A chat is theirs while a message from its account, with each ID of it that the hub knows, would count as theirs
+    (person_at). On Telegram its ID is the account's. On WhatsApp it is one of the account's two IDs, and chat_pairs has
+    the other one. The ID of a Discord chat is no account's: the sender of their newest message there says whose it is,
+    and with no such message it stays theirs. So does the place of the Founderizer app, which is no chat app's: its link
+    says it (conversation_place).
+
+    A WhatsApp chat of before chat_pairs can be under an ID that no row and no pair knows. While their conversation is
+    there, it stays theirs as long as they have a handle of the other form, of before their last message, whose own
+    second ID the hub does not know: the chat can be of that one. It says this no more once something that the hub
+    knows of their accounts ended after that message (people.handle_gone, ids_end_rows), and their next message settles
+    it. The same goes for a number that only a hub of before chat_pairs learned as the second ID of a hidden one of
+    theirs: the account that ended can be that number. read_rows only."""
+    app = (chat_apps().get(account) or {}).get("app")
+    if app is None:
+        return True
+    ids, pair = (recipient or chat,), None
+    if app == "whatsapp":
+        pair = read_row("SELECT number, hidden FROM chat_pairs WHERE number=? AND number_gone IS NULL OR hidden=?",
+                        (chat, chat))
+        ids = pair or ids
+    elif app != "telegram" and not recipient:
+        came = read_row("SELECT sender FROM chat_in WHERE person=? AND account=? AND chat=? ORDER BY id DESC LIMIT 1",
+                        (pid, account, chat)) or \
+            read_row("SELECT sender FROM conversations WHERE person=? AND account=? AND chat=?", (pid, account, chat))
+        if not came or not came["sender"]:
+            return True
+        ids = (came["sender"],)
+    row = handle_at(app, *ids)
+    if row and row["person"] != pid or not row and (pair or app != "whatsapp"):
+        return False
+    if row and (app != "whatsapp" or pair or row["alias"] != chat or not chat.endswith(WHATSAPP_NUMBER_JID) or
+                read_row("SELECT 1 FROM people WHERE id=? AND handle_gone IS NULL", (pid,))):
+        return True
+    return read_row(
+        "SELECT 1 FROM conversations c JOIN people p ON p.id=c.person JOIN person_handles h ON h.person=p.id WHERE "
+        "c.person=? AND c.account=? AND c.chat=? AND h.app='whatsapp' AND (h.alias=c.chat OR h.alias IS NULL AND "
+        "(h.handle LIKE '%@lid')<>(c.chat LIKE '%@lid') AND NOT EXISTS (SELECT 1 FROM chat_pairs WHERE number=h.handle "
+        "OR hidden=h.handle)) AND (SELECT created FROM conversation_messages WHERE conversation=c.id AND who='person' "
+        "ORDER BY id DESC LIMIT 1)>MAX(CASE WHEN h.alias IS NULL THEN h.added ELSE 0 END, IFNULL(p.handle_gone, 0))",
+        (pid, account, chat)) is not None
+
+
+def ids_end_rows(t0, learned, chats="0", pairs="0", **ids):
+    """Inside the caller's transaction: something that the hub knew of WhatsApp IDs is so no more. Each row of
+    person_handles that `learned` names loses its alias, the second ID that the hub learned, and the rows of chat_pairs
+    that `pairs` names go. people.handle_gone keeps when, for whom a row there names one of those IDs, and for whose
+    conversation is in a chat that `chats` names: a chat of before chat_pairs does not say which of their accounts it
+    is of (person_chat). All three are conditions with the names of ids."""
+    in_transaction("ids_end_rows")
+    ids["t0"] = t0
+    DB.execute(f"UPDATE people SET handle_gone=:t0 WHERE id IN (WITH ended(id) AS (SELECT number FROM chat_pairs WHERE "
+               f"{pairs} UNION SELECT hidden FROM chat_pairs WHERE {pairs}) SELECT person FROM person_handles WHERE "
+               f"app='whatsapp' AND ({learned} OR handle IN ended OR alias IN ended) UNION SELECT person FROM "
+               f"conversations WHERE {chats})", ids)
+    DB.execute(f"UPDATE person_handles SET alias=NULL WHERE app='whatsapp' AND ({learned})", ids)
+    DB.execute(f"DELETE FROM chat_pairs WHERE {pairs}", ids)
+
+
+def handle_moved_rows(app, handle, pid, t0, given):
+    """Inside the transaction in which the owner gives a chat account to person P-<pid> (given, once its row is there),
+    or removes it from them (while its row is there), for person_at and person_chat. A WhatsApp ID that he gives is
+    nobody else's by what the hub learned. A number that he removes can go to somebody else, so it is nobody's by what
+    the hub learned, and the chat under it is of no account that the hub knows until a message says it again
+    (chat_pairs.number_gone); but when the number is at an account that is somebody else's by now, he says nothing of
+    that one. A hidden ID that he removes stays with its account, and their list can have the number of the same
+    phone."""
+    in_transaction("handle_moved_rows")
+    if app != "whatsapp":
+        return
+    if given:
+        ids_end_rows(t0, "alias=:id AND person<>:pid", "chat=:id AND person<>:pid", id=handle, pid=pid)
+        return
+    DB.execute("UPDATE people SET handle_gone=? WHERE id=?", (t0, pid))
+    if handle.endswith(WHATSAPP_NUMBER_JID):
+        pair = read_row("SELECT number, hidden FROM chat_pairs WHERE number=?", (handle,))
+        row = pair and handle_at(app, *pair)
+        if not row or row["person"] == pid:
+            ids_end_rows(t0, "alias=:id", id=handle)
+            DB.execute("UPDATE chat_pairs SET number_gone=1 WHERE number=?", (handle,))
+
+
+def chat_pair_rows(t0, *ids):
+    """Inside chat_inbound's transaction, before it asks whose the message is: a WhatsApp message of anybody that names
+    a number and a hidden ID says that they are one account now, and an account has one number. So what the hub knew of
+    one of them with another ID ends (ids_end_rows): the pair, the number as the alias of another hidden ID, another
+    number as the alias of this one, and this one as the alias of a number of somebody else than whose the message is.
+    The owner's own word stays, and so does the hidden ID that the hub learned for the person of the message, because
+    their account can have a new number. chat_pairs keeps the two when the message is a person's.
+
+    A message that names one ID says nothing of another one, but whose the chat under it is: when the pair of that ID
+    is somebody else's, because both have a part of one phone on their list, the pair ends, so that the answer goes
+    there. Not when it is the number of a row that knows another hidden ID: the phone that has it now is not theirs."""
+    in_transaction("chat_pair_rows")
+    number, hidden = (next((i for i in ids if i and i.endswith(end)), None) for end in (WHATSAPP_NUMBER_JID, "@lid"))
+    if number and hidden:
+        person = person_at("whatsapp", number, hidden)
+        ids_end_rows(t0, "handle LIKE '%@lid' AND (handle=:hidden)<>(alias=:number) OR alias=:hidden AND person IS NOT "
+                     ":pid", "chat IN (:number, :hidden) AND person IS NOT :pid",
+                     "number=:number AND hidden<>:hidden OR hidden=:hidden AND number<>:number",
+                     number=number, hidden=hidden, pid=person["id"] if person else None)
+        if person:
+            DB.execute("INSERT OR REPLACE INTO chat_pairs(number, hidden, person, at) VALUES(?,?,?,?)",
+                       (number, hidden, person["id"], t0))
+        return
+    one = number or hidden
+    pair = one and read_row("SELECT number, hidden FROM chat_pairs WHERE number=? OR hidden=?", (one, one))
+    row = pair and handle_at("whatsapp", one)
+    if row and hidden_ids(row) <= {pair["hidden"]} and handle_at("whatsapp", *pair)["person"] != row["person"]:
+        ids_end_rows(t0, "0", pairs="number=:number", number=pair["number"])
+
+
+def chat_pair_gone_rows():
+    """Inside the caller's transaction, once it took rows of person_handles away: a row of chat_pairs whose person the
+    owner removed whole goes once no handle there is one of its two IDs, so that the hub keeps no ID of that person. A
+    row there that had one of them only as its alias was that person's own, so it is gone too (chat_pair_rows)."""
+    in_transaction("chat_pair_gone_rows")
+    DB.execute("DELETE FROM chat_pairs WHERE person=0 AND NOT EXISTS (SELECT 1 FROM person_handles WHERE "
+               "app='whatsapp' AND handle IN (number, hidden))")
 
 
 def person_agents(pid):
@@ -2207,6 +2365,7 @@ def person_add_rows(name, role, handles, t0, note=None, daily=None, agents=None)
             h = links.handle(h, pid, t0)
         DB.execute("INSERT INTO person_handles(app,handle,person,name,added) VALUES(?,?,?,?,?)",
                    (h["app"], h["handle"], pid, h["name"], t0))
+        handle_moved_rows(h["app"], h["handle"], pid, t0, given=True)
     licence_room(before)            # Gap 1 / D147: a new person who counts past the licences is refused whole
     given = agents if agents is not None else person_agents(pid)
     log_row("owner", f"added the {role} P-{pid} with {', '.join(given) if given else 'no agent'}")
@@ -2926,6 +3085,48 @@ def settle_attachment_numbers():
                        f"tries again: {type(e).__name__}: {e}")
 
 
+HANDLE_LOG_READ = "handle_log_read"     # kv: the last log id that settle_handles_gone read
+
+
+def settle_handles_gone():
+    """At the start, before the hub answers: people.handle_gone of each person goes up to the newest time at which the
+    log of an older hub says that the owner removed a WhatsApp account from them, and never down.
+
+    A hub of before that column kept no time of a removal, also when it runs again for a while after a rollback, so
+    another number of the person could keep an old chat of the account that is gone (person_chat). The People page has
+    written this line for each removal since the first release that could remove one. Only the owner's line counts, and
+    only whole: P-1 is not P-12. Each pass reads only the log after the last id that the pass before it read. An error
+    is logged, and the start goes on.
+
+    Such a hub also left chat_pairs as it was. The line names no number, so each pair of the person of before it whose
+    number is on nobody's list says no more whose the chat under the number is (chat_pairs.number_gone), until a
+    message names both IDs again. A pair is the person's by its message, or because a row of theirs knows its hidden ID
+    now, as person_chat reads it. This hub does all of it at the removal itself, for the one account
+    (handle_moved_rows), and its own line has other words ("from P-1"), so that no start reads it here."""
+    try:
+        last = int(kv_get(HANDLE_LOG_READ) or 0)
+        top = read_rows("SELECT MAX(id) m FROM log")[0]["m"] or 0
+        if top <= last:
+            return
+        head = "removed a WhatsApp handle of P-"
+        gone = read_rows("SELECT what, MAX(ts) at FROM log WHERE id>? AND id<=? AND agent='owner' AND what GLOB ? "
+                         "GROUP BY what", (last, top, head + "[0-9]*"))
+        with area("quiet"), transaction():
+            for r in gone:
+                DB.execute("UPDATE people SET handle_gone=? WHERE ?||id=? AND IFNULL(handle_gone, 0)<?",
+                           (r["at"], head, r["what"], r["at"]))
+                DB.execute("UPDATE chat_pairs SET number_gone=1 WHERE (:head||person=:what OR EXISTS (SELECT 1 FROM "
+                           "person_handles h WHERE h.app='whatsapp' AND :head||h.person=:what AND hidden IN (h.handle, "
+                           "h.alias))) AND at<=:at AND NOT EXISTS (SELECT 1 FROM person_handles WHERE app='whatsapp' "
+                           "AND handle=number)", {"head": head, "what": r["what"], "at": r["at"]})
+            kv_set_rows(HANDLE_LOG_READ, str(top))
+    except Exception as e:      # a start step never stops the start (main): the hub starts, and says why
+        print_fault()
+        with contextlib.suppress(sqlite3.Error):
+            log("hub", f"the removed WhatsApp accounts were not checked against the log at this start, and the next "
+                       f"start tries again: {type(e).__name__}: {e}")
+
+
 def conversation_of(person, agent, m, account, t0):
     """Inside a transaction: (the conversation of this person and this agent, its row before this message or None for
     a new one), for the first line's rules (conversation_notice_due). One conversation for each pair, so the whole
@@ -3155,9 +3356,9 @@ def person_route(account, acc, person, m, t0, hit):
         fixed_once(account, m["chat"], refusal, t0, person["id"])   # at most once a day, so no answer can be spammed
         return "stored"
     if m["sender_alt"]:     # WhatsApp sends two forms of one ID: learn the other one, as an owner handle does
-        DB.execute("UPDATE person_handles SET alias=? WHERE app=? AND person=? AND alias IS NULL AND handle<>? AND "
-                   "(handle=? OR handle=?)",
-                   (m["sender_alt"], acc["app"], person["id"], m["sender_alt"], m["sender"], m["sender_alt"]))
+        DB.execute("UPDATE person_handles SET alias=CASE handle WHEN ? THEN ? ELSE ? END WHERE app=? AND person=? AND "
+                   "alias IS NULL AND handle IN (?,?)",
+                   (m["sender"], m["sender_alt"], m["sender"], acc["app"], person["id"], m["sender"], m["sender_alt"]))
     # the day's count of messages in and its least number (people_day_most gives the room of the counted people):
     # all chat apps' together, or, for the built-in account that the hub makes itself, the count that its entry names.
     # An account of team.json never names one: validate_chat_apps refuses these keys, and a team.json written by hand
@@ -4305,6 +4506,10 @@ def t_reply(agent, a):
         if place is None:
             raise ToolError("This conversation's chat app is gone, so nothing can be sent. The owner must add it "
                             "again.")
+        if not person_chat(person["id"], conv["account"], conv["chat"]):
+            raise ToolError(f"Nothing was sent: the chat of this conversation is no longer known as "
+                            f"{person['name']}'s, for example because the owner removed that chat account from them. "
+                            f"When they write again, answer them there.")
         if ids and conv["account"] == BUILT_IN_ACCOUNT and place.get("no_files"):
             raise ToolError(place["no_files"])      # Teams design 4, D2: the Founderizer app takes no file yet
         # W1 piece 2 (3.1 step 4): the gates and the named duty, read before the block; a refusal sends nothing

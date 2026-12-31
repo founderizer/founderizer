@@ -3125,7 +3125,8 @@ class UiRoutes:
                     conversation_line(conv["agent"], person, conv, r["account"], t0, r["chat"], r["recipient"],
                                       ids=(r["recipient"], r["chat"], conv["sender"]))
                 new = chat_queue("message", r["account"], t0, chat=r["chat"], recipient=r["recipient"],
-                                 person=r["person"] if "person" in r.keys() else None,
+                                 # an item of before owner API 1.232 names no person; its conversation does
+                                 person=conv["person"] if conv else r["person"] if "person" in r.keys() else None,
                                  text=r["text"], reply_to=r["reply_to"], report=r["report"],
                                  request_id=r["request_id"], again_of=r["id"],
                                  files=r["files"],          # CHAT-APPS.md 20: the words and their files again
@@ -3391,8 +3392,11 @@ class UiRoutes:
                         if links:
                             links.link_rows(body["handle"], pid, t0)
                         links_gone_rows(link=body["handle"])
+                    handle_moved_rows(body["app"], body["handle"], pid, t0, given=False)
                     DB.execute("DELETE FROM person_handles WHERE app=? AND handle=?", (body["app"], body["handle"]))
-                log("owner", f"removed a {CHAT_APP_NAMES.get(body['app'], body['app'])} handle of P-{pid}")
+                    chat_pair_gone_rows()
+                # "from", and never "of" as an older hub wrote it: settle_handles_gone reads that one's lines only
+                log("owner", f"removed a {CHAT_APP_NAMES.get(body['app'], body['app'])} handle from P-{pid}")
                 return {"person": person_view(p, t0), "deleted": True}
             person_handle_free(body, pid)
             if q1("SELECT COUNT(*) n FROM person_handles WHERE person=?", (pid,))["n"] >= PERSON_HANDLES_MAX:
@@ -3411,6 +3415,7 @@ class UiRoutes:
                     before = licence_before()
                     DB.execute("INSERT INTO person_handles(app,handle,person,name,added) VALUES(?,?,?,?,?)",
                                (body["app"], body["handle"], pid, body["name"], t0))
+                    handle_moved_rows(body["app"], body["handle"], pid, t0, given=True)
                     conversation_notice_again(t0, pid, body["app"], body["handle"])
                     licence_room(before)            # Gap 1 / D147: a first chat handle past the licences is refused
             log("owner", f"gave P-{pid} a {CHAT_APP_NAMES.get(body['app'], body['app'])} handle")
