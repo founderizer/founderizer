@@ -3520,8 +3520,8 @@ def describe_task(t, details=None):
 # a pass, under any rule (review_held).
 # by_kind is the rule by what the change is, and its size plays no part: one agree of either model family when every
 # changed path stands in the list routine of the setting (review_two_why has the whole test), and else two, one of
-# each family. It fails to two: a word of the PR or of a reader, a list or a CODEOWNERS that was not read and a file
-# that holds this rule (REVIEW_RULE_FILES) raise it, and nothing lowers it.
+# each family. It fails to two: a word of the PR or of a reader, a list or a CODEOWNERS that was not read, a file that
+# holds this rule (REVIEW_RULE_FILES) and a place of REVIEW_ALWAYS_TWO raise it, and nothing lowers it.
 # second_family names the PRs that need an agree from an agent whose runtime has a known maker other than Anthropic,
 # as the verdict kept it when it was given
 # (review_verdicts.maker): path globs, and "@two_read" for every PR that needs two reads; it has no wait cap and no
@@ -3564,6 +3564,31 @@ REVIEWS_DEFAULT = {"rule": "one_small_two_rest", "small_lines": 150,
 # cover one. hub/triggers.py starts the opener of the reviews, and review_poster.py posts what review_ok says.
 REVIEW_RULE_FILES = ("hub/tasks.py", "hub/db.py", "hub/settings.py", "hub/github.py", "hub/triggers.py",
                      "review_poster.py")
+# The other places that always take two reads, whatever the setting says, one on each line as review_owned_globs reads
+# them. review_always_two finds the place of a path, and review_routine_check refuses a new entry of routine that shares
+# a path with one.
+REVIEW_ALWAYS_TWO = """
+/publish/
+/test_context_size.py
+/lifecycle.py
+/ship.py
+/ship_facts.py
+/app/public-copy/
+/app/Installer/
+/app/Sources/FleetCore/OwnerAccess*.swift
+/app/Sources/FleetCore/KeyLook*.swift
+/app/Sources/Founderizer/OwnerAccessSweep.swift
+/app/Tests/FleetCoreTests/OwnerAccess*.swift
+/app/Tests/FleetCoreTests/KeyLook*.swift
+/app/Tests/FounderizerViewTests/AccessKeyRowTests.swift
+/app/ios/FleetMobile.xcodeproj/
+/app/windows/**/*.csproj
+/hubsetup.py
+/ports.py
+/cloud_gate.py
+/claude_runner.py
+/hub/vault_sync.py
+"""
 REVIEW_OPENER_DEFAULT = {"readers": [], "from": 1, "open_each": 2}
 REVIEW_KINDS = ("routine", "sensitive")
 REVIEW_KIND_LINE = re.compile(r"\bkind\b[^:\n]*:([^\n]*)", re.I)       # "Kind: sensitive" in a PR's text
@@ -3706,17 +3731,22 @@ def review_opener_check(value):
 
 
 def review_routine_check(routine):
-    """ValueError for an entry of `routine` that the running team does not have yet and that shares a path with
-    CODEOWNERS, or that cannot be told, because the hub was handed no CODEOWNERS yet (the newest of
-    review_tasks.owners). A pattern of CODEOWNERS that fits at any depth (AGENTS.md) shares one with nearly every
-    folder: it refuses only the entry that it covers whole. And an entry that the team has already is not refused, so
-    that a later CODEOWNERS never stops the owner's other changes. In both cases review_two_why still asks two reads
-    for each path that CODEOWNERS covers."""
+    """ValueError for an entry of `routine` that the running team does not have yet and that shares a path with a place
+    that always takes two reads (review_always_two) or with CODEOWNERS, or that cannot be told, because the hub was
+    handed no CODEOWNERS yet (the newest of review_tasks.owners). A pattern of CODEOWNERS that fits at any depth
+    (AGENTS.md) shares one with nearly every folder: it refuses only the entry that it covers whole. And an entry that
+    the team has already is not refused, so that a later place or CODEOWNERS never stops the owner's other changes. In
+    each case review_two_why still asks two reads for each path that the list or CODEOWNERS covers."""
     if DB is None:
-        return              # no hub runs here (verify.py reads a file's rules only)
+        return              # no hub runs here: an installer reads a file whose entries the hub took when they were new
     stored = (team_read().get("settings") or {}).get("reviews.required")
     had = stored.get("routine") if isinstance(stored, dict) else None
     new = [g for g in routine if not isinstance(had, list) or g not in had]
+    for g in new:
+        held = review_always_two(g, review_globs_meet)
+        if held:
+            raise ValueError(f"routine has {g[:60]!r}, which shares a path with {held}: that place always takes two "
+                             f"reads")
     if not new:
         return
     row = read_row("SELECT owners FROM review_tasks WHERE repo=? AND owners IS NOT NULL "
@@ -3760,6 +3790,18 @@ def review_owned_globs(text):
 def review_codeowned(path, text):
     """True when an entry of the CODEOWNERS `text` covers `path`."""
     return any(fnmatch.fnmatchcase(path, g) for g in review_owned_globs(text))
+
+
+def review_always_two(text, same=fnmatch.fnmatchcase):
+    """The first place of REVIEW_ALWAYS_TWO or REVIEW_RULE_FILES that holds the path `text`, or with review_globs_meet
+    as `same` the first that shares a path with the glob `text`, or None. Small and capital letters are the same, as on
+    a Mac's disk, and a listed .py file of the top folder holds the folder (or link) of its name too, which Python takes
+    before the file."""
+    for place in (*review_owned_globs(REVIEW_ALWAYS_TWO), *REVIEW_RULE_FILES):
+        name = place[:-3] if place.endswith(".py") and "/" not in place else place
+        if any(same(text.casefold(), g.casefold()) for g in (place, name, name + "/*")):
+            return place
+    return None
 
 
 def review_glob_marks(glob):
@@ -4237,9 +4279,9 @@ def review_head(repo, pr, head, new=None):
 
 def review_two_why(conf, what):
     """Why the change `what` (review_head) needs two reads under by_kind, or None when it is routine and one is enough:
-    every changed path, old and new, stands in conf's routine, none in its boundary, in CODEOWNERS or in
-    REVIEW_RULE_FILES, no program file is new, renamed, copied or gone, no file changed its mode, and neither the PR's
-    text nor a reader calls it sensitive. What was not read counts as a yes to each."""
+    every changed path, old and new, stands in conf's routine, none in its boundary, in CODEOWNERS, in
+    REVIEW_RULE_FILES or in REVIEW_ALWAYS_TWO, no program file is new, renamed, copied or gone, no file changed its
+    mode, and neither the PR's text nor a reader calls it sensitive. What was not read counts as a yes to each."""
     if what["sensitive"]:
         return f"{', '.join(what['sensitive'])} called it sensitive"
     if what["said"] is None:
@@ -4260,6 +4302,8 @@ def review_two_why(conf, what):
     for p in sorted(paths):
         if p in REVIEW_RULE_FILES:
             return f"{p} holds the review rule itself"
+        if review_always_two(p):
+            return f"{p} is in a place that always takes two reads"
         if not fits(p, routine):
             return f"{p} is in no routine place"
         if fits(p, conf["boundary"]):
@@ -4288,7 +4332,7 @@ def review_two_why(conf, what):
 def review_needed(conf, rule, lines, files, protected, routine=False):
     """(count, second) for a PR of these lines and files under `rule`: count is how many counting verdicts it needs
     (two_all two; one_small_two_rest one under conf's small_lines with no boundary file, no CODEOWNERS path and no file
-    of the rule itself, REVIEW_RULE_FILES, else two; by_kind one when the change is `routine`, which is
+    of REVIEW_RULE_FILES or REVIEW_ALWAYS_TWO, else two; by_kind one when the change is `routine`, which is
     review_two_why's None, else two), and second whether one of its counting agrees must come from a second model family
     (conf's second_family: a file that one of its globs names, or "@two_read" and a count of two; and by_kind with a
     count of two, where review_outcome asks one of each family)."""
@@ -4298,6 +4342,7 @@ def review_needed(conf, rule, lines, files, protected, routine=False):
         need = 1 if routine is True else 2
     else:
         small = lines < conf["small_lines"] and not protected and not set(files) & set(REVIEW_RULE_FILES) and \
+            not any(review_always_two(f) for f in files) and \
             not any(fnmatch.fnmatchcase(f, g) for f in files for g in conf["boundary"])
         need = 1 if small else 2
     globs = conf.get("second_family") or []
