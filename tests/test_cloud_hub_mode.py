@@ -1641,6 +1641,16 @@ class Restore(CloudHub):
         self.assertEqual(said["error"], hub.CLOUD_MANAGED)
         self.assertEqual(hub.kv_get("db_id"), before)
 
+    def test_a_cloud_hub_offers_no_restore_and_everything_else_as_before(self):
+        """The apps offer to put a copy back wherever `ui_features` names `restore`. A hub that refuses it does not."""
+        status, state = self.cloud("GET", "/ui/state", self.owner, OWNER_KEY)
+        self.assertEqual(status, 200)
+        self.assertNotIn("restore", state["ui_features"])
+        with patch.dict(hub.CFG, cloud_mode=False):
+            anywhere_else = hub.ui_features()
+        self.assertIn("restore", anywhere_else)
+        self.assertEqual(hub.ui_features(), [name for name in anywhere_else if name != "restore"])
+
 
 def load_tests(loader, _tests, _pattern):
     """This module's own tests alone: CloudHub is a test_ui_api.OwnerAPI, whose own tests run in test_ui_api."""

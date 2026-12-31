@@ -22,8 +22,8 @@ Trust and isolation boundary:
   and the `/health` + `/ui/*` boundary (blocking `/bridge/*`, `/helper/*`, `/git/*`, and traversal/encoding tricks).
 - Production deployments bind `--listen` directly to the host's public address (not behind an L4 proxy that
   collapses every peer IP to `127.0.0.1`, where `PER_SOURCE` would apply to all clients jointly).
-- Ordinary UI JSON requests are capped at `BODY_MAX` (1 MiB); `POST /ui/restore` (which streams arbitrary backup
-  archives locally) is deliberately NOT exempted here so a single device cannot allocate unbounded gate memory.
+- Ordinary UI JSON requests are capped at `BODY_MAX` (1 MiB). `POST /ui/restore` gets 403 from its head alone: no copy
+  of a fleet comes back through this door, so its body is not read and the hub hears no connection.
 - The hub may stay silent for `HUB_TIME` (60 s); only `GET /ui/backup`, whose hub packs the whole fleet copy before
   its first byte, may stay silent for `BACKUP_HUB_TIME` (3,600 s). Revocation and expiry checks continue meanwhile.
 - The service runs as its own non-root user `founderizer-gate` with `AmbientCapabilities=CAP_NET_BIND_SERVICE` for
@@ -85,6 +85,7 @@ METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE")
 NO_BODY_METHODS = ("GET", "HEAD", "DELETE")
 HEALTH_PATH = "/health"
 BACKUP_PATH = "/ui/backup"
+RESTORE_PATH = "/ui/restore"
 UPLOAD_PATH = "/ui/attachments"
 KNOWLEDGE_PATH = "/ui/knowledge"
 BLOB_PATH = re.compile(r"^/ui/blobs/[0-9a-f]{64}$")
@@ -111,6 +112,7 @@ KEPT = {
     "x-fleet-present": "X-Fleet-Present",
     "x-fleet-from-card": "X-Fleet-From-Card",
     "x-fleet-zip64": "X-Fleet-Zip64",           # hub.COPY_ZIP64: this client reads a copy (GET /ui/backup) over 2 GiB
+    "x-fleet-backup-format": "X-Fleet-Backup-Format",   # the newest format of a backup that this client reads
 }
 BROWSER_HEADERS = ("origin", "sec-fetch-site")
 
@@ -742,6 +744,8 @@ class CloudGate:
                     raise Answer(421, "this address serves another name")
                 if not route_allowed(method, path):
                     raise Answer(404, "not found")
+                if method == "POST" and path == RESTORE_PATH:
+                    raise Answer(403, "no backup is put back through this address")
                 limit = body_limit(method, path)
                 reader.budget(self.body_time, body_size(headers, limit), self.body_rate)
                 body = read_body(reader, headers, limit)

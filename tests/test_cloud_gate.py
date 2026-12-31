@@ -7,8 +7,8 @@ Covers: TLS 1.3 mTLS enforcement (including EKU rejection of server certs), TBS-
 real P-256 ECDSA `s -> n - s` malleability, live / post-body / mid-stream revocation with fail-closed `# end`
 sentinel and refusal logging, pre-handshake per-address & global caps, handshake deadline reclamation, header
 allowlist & exact non-spoofing, strict framing/limits/slowloris/trailer timeouts, hub-down 502, no 502 after relayed
-bytes, the longer hub wait of `GET /ui/backup`, hub route & body limit parity, CLI flags & `--tbs-sha256`, and strict
-AST verification of stdlib-only & Unix-socket-only connections.
+bytes, the longer hub wait of `GET /ui/backup`, no `POST /ui/restore` through the gate, hub route & body limit parity,
+CLI flags & `--tbs-sha256`, and strict AST verification of stdlib-only & Unix-socket-only connections.
 
 python3 -m unittest -v test_cloud_gate
 """
@@ -43,8 +43,13 @@ class StandInHub(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
     def __init__(self, path):
         self.seen = []
+        self.connections = 0        # each one that was taken, also one that says nothing and goes
         self.stream_release = threading.Event()
         super().__init__(path, SeenHandler)
+
+    def verify_request(self, request, client_address):
+        self.connections += 1
+        return True
 
 
 class SeenHandler(http.server.BaseHTTPRequestHandler):
@@ -987,6 +992,57 @@ class FramingLimitsAndDoS(CloudGateBase):
             cloud_gate.tbs_sha256_pem_file(str(chain_pem))
 
 
+class RestoreAndBackupFormat(CloudGateBase):
+    """No copy comes back through the gate of a Cloud hub, and the word for the format of a backup goes through."""
+
+    def ask(self, text, timeout=5):
+        ctx = _client_ctx(self.ca_crt, self.mac_crt, self.mac_key)
+        return _send_tls(self.gate.port, ctx, text.replace("\n", "\r\n").encode("ascii"), timeout=timeout)
+
+    def test_a_restore_gets_403_before_its_body_and_the_hub_hears_no_connection(self):
+        """The hub refuses a restore itself, so "nothing was restored" is true with an open gate too: what counts is
+        that the hub hears nothing. Most bodies here are announced and never sent, and a gate that reads them waits
+        30 seconds."""
+        self.start_gate(body_time=30)
+        asked = (
+            ("a whole small body", "/ui/restore?db=x&replace=yes", "Content-Length: 4\n\nfile"),
+            ("a small body that never comes", "/ui/restore?db=x", "Content-Length: 10\n"),
+            ("a body over every limit of the gate", "/ui/restore?db=x", "Content-Length: 3221225472\n"),
+            ("a body in chunks", "/ui/restore", "Transfer-Encoding: chunked\n"),
+            ("no body", "/ui/restore", ""),
+            ("keys in its head", "/ui/restore", "X-Fleet-Backup-Key: " + "A" * 44 + "\nContent-Length: 10\n"),
+        )
+        for name, target, more in asked:
+            with self.subTest(name):
+                answer = self.ask(f"POST {target} HTTP/1.1\nHost: {HOST}\n{more}\n")
+                self.assertEqual(_status(answer), 403, answer[:80])
+        # The hub takes connections one after another: one that a restore had opened would stand before this one.
+        self.assertEqual(_status(self.ask(f"GET /health HTTP/1.1\nHost: {HOST}\n\n")), 200)
+        self.assertEqual(self.hub.connections, 1, "the hub heard a connection of a restore")
+        self.assertEqual([one["path"] for one in self.hub.seen], ["/health"])
+        self.wait_log("403 POST /ui/restore dev=mac-owner-1 from=127.0.0.1")
+        self.assertFalse([line for line in self.logs if "A" * 44 in line], "a key of the head stands in the log")
+
+    def test_only_the_restore_of_a_copy_is_refused(self):
+        self.start_gate()
+        for method, target in (("POST", "/ui/notes/ada/restore"), ("GET", "/ui/backup"), ("POST", "/ui/messages")):
+            with self.subTest(target):
+                answer = self.ask(f"{method} {target} HTTP/1.1\nHost: {HOST}\nContent-Length: 0\n\n")
+                self.assertEqual(_status(answer), 200, answer[:80])
+        self.assertEqual(self.hub.connections, 3)
+
+    def test_the_format_of_a_backup_reaches_the_hub(self):
+        """A hub that never hears this header would tell the newest app to update."""
+        self.start_gate()
+        for sent, heard in ((("x-fleet-backup-format: 2",), ["2"]), ((), [])):
+            answer = self.ask("\n".join(("GET /ui/backup HTTP/1.1", f"Host: {HOST}", *sent, "", "")))
+            self.assertEqual(_status(answer), 200)
+            self.assertEqual([v for k, v in self.hub.seen[-1]["headers"] if k == "X-Fleet-Backup-Format"], heard)
+        twice = self.ask(f"GET /ui/backup HTTP/1.1\nHost: {HOST}\n" + "X-Fleet-Backup-Format: 2\n" * 2 + "\n")
+        self.assertEqual(_status(twice), 400)
+        self.assertEqual(len(self.hub.seen), 2)
+
+
 class HubParityAndAST(unittest.TestCase):
     def tree(self):
         return ast.parse(Path(cloud_gate.__file__).read_text(encoding="utf-8"))
@@ -1031,8 +1087,8 @@ class HubParityAndAST(unittest.TestCase):
         for hdr in (hub.DRAWS_HEADER, hub.PRESENCE_HEADER, hub.TOKEN_FROM_CARD, hub.COPY_ZIP64, "User-Agent"):
             self.assertEqual(cloud_gate.KEPT.get(hdr.lower()), hdr, hdr)
 
-        # Body limits pin hub.py's exact constants (POST /ui/restore intentionally stays at BODY_MAX so the
-        # buffered door never allocates unbounded memory; large backup restores do not buffer through the door).
+        # Body limits pin hub.py's exact constants (POST /ui/restore has no limit of its own: the gate refuses it before
+        # its body, so it never allocates memory for a copy of a fleet).
         self.assertEqual(cloud_gate.UPLOAD_BODY_MAX, hub.ATTACH_MAX)
         self.assertEqual(cloud_gate.BLOB_BODY_MAX, hub.BLOB_MAX)
         self.assertGreaterEqual(cloud_gate.KNOWLEDGE_BODY_MAX, hub.KNOWLEDGE_LIMITS["owner"][1])

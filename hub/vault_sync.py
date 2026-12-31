@@ -2745,12 +2745,14 @@ def ui_features():
     (capp_ready), connect_offer only while the owner's Mac may turn connected apps on here or waits for them to be
     ready (capp_offer), and the name of each Teams part that this hub serves now (teams_features). recovery_copy of
     UI_FEATURES is left out while the central vault has the list of the owner's devices (central_listed): a recovery
-    code opens nothing then. client_list, the name of POST /ui/vault/client (owner API 1.317), is not in the list: no
-    app uses that route before the piece that gives each device its list key. pages only while pages_open(): an app
-    reads the list through app_features, which keeps it only for an app that gets artifacts itself. Its signature
-    stays as it is: app/windows/parity.py reads the names that it adds from its text."""
+    code opens nothing then. restore of it is left out on a cloud hub, which takes no copy back (ui_restore; its gate
+    refuses the route before that). client_list, the name of POST /ui/vault/client (owner API 1.317), is not in the
+    list: no app uses that route before the piece that gives each device its list key. pages only while pages_open():
+    an app reads the list through app_features, which keeps it only for an app that gets artifacts itself. Its
+    signature stays as it is: app/windows/parity.py reads the names that it adds from its text."""
     ok = central_ok()
     return [name for name in UI_FEATURES if (name != "recovery_copy" or not central_listed())
+            and (name != "restore" or not cloud_mode())
             and (name != "chat_stop_tool" or chat_stop_tool_ready())
             and (name != "ui_state_stream" or cursor_on())] + \
         (["central_vault"] if ok else []) + \
