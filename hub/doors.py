@@ -2,9 +2,9 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds the door and server
 # access; health and backups; one copy of this fleet, and the way back.
 
-import contextlib, fcntl, functools, google, hashlib, ipaddress, json, lifecycle, os, re
+import contextlib, fcntl, functools, google, hashlib, ipaddress, itertools, json, lifecycle, os
 import refusal_words, releases, secrets, shutil, sqlite3, threading, time, urllib.error, urllib.parse, urllib.request
-import base64, collections, concurrent.futures, itertools, math, uuid, zlib
+import base64, collections, concurrent.futures, math, re, uuid, zlib
 
 try:
     import lzma
@@ -3520,7 +3520,7 @@ UPLOAD_RATE = 16384                 # bytes a second at least that a file's body
 COPY_RESERVE = 256 * 1024 * 1024
 REPLACED_SUFFIX = ".replaced"       # the records a deliberate replacement put aside, which the owner asked for
 SQLITE_SIDE = ("-journal", "-wal", "-shm")      # what SQLite keeps beside a database file, under that file's name
-WORK_TABLES = ("tasks", "goals", "needs", "owner_reports", "conversations", "responsibilities", "triggers")
+WORK_TABLES = ("tasks", "goals", "needs", "owner_reports", "conversations", "responsibilities", "triggers", "pages")
 
 
 # owner_files(copy=False)'s value of a file of the store that cannot be read now: no bytes equal it
@@ -3864,8 +3864,11 @@ def restore_notes(manifest):
     holders = "".join(f"- {name} on {one['machine']} ({one['mode']}): {one['recipient'] or 'no recipient recorded'}\n"
                       for name, one in sorted(manifest["vault"].items())) or "- none\n"
     records, pointer, delivered, newer = packed_notes(manifest)
+    pages_in, pages_out = pages_notes(manifest.get("pages"))
     elsewhere, reconnect = hub_only_notes(manifest.get("hub_only") or {},
-                                          "the delivered files and " if delivered else "")
+                                          ("the artifacts above and " if pages_out else "") +
+                                          ("the delivered files and " if delivered else ""))
+    delivered = pages_out + delivered
     central_in, central_out, no_key = central_notes(manifest.get("central_vault"))
     return f"""# This is one copy of your fleet
 
@@ -3879,7 +3882,7 @@ fleet {manifest['fleet_id']}, at revision {(manifest['revision'] or 'unknown')[:
 - `{BACKUP_CONFIG}`: your own configuration — `team.json`, each agent's profile and skills, and your own
   knowledge. These live only in the hub machine's checkout, so they go with that disk.
 - `{BACKUP_MANIFEST}`: what is in this copy, with the SHA-256 of each file.
-{central_in}
+{pages_in}{central_in}
 ## What is NOT in it
 
 Two kinds of thing: what no copy can carry, and what this one leaves out on purpose. Both are below, and both
@@ -4017,26 +4020,28 @@ def copy_leftovers_gone(db_path):
     return gone
 
 
-def copy_fits(zip64=False):
+def copy_fits(zip64=False, pages=0):
     """Before a copy writes anything (ui_backup, under LOCK): whether it is a packed copy (records_packed), for
     backup_read, or a Refusal when the records cannot go into one copy now. Records of more than COPY_FORMAT_MAX bytes
     need Zip64: a client without COPY_ZIP64 (zip64 false) does not read it and gets a packed copy, but not while
     copy_too_large says that such a copy cannot hold them, and not of records that no restore takes back
     (COPY_UNPACK_ZIP64, packed_stated): 413, copy_over_format. It gets one for records just under COPY_FORMAT_MAX too,
     by at most BACKUP_OUTPUTS_SPARE: the owner's files and the vault's member beside them can pass what it unpacks
-    (RESTORE_UNPACK), and the hub packed such a copy for minutes and refused it, at each try. The hub's disk needs room
-    for two files beside each other for a moment, and COPY_RESERVE beside them, because a full disk stops the hub itself
-    (507, copy_no_room, with what is free and what the copy needs, its files and that reserve, as the Mac app writes a
-    size: so the words never say that the disk has more than the copy needs). The two are the records' file and the zip,
-    at most two times the records and the tasks' files. In a packed copy they are the records' file and its member,
-    of at most RESTORE_UNPACK, and then, with the records' file gone, that member and the zip, which holds it and the
-    copy's other files. Records that hardly get smaller bring these two near the two that are counted, or a few MiB
-    past them at most, for which COPY_RESERVE has room. A disk whose room the system does not say is not refused."""
+    (RESTORE_UNPACK), and the hub packed such a copy for minutes and refused it, at each try. The artifacts' files
+    (`pages`, their bytes: pages_bytes) count with the records there: such a client gets a packed copy, where the
+    records are small, before one that has no room for an artifact. The hub's disk needs room for two files beside each
+    other for a moment, and COPY_RESERVE beside them, because a full disk stops the hub itself (507, copy_no_room, with
+    what is free and what the copy needs, its files and that reserve, as the Mac app writes a size: so the words never
+    say that the disk has more than the copy needs). The two are the records' file and the zip, at most two times the
+    records, the tasks' files and the artifacts'. In a packed copy they are the records' file and its member, of at
+    most RESTORE_UNPACK, and then, with the records' file gone, that member and the zip, which holds it and the copy's
+    other files. Records that hardly get smaller bring these two near the two that are counted, or a few MiB past them
+    at most, for which COPY_RESERVE has room. A disk whose room the system does not say is not refused."""
     records = q1("PRAGMA page_count")[0] * q1("PRAGMA page_size")[0]
-    packed = records > COPY_FORMAT_MAX - BACKUP_OUTPUTS_SPARE and not zip64
+    packed = records + pages > COPY_FORMAT_MAX - BACKUP_OUTPUTS_SPARE and not zip64
     if packed and (records > COPY_UNPACK_ZIP64 or copy_too_large(records)):
         raise Refusal(413, code="copy_over_format")
-    beside = min(records, RESTORE_UNPACK) if packed else records + min(
+    beside = min(records + pages, RESTORE_UNPACK) if packed else records + pages + min(
         q1("SELECT COALESCE(SUM(size), 0) FROM task_output_files WHERE lost IS NULL")[0], BACKUP_OUTPUTS_BYTES)    # R15
     free, need = disk_room(records_folder()), records + beside + COPY_RESERVE
     if free is not None and free < need:
@@ -4168,7 +4173,7 @@ def records_opened(path):
         conn.close()
 
 
-def backup_read(folder, central=None, packed=False):
+def backup_read(folder, central=None, packed=False, zip64=False, ahead=None):
     """What a copy of this fleet reads from the hub, at one moment: the records, the owner's configuration and the
     facts of the manifest. Call it under LOCK. Where DB has a read connection (records_pinned), that connection holds
     the records' moment and backup_packed writes them from it with LOCK free, so LOCK is held for the moment and the
@@ -4177,10 +4182,13 @@ def backup_read(folder, central=None, packed=False):
     without it, the copy says that the central vault was not asked. packed: what copy_fits gave for this copy. The facts
     of a packed copy have the key `packed`, which backup_packed fills in, and it holds none of the tasks' delivered
     files: `outputs.left` counts them all, because an app that needs a packed copy refuses their names at the restore,
-    when the old machine is gone. What it returns is for backup_packed, which needs no lock, and which ends the read
-    connection's moment and the pins of the store's files that the copy holds."""
+    when the old machine is gone. zip64: the client of the copy reads Zip64, and unpacks more (backup_pages). ahead:
+    what pages_ahead gave before LOCK was taken, because it reads the files of every artifact; without it, they are read
+    here. What it returns is for backup_packed, which needs no lock, and which ends the read connection's moment and the
+    pins of the store's files that the copy holds."""
     export, entry = central or (None, {"in": None, "vault": False, "why": "the central vault was not asked for this "
                                                                           "copy"})
+    ahead = pages_ahead() if ahead is None else ahead       # it writes rows of kits: before the records are read too
     fleet = fleet_id()          # before the records are read: it is made on first use, and the copy needs it in
     pinned = records_pinned()
     try:
@@ -4201,10 +4209,16 @@ def backup_read(folder, central=None, packed=False):
                  # Owner feature central_vault: whether this copy carries the central vault's sealed store, and if
                  # not, why, in one line (central_backup). Public keys and a count, never a value.
                  "central_vault": entry}
+        member = central_member(export)
         if packed:
-            outputs, facts["packed"] = ([], q1("SELECT COUNT(*) FROM task_output_files")[0]), {}
+            facts["packed"] = {}
+        pages, left = backup_pages(facts, config, member, zip64, ahead)
+        if pages or left:       # a copy of a fleet with no artifact says nothing of them
+            facts["pages"] = pages_facts(pages, left)
+        if packed:
+            outputs = [], q1("SELECT COUNT(*) FROM task_output_files")[0]
         else:
-            outputs = backup_outputs(facts, config, central_member(export))
+            outputs = backup_outputs(facts, config, member, pages)
         # R15: the tasks' delivered files of the hub's store that this copy holds, and that it left out
         facts["outputs"] = {"files": len(outputs[0]), "bytes": sum(size for _, _, size in outputs[0]),
                             "left": outputs[1]}
@@ -4214,10 +4228,36 @@ def backup_read(folder, central=None, packed=False):
     except BaseException:
         records_let_go(pinned)
         raise
-    return export, (records, pinned), dict(config, **{BACKUP_STORED: outputs[0]}), facts
+    return export, (records, pinned), dict(config, **{BACKUP_STORED: outputs[0], BACKUP_PAGES: (pages, left)}), facts
 
 
 BACKUP_STORED = "\0stored"          # backup_read's list of the store's files in its `config`: no path is this
+BACKUP_PAGES = "\0pages"            # and what backup_pages gave
+
+
+def copy_measures(facts, records, config, member, pages, most, unpack):
+    """(the bytes of fleet.json, the bytes of the central directory, the members, the room for more files in bytes,
+    whether the copy can have Zip64) of a copy with these `facts`, `records` bytes of records, the owner's files
+    `config`, the central vault's member (central_member) and the artifacts' files `pages`, by the weight of each
+    artifact (pages_weight): what backup_pages and backup_outputs count from, each file that they add by
+    manifest_file_bytes and copy_member_bytes. The room is at most
+    `most`, and within what the copy's client unpacks (`unpack`) less BACKUP_OUTPUTS_SPARE. The records' size and
+    SHA-256 are known only later (backup_packed sums the file that it writes from the pinned read), so they stand at
+    their largest in fleet.json, a few bytes of margin."""
+    rest = copy_manifest(facts, (2 ** 63 - 1, "0" * 64), config, member, [])
+    brought = [sum(some) for some in zip(*{one[4]["id"]: one[4]["weight"] for one in pages}.values())] or [0] * 4
+    others = records + brought[0] + sum(one["bytes"] for name, one in rest["files"].items() if name != BACKUP_DB)
+    room = max(0, min(most, unpack - others - BACKUP_OUTPUTS_SPARE))
+    # Only a copy whose files can pass ZIP64_LIMIT can have Zip64 (backup_packed): files of more than RESTORE_UNPACK
+    # less BACKUP_OUTPUTS_SPARE together, which the room above keeps every other copy under
+    zip64 = others + room > RESTORE_UNPACK - BACKUP_OUTPUTS_SPARE
+    members = [BACKUP_MANIFEST, "RESTORE.md", *rest["files"], *([BACKUP_DB_PACKED] if "packed" in facts else [])]
+    directory = sum(copy_member_bytes(name, zip64) for name in members)
+    return (len(manifest_bytes(rest)) + brought[1], directory + brought[2] + brought[3] * COPY_ZIP64_FIELD * zip64,
+            len(members) + brought[3], room, zip64)
+
+
+COPY_ZIP64_FIELD = 4 + 3 * 8        # copy_member_bytes' largest extra field of a member, in a copy that can have Zip64
 
 
 def copy_key_file(path):
@@ -4229,45 +4269,39 @@ def copy_key_file(path):
     return re.split(rb"[/\\]", path.encode())[-1].rstrip(b". ").lower() in {name.encode() for name in COPY_KEY_NAMES}
 
 
-def backup_outputs(facts, config, member):
+def backup_outputs(facts, config, member, pages=()):
     """([(path, sha256, size)] of the tasks' delivered files of the hub's store that a copy holds, (R15), the count of
     those that it leaves out): newest task first, within BACKUP_OUTPUTS_FILES and BACKUP_OUTPUTS_BYTES, within what the
     copy's client unpacks (`unpack` below), and within the copy's fleet.json (BACKUP_MANIFEST_MAX) and central directory
     (BACKUP_DIRECTORY_MAX) that a restore reads, beside what the copy's other members take of the three: the records,
-    the facts of its manifest but `outputs`, the owner's files `config` and the central vault's member (central_member).
-    With a fixed 256 MiB kept for the last two, a fleet with more in them could have every copy refused
-    (copy_over_restore). Each file adds its entry of `files` to fleet.json (manifest_file_bytes) and its member to the
-    directory (copy_member_bytes); some 7,000 files of usual paths passed the manifest's bound, and every copy was
-    refused. A file of the mark `lost`, whose bytes the copy that this hub was restored from did not
-    hold (outputs_not_copied), is left out and counted, and so is a file with a name of the fleet's access key
-    (copy_key_file) or with a NUL, where zipfile cuts the member's name, so that it is not the one that fleet.json has
-    and can be the key's: no delivery takes a NUL, only a damaged row has one. Under LOCK, with the
-    records of the copy's moment."""
+    the facts of its manifest but `outputs`, the owner's files `config`, the central vault's member (central_member) and
+    the artifacts' files `pages` (backup_pages). With a fixed 256 MiB kept for the owner's files and that member, a
+    fleet with more in them could have every copy refused (copy_over_restore). Each file adds its entry of `files` to
+    fleet.json (manifest_file_bytes) and its member to the directory (copy_member_bytes); some 7,000 files of usual
+    paths passed the manifest's bound, and every copy was refused. A file of the mark `lost`, whose bytes the copy that
+    this hub was restored from did not hold (outputs_not_copied), is left out and counted, and so is a file with a name
+    of the fleet's access key (copy_key_file) or with a NUL, where zipfile cuts the member's name, so that it is not the
+    one that fleet.json has and can be the key's: no delivery takes a NUL, only a damaged row has one. Under LOCK, with
+    the records of the copy's moment."""
     import zipfile
-    records = q1("PRAGMA page_count")[0] * q1("PRAGMA page_size")[0]
-    # records past ZIP64_LIMIT make a copy that only a client of COPY_ZIP64 takes, and that one unpacks more
-    unpack = COPY_UNPACK_ZIP64 if records > zipfile.ZIP64_LIMIT else RESTORE_UNPACK
+    records, held = q1("PRAGMA page_count")[0] * q1("PRAGMA page_size")[0], sum(one[2] for one in pages)
+    # records past ZIP64_LIMIT make a copy that only a client of COPY_ZIP64 takes, and that one unpacks more. So do
+    # records and artifacts together that no other client unpacks: backup_pages keeps them under this for each other one
+    unpack = COPY_UNPACK_ZIP64 if records > zipfile.ZIP64_LIMIT or (
+        held and records + held > RESTORE_UNPACK - BACKUP_OUTPUTS_SPARE) else RESTORE_UNPACK
     rows = read_rows("SELECT path, sha256, size, lost FROM task_output_files ORDER BY task DESC, path")
-    # The numbers that are known only later stand at their largest here, a few bytes of margin: the records' size
-    # (backup_packed sums the file that it writes from the pinned read), and the counts of `outputs`, which
-    # backup_readable can still lower (files, bytes) or raise (left, at most every row). It also raises `bytes` where
-    # the size in a row is too small. No bound here counts that; copy_over_restore asks the bounds of the whole copy.
-    rest = copy_manifest(dict(facts, outputs={"files": BACKUP_OUTPUTS_FILES, "bytes": BACKUP_OUTPUTS_BYTES,
-                                      "left": len(rows)}),
-                         (2 ** 63 - 1, "0" * 64), config, member, [])
-    manifest = len(manifest_bytes(rest))
-    others = records + sum(one["bytes"] for name, one in rest["files"].items() if name != BACKUP_DB)
-    room = max(0, min(BACKUP_OUTPUTS_BYTES, unpack - others - BACKUP_OUTPUTS_SPARE))
-    # Only a copy whose files can pass ZIP64_LIMIT can have Zip64 (backup_packed): files of more than RESTORE_UNPACK
-    # less BACKUP_OUTPUTS_SPARE together, which the room above keeps every other copy under
-    zip64 = others + room > RESTORE_UNPACK - BACKUP_OUTPUTS_SPARE
-    directory = sum(copy_member_bytes(name, zip64) for name in [BACKUP_MANIFEST, "RESTORE.md", *rest["files"]])
+    # the counts of `outputs` at their largest: backup_readable can still lower them (files, bytes) or raise one (left,
+    # at most every row). It also raises `bytes` where the size in a row is too small. No bound here counts that;
+    # copy_over_restore asks the bounds of the whole copy.
+    manifest, directory, entries, room, zip64 = copy_measures(
+        dict(facts, outputs={"files": BACKUP_OUTPUTS_FILES, "bytes": BACKUP_OUTPUTS_BYTES, "left": len(rows)}), records,
+        config, member, pages, BACKUP_OUTPUTS_BYTES, unpack)
     kept, total = [], 0
     for r in [r for r in rows if r["lost"] is None]:    # the restored copy did not hold it: none to read now
         if "\0" in r["path"] or copy_key_file(r["path"]):     # one such file, and the clients keep nothing of the copy
             continue
         more = manifest_file_bytes(r["path"], r["sha256"], r["size"]), copy_member_bytes(r["path"], zip64)
-        if len(kept) >= BACKUP_OUTPUTS_FILES or total + r["size"] > room or \
+        if len(kept) >= min(BACKUP_OUTPUTS_FILES, BACKUP_ENTRIES_MAX - entries) or total + r["size"] > room or \
                 manifest + more[0] > BACKUP_MANIFEST_MAX or directory + more[1] > BACKUP_DIRECTORY_MAX:
             break
         kept.append((r["path"], r["sha256"], r["size"]))
@@ -4275,18 +4309,34 @@ def backup_outputs(facts, config, member):
     return kept, len(rows) - len(kept)
 
 
-def copy_manifest(facts, records, config, member, stored):
+def copy_manifest(facts, records, config, member, stored, pages=()):
     """fleet.json of a copy, as an object (manifest_bytes): its `facts`, and `files`, each member's size and SHA-256:
     the records' (records: (size, sha256)), the owner's files `config`, the central vault's member (central_member,
-    or None) and the tasks' delivered files `stored` (backup_outputs). backup_packed writes it, and backup_outputs
-    counts with it, so the two cannot differ."""
+    or None), the tasks' delivered files `stored` (backup_outputs) and the artifacts' files `pages` (backup_pages),
+    which a packed copy names in its `packed` (backup_packed). backup_packed writes it, and backup_outputs counts with
+    it, so the two cannot differ."""
+    brought = {name: {"bytes": size, "sha256": sha} for name, sha, size, _data, _row in pages}
+    if "packed" in facts and brought:
+        facts, brought = dict(facts, packed=dict(facts["packed"], pages=brought)), {}
     return dict(facts,
                 files={BACKUP_DB: {"bytes": records[0], "sha256": records[1]},
                        **{BACKUP_CONFIG + path: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
                           for path, data in config.items()},
                        **({CENTRAL_MEMBER: {"bytes": len(member), "sha256": hashlib.sha256(member).hexdigest()}}
                           if member else {}),
-                       **{path: {"bytes": size, "sha256": sha} for path, sha, size in stored}})
+                       **{path: {"bytes": size, "sha256": sha} for path, sha, size in stored}, **brought})
+
+
+def sizes_stated(listed):
+    """{name: the bytes} that a copy's fleet.json states of the members `listed`; 0 for one that states none."""
+    return {name: says["bytes"] if isinstance(says, dict) and type(says.get("bytes")) is int else 0
+            for name, says in listed.items()}
+
+
+def copy_listed(manifest):
+    """{name: {bytes, sha256}} of each member of a copy that its fleet.json lists: `files`, and the artifacts' files of
+    a packed copy (copy_manifest)."""
+    return {**manifest["files"], **manifest.get("packed", {}).get("pages", {})}
 
 
 def central_member(export):
@@ -4310,7 +4360,8 @@ def copy_member_bytes(name, zip64=False):
     its header of 4 bytes and three fields of 8, because the packed sizes, and so the places, are known only as the
     copy is written."""
     import zipfile
-    return zipfile.sizeCentralDir + len(zipfile.ZipInfo(name).filename.encode("utf-8")) + (4 + 3 * 8 if zip64 else 0)
+    named = len(zipfile.ZipInfo(name).filename.encode("utf-8"))
+    return zipfile.sizeCentralDir + named + (COPY_ZIP64_FIELD if zip64 else 0)
 
 
 def backup_readable(stored):
@@ -4358,14 +4409,17 @@ def backup_packed(read, folder, zip64=False):
     the file for the zip. A disk can give other bytes then and report no fault: a copy whose zip got other bytes than
     fleet.json states is refused (503). A packed copy's records are read once, for their own sums and for their member:
     bytes that the disk gives wrong there are in both, and nothing here sees them.
-    A task's
-    delivered file of the store goes in when its blob reads whole (backup_readable). backup_read's pins of those files
-    end here, also when it fails."""
+    A task's delivered file of the store goes in when its blob reads whole (backup_readable), and an artifact when each
+    of its files does (pages_ahead). backup_read's pins of the tasks' files end here, also when it fails.
+
+    The artifacts of a packed copy are in `packed` of fleet.json and not in `files` (copy_listed): the app that needs
+    such a copy refuses a name in `files` that it does not know, at the restore, when the old machine is gone; and a hub
+    of before this refuses a `packed` with a key that it does not know, so it does not lose them without a word."""
     import zipfile
     export, (records, pinned), config, facts = read
     try:
         config = dict(config)
-        stored = config.pop(BACKUP_STORED, [])
+        stored, (pages, left) = config.pop(BACKUP_STORED, []), config.pop(BACKUP_PAGES, ([], []))
         if pinned is not None:
             try:
                 records_file(pinned[0], folder)
@@ -4377,11 +4431,11 @@ def backup_packed(read, folder, zip64=False):
         member, small = central_member(export), None
         if "packed" in facts:
             small = os.path.join(folder, COPY_PACKED)
-            facts = dict(facts, packed=records_packed(records, small,
-                                                      sum(map(len, config.values())) + len(member or b"")))
+            others = sum(map(len, config.values())) + len(member or b"")
+            facts = dict(facts, packed=records_packed(records, small, others))
+            pages, over = pages_within(pages, RESTORE_UNPACK - BACKUP_OUTPUTS_SPARE - others - facts["packed"]["bytes"])
+            left = left + over
         size, digest = file_digest(records)
-        manifest = copy_manifest(facts, (size, digest), config, member, stored)
-        notes = restore_notes(manifest).encode()
         packed = os.path.join(folder, COPY_ZIP)
 
         def put(zf, info, path, stated, large=False):
@@ -4395,6 +4449,8 @@ def backup_packed(read, folder, zip64=False):
                                    "backup was made. Try again. If it happens again, the disk may be failing.")
 
         def pack(out, large):
+            """The zip into `out`; the row of `pages` of an artifact with a file that no longer reads whole, which ends
+            it, or None."""
             # The zip's own level counts only for a member that is opened by its name, the packed one: its bytes do not
             # get smaller again, and level 0 costs a twentieth of the time of the default. A ZipInfo has its own level.
             with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, allowZip64=zip64,
@@ -4414,6 +4470,13 @@ def backup_packed(read, folder, zip64=False):
                     put(zf, info, records, (size, digest), large)
                 if small:
                     put(zf, facts["packed"]["name"], small, (facts["packed"]["bytes"], facts["packed"]["sha256"]))
+                for name, sha, held, data, row in pages:    # a file at a time, each at most PAGE_FILE_MAX
+                    data = page_bytes(sha, held) if data is None else data
+                    if data is None:
+                        return row
+                    info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    zf.writestr(info, data)
                 for path, sha, _size in stored:     # R15: each in pieces from the store, never whole in memory
                     info = zipfile.ZipInfo(path, date_time=(1980, 1, 1, 0, 0, 0))
                     info.compress_type = zipfile.ZIP_DEFLATED
@@ -4427,18 +4490,30 @@ def backup_packed(read, folder, zip64=False):
 
         with os.fdopen(os.open(packed, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w+b") as out:
             large = size > zipfile.ZIP64_LIMIT
-            try:
-                pack(out, large)
-            # zipfile's two errors of a size that needs Zip64: with allowZip64 off, a directory or a member past
-            # ZIP64_LIMIT (LargeZipFile); and a member opened with no Zip64 header that packs to more (RuntimeError)
-            except (zipfile.LargeZipFile, RuntimeError):
-                if not zip64:
-                    raise Refusal(413, code="copy_over_format") from None
-                if large:       # once more, with the header, for records that pack to more than ZIP64_LIMIT
-                    raise
+            while True:
+                if pages or left:
+                    facts = dict(facts, pages=pages_facts(pages, left))
+                manifest = copy_manifest(facts, (size, digest), config, member, stored, pages)
+                notes = restore_notes(manifest).encode()
+                try:
+                    gone = pack(out, large)
+                # zipfile's two errors of a size that needs Zip64: with allowZip64 off, a directory or a member past
+                # ZIP64_LIMIT (LargeZipFile); and a member opened with no Zip64 header that packs to more (RuntimeError)
+                except (zipfile.LargeZipFile, RuntimeError):
+                    if not zip64:
+                        raise Refusal(413, code="copy_over_format") from None
+                    if large:       # once more, with the header, for records that pack to more than ZIP64_LIMIT
+                        raise
+                    large = True
+                else:
+                    if gone is None:
+                        break
+                    # its file read whole a moment ago (pages_ahead), and the zip's first member, fleet.json, has it
+                    pages, left = [one for one in pages if one[4]["id"] != gone["id"]], [*left, (gone, "damaged")]
                 out.seek(0)
                 out.truncate()
-                pack(out, True)
+        if left:
+            pages_left_said(facts["pages"])
         os.remove(records)
         if small:
             os.remove(small)
@@ -4559,7 +4634,7 @@ def copy_over_restore(path, manifest, zip64=False):
     records of a raw image with secure_delete and no VACUUM pack 8:1 to 30:1, so a fleet can state more than that in a
     small copy, and its copy would be refused only at the restore, when the old machine is gone. The zip is read from
     its end and its central directory alone (zip_file_shape)."""
-    files, most = sum(entry["bytes"] for entry in manifest["files"].values()), RESTORE_UNPACK
+    files, most = sum(entry["bytes"] for entry in copy_listed(manifest).values()), RESTORE_UNPACK
     if "packed" in manifest:        # a member too, which `files` does not name
         files += manifest["packed"]["bytes"]
     if zip64:
@@ -4588,10 +4663,10 @@ def copy_over_restore(path, manifest, zip64=False):
 def backup_bundle(folder, central=None, zip64=False, packed=False):
     """One copy of this fleet into `folder`, for a caller that holds LOCK for all of it: (the zip's path, its
     manifest), with the arguments of backup_read and backup_packed. ui_backup holds LOCK for backup_read only."""
-    return backup_packed(backup_read(folder, central, packed), folder, zip64)
+    return backup_packed(backup_read(folder, central, packed, zip64), folder, zip64)
 
 
-def read_bundle(path, records_into):
+def read_bundle(path, records_into, ready=None):
     """The copy at `path`, read and checked: {manifest, records, records_bytes, config, central}. It refuses anything it
     cannot stand behind, because what comes next replaces a fleet. Nothing here trusts a name or a size in the zip:
     every member is read and its SHA-256 is compared with the manifest's. records is `records_into`, the file into
@@ -4602,18 +4677,42 @@ def read_bundle(path, records_into):
     store (CENTRAL_MEMBER) as the copy carries it, or None: it is never a file a restore writes, and the hub never opens
     it.
 
+    The artifacts' files wait in a folder of their own beside the records and go into the hub's store (pages_stored)
+    only when all of this passed, and `ready`, the caller's own check of what this returns, which refuses the copy as
+    well: a copy that is refused leaves no page in the store. A start removes what a killed hub left of that folder
+    (copy_leftovers_gone). An artifact that is not whole here after that refuses nothing: the hub's log names it.
+
     The configuration members are read into memory, each no further than its stated size and one byte: together with
     the records they stay inside the room on the disk (restore_room), and together inside RESTORE_MEMORY."""
+    import tempfile
     try:
-        return bundle_read(path, records_into)
+        with tempfile.TemporaryDirectory(prefix=COPY_PART, dir=os.path.dirname(os.path.abspath(records_into)),
+                                         ignore_cleanup_errors=True) as waiting:
+            bundle, pages, kits = bundle_read(path, records_into, waiting)
+            if ready is not None:
+                ready(bundle)
+            pages_stored(pages, kits, waiting)
+        with records_opened(records_into) as records:
+            short, newer = pages_short(records)
+        if short:
+            print(f"WARNING: this hub does not hold the files of {', '.join(f'PG-{pid}' for pid in short)} whole after "
+                  f"the read of a copy of the fleet. A restore of it brings back the title and the rows of each such "
+                  f"artifact, and it stays closed until its agent writes a new version of it.", flush=True)
+        if newer:
+            print(f"WARNING: {', '.join(f'PG-{pid}' for pid in newer)} of a copy of the fleet needs a newer "
+                  f"Founderizer. This hub holds the files of each such artifact whole, and it stays closed here until "
+                  f"the hub has the release that made it.", flush=True)
+        return bundle
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
             os.remove(records_into)
         raise
 
 
-def bundle_read(path, records_into):
-    """read_bundle's work, which leaves the records' file to read_bundle on a refusal."""
+def bundle_read(path, records_into, waiting):
+    """read_bundle's work, which leaves the records' file to read_bundle on a refusal: (what read_bundle returns,
+    {(sha256, size)} of the artifacts' files that the store takes from the folder `waiting`, their kits), the last two
+    for pages_stored."""
     import zipfile
     with contextlib.ExitStack() as stack:
         try:
@@ -4652,16 +4751,20 @@ def bundle_read(path, records_into):
         # records made the hub unpack them and held 128 MiB. Together they stay inside the room on the disk of the
         # records, and those held in memory inside RESTORE_MEMORY, so each read below, of its stated size and one byte,
         # is inside them too.
-        stated = {name: says["bytes"] if isinstance(says, dict) and type(says.get("bytes")) is int else 0
-                  for name, says in listed.items()}
+        stated = sizes_stated(listed)
         packed = packed_stated(manifest, stated, zf)
-        files = sum(max(0, size) for size in stated.values()) + (packed["records"]["bytes"] if packed else 0)
+        if packed and "pages" in packed:        # the artifacts' files of a packed copy, read as those of `files`
+            listed = copy_listed(manifest)
+            stated = sizes_stated(listed)
+        # an artifact's member of a size that none has is not read below, so its number asks for no room either
+        files = sum(max(0, size) for name, size in stated.items() if size <= PAGE_FILE_MAX or
+                    not page_backup_member(name)) + (packed["records"]["bytes"] if packed else 0)
         memory = restore_memory(stated)
         if memory > RESTORE_MEMORY:
             raise Refusal(422, f"this copy states {-(-memory // MIB):,} MiB of files that a restore holds in memory, "
                                f"and a restore holds at most {RESTORE_MEMORY // MIB:,} MiB")
         restore_room(os.path.dirname(os.path.abspath(records_into)), files)
-        read = {}
+        read, kits, kit_files, pages = {}, {}, {}, {}
         for name, says in listed.items():
             if name.startswith(BACKUP_CONFIG) and COPY_KEY_NAME.match(name) and \
                     CONFIG_PLACES.match(name[len(BACKUP_CONFIG):]):
@@ -4672,23 +4775,31 @@ def bundle_read(path, records_into):
             if name not in (BACKUP_DB, CENTRAL_MEMBER) and not output and not page_member and not (
                     name.startswith(BACKUP_CONFIG) and CONFIG_FILES.match(name[len(BACKUP_CONFIG):])):
                 raise Refusal(422, f"this copy carries {name}, which is not a file a restore may write")
+            if page_member:
+                # A file that is not there, or that is not the one of the manifest, is not kept, and the restore goes
+                # on: its artifact stays closed (pages_short names it), and one artifact does not keep a fleet from
+                # its owner on the day when the old machine is gone
+                pid, rel = PAGE_BACKUP_PREFIX.match(name).groups()
+                try:
+                    if name not in names or not isinstance(says, dict) or type(says.get("bytes")) is not int or not (
+                            0 <= says["bytes"] <= PAGE_FILE_MAX) or not (
+                            isinstance(says.get("sha256"), str) and PAGE_SHA.fullmatch(says["sha256"])) or \
+                            says["bytes"] != zf.getinfo(name).file_size:
+                        raise Refusal(422, "not the file that the copy's manifest describes")
+                    with zf.open(name) as entry:
+                        if page_path_reserved(rel):     # of its kit, and no file of the artifact's own: kits_restored
+                            kit_file_read(entry.read, says["bytes"], says["sha256"], kit_files)
+                            kits.setdefault(int(pid), {})[rel] = says["sha256"]
+                        else:
+                            page_write_stream(entry.read, says["bytes"], says["sha256"], waiting)
+                            pages[int(pid), rel] = says["sha256"], says["bytes"]
+                except (Refusal, zipfile.BadZipFile, zlib.error, EOFError, ValueError):
+                    pass
+                except OSError as e:        # a full disk is no fault of one artifact
+                    raise Refusal(503, f"the hub cannot keep {name} of this copy now: {e.strerror or e}") from None
+                continue
             if name not in names:
                 raise Refusal(422, f"this copy lists {name} and does not carry it")
-            if page_member:
-                if not isinstance(says, dict) or type(says.get("bytes")) is not int or not (
-                        0 <= says["bytes"] <= PAGE_FILE_MAX) or not (
-                        isinstance(says.get("sha256"), str) and PAGE_SHA.fullmatch(says["sha256"])):
-                    raise Refusal(422, f"{name} in this copy is not the file its own manifest describes")
-                if stated[name] != zf.getinfo(name).file_size:
-                    raise Refusal(422, f"{name} in this copy is not the file its own manifest describes")
-                try:
-                    with zf.open(name) as entry:
-                        page_write_stream(entry.read, max(0, stated[name]), says["sha256"])
-                except Refusal:
-                    raise Refusal(422, f"{name} in this copy is not the file its own manifest describes") from None
-                except (zipfile.BadZipFile, zlib.error, EOFError, ValueError):
-                    raise Refusal(422, "this file is not a copy of a fleet") from None
-                continue
             if output:
                 if not isinstance(says, dict) or not (isinstance(says.get("sha256"), str) and
                                                       BLOB_SHA.fullmatch(says["sha256"])):
@@ -4743,10 +4854,11 @@ def bundle_read(path, records_into):
             if not row or not row[0]:
                 raise Refusal(422, "the records in this copy carry no fleet id, so they are not a fleet")
             manifest["fleet_id"] = row[0]
+            pages, kits = pages_restored(check, pages), kits_restored(check, kits, kit_files)
     except sqlite3.Error as e:
         raise Refusal(422, f"the records in this copy cannot be opened: {e}") from None
     return {"manifest": manifest, "records": records_into, "records_bytes": records_bytes, "central": central,
-            "config": {name[len(BACKUP_CONFIG):]: data for name, data in read.items()}}
+            "config": {name[len(BACKUP_CONFIG):]: data for name, data in read.items()}}, pages, kits
 
 
 def records_unpacked(entry, into, most):
@@ -4774,7 +4886,8 @@ def packed_stated(manifest, stated, zf):
     hub would then restore another fleet from the same copy. The zip holds the member once, with the size that `packed`
     states, and BACKUP_DB is no larger than a database with no record (BACKUP_POINTER_MAX). The two sizes stay inside
     what a hub makes, whatever the room on the disk: a member of at most RESTORE_UNPACK bytes, and records of at most
-    COPY_UNPACK_ZIP64.
+    COPY_UNPACK_ZIP64. `pages`, which only a copy with artifacts has (copy_manifest), names files of artifacts that
+    `files` does not name, and nothing else.
 
     The member's name says its form: xz's, or gzip's, which the packed copies of the first releases have. No hub writes
     a member of one of these names that `packed` does not name. It can hold another fleet than the one that would come
@@ -4788,7 +4901,7 @@ def packed_stated(manifest, stated, zf):
     if "packed" not in manifest:
         return None
     name = BACKUP_DB_GZIP if named == BACKUP_DB_GZIP else BACKUP_DB_PACKED      # another name: no such member
-    if not isinstance(whole, dict) or set(says) != {"name", "bytes", "sha256", "records"} or \
+    if not isinstance(whole, dict) or set(says) - {"pages"} != {"name", "bytes", "sha256", "records"} or \
             set(whole) != {"bytes", "sha256"} or \
             any(type(one["bytes"]) is not int or not 1 <= one["bytes"] <= most or not isinstance(one["sha256"], str) or
                 not BLOB_SHA.fullmatch(one["sha256"])
@@ -4796,6 +4909,9 @@ def packed_stated(manifest, stated, zf):
             [info.file_size for info in zf.infolist() if info.filename == name] != [says["bytes"]] or \
             stated[BACKUP_DB] > BACKUP_POINTER_MAX:
         raise Refusal(422, f"{name} in this copy is not the file its own manifest describes")
+    pages = says.get("pages", {})
+    if not isinstance(pages, dict) or any(not page_backup_member(one) or one in stated for one in pages):
+        raise Refusal(422, "this copy names files of artifacts that a restore may not write")
     if name == BACKUP_DB_PACKED and lzma is None:
         raise Refusal(422, f"Founderizer cannot unpack {name} of this copy on this server, because the Python here has "
                            f"no lzma module. Restore the copy on a server whose Python has it")
@@ -5396,6 +5512,13 @@ def restore_settled(request_id, asked, client, replace):
     return None
 
 
+def restore_ready(bundle):
+    """read_bundle's `ready` of each restore: the copy's team is one that this hub can run (restored_team), asked before
+    a file of the copy goes into the hub's store. The staging asks again, and writes that answer (bundle_staged)."""
+    with LOCK:
+        restored_team(bundle)
+
+
 def stage_restore(path, db_path, commit, replace=False):
     """Put the copy at `path` back: the owner's configuration onto the configuration ref now, and the records beside
     the database for the next start to take (take_restore).
@@ -5423,7 +5546,7 @@ def bundle_unpacked(path, db_path):
                 lines_told(unpublished_aside(db_path, copy), lambda line: log("hub", line))
     except OSError as e:
         raise not_cleared(e) from None
-    return read_bundle(path, db_path + RESTORE_SUFFIX + ".part")
+    return read_bundle(path, db_path + RESTORE_SUFFIX + ".part", restore_ready)
 
 
 def part_gone(db_path):

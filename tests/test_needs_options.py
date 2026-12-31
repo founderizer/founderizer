@@ -1242,9 +1242,9 @@ class Talk(NeedsCase):
         q_dedup, d_dedup, _ = quoted(f"Is T-{later} done?", details="Dev asks: is “Fix the weekly report” done?")
         self.assertIsNone(q_dedup)
         self.assertEqual(d_dedup, "Dev asks: is “Fix the weekly report” done?")
-        # bugs (before the agent artifacts open): an artifact's PG-<n> stays as it is written where the asker can read
-        # the artifact, which the owner knows by its title; or the title of an artifact that the asker cannot read
-        # reaches the card, which its raiser reads too
+        # bugs (before the agent artifacts open): an artifact's PG-<n> stays as it is written where the asker keeps the
+        # artifact, which the owner knows by its title; or the title of an artifact that the asker does not keep
+        # reaches the card, which its raiser reads too, also when an old share of it names the asker
         pages = {name: hub.ins("INSERT INTO pages(keeper, name, title, created, updated) VALUES(?,?,?,?,?)",
                                (keeper, name, title, t0, t0))
                  for keeper, name, title in (("dev", "prices", "Shop *price* list"), ("ops", "plan", "Launch plan"),
@@ -1254,7 +1254,7 @@ class Talk(NeedsCase):
         q_pages, _, _ = quoted(f"Do I use PG-{pages['prices']} or the artifact PG-{pages['plan']}? "
                                f"Not PG-{pages['pay']}.")
         self.assertEqual(q_pages, [{"agent": "dev", "text": f"Do I use “Shop price list” or the artifact "
-                                                             f"“Launch plan”? Not PG-{pages['pay']}."}])
+                                                             f"PG-{pages['plan']}? Not PG-{pages['pay']}."}])
 
 
 class Steps(NeedsCase):

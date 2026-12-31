@@ -69,10 +69,24 @@ BUILT_IN_APP = "founderizer"
 # design 4, S9; agent-sharing-spec.md 5.7). Only the owner's answer, or the end of its invite, closes it: no agent
 # reads its answer, withdraws it, replaces it or talks under it.
 JOIN_KIND = "join"
+# The kind of a Needs-you item that is the card of an artifact: what a yes to it does is what that app does. Nothing
+# raises one yet; the rule of who answers it stands first (page_need_held).
+PAGE_NEED_KIND = "page"
+PAGE_NO_TALK = "the card of an artifact takes an answer and no message under it"        # need_unclarified's line of it
+PAGE_NEED_HELD = ("Answer this card in Founderizer, on the owner’s computer or a registered device. AI agents and "
+                  "other programs can’t answer it.")
 JOIN_ENDED = "Ended"            # the answer of a join item that the end of its invite or of its link closed (D68 c, d)
 JOIN_NO_TALK = "a join item takes the code or Refuse"      # need_unclarified's line of it (the area Needs-you)
 JOIN_HUB_ONLY = ("N-{nid} is the hub's own item of a device that asks to join: only the owner's answer, or the end of "
                  "its invite, closes it.")
+
+
+def page_need_held(need, hand):
+    """Why the Needs-you item `need` takes no answer from `hand` (request_hand), or None. The card of an artifact takes
+    each of its answers, a No too, from a person in Founderizer's own screen or on an enrolled device alone: never from
+    the owner's AI tools (owner_tool), which open no artifact, nor from a program, a connected app or a chat app. The
+    other cards keep their own rules."""
+    return PAGE_NEED_HELD if need["kind"] == PAGE_NEED_KIND and hand not in ("app", "device") else None
 
 
 def conversation_place(conv):
@@ -511,6 +525,9 @@ def owner_message_rows(request_id, kind, need, value, client, recipient, replace
     if origin or connection:
         place = OWNER_COMPUTER_PLACE
     hand = request_hand(client, device, connection, origin, session)
+    held = page_need_held(need, hand) if need is not None else None     # each route asks before; no later one forgets
+    if held:
+        raise Refusal(403, held)
     if need is not None and need["kind"] == JOIN_KIND:     # Teams design 4, S9 (C26): before any word goes to an agent
         return join_answer_rows(request_id, kind, need, value, chosen, client, recipient, t0, connection, hand,
                                 session, place)

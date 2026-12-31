@@ -88,6 +88,13 @@ class PageCase(DrawsCase):
             )
         return phone_key
 
+    def drawing_phone(self):
+        """An enrolled phone whose app says that it draws artifacts: each route under /ui/pages asks the app that calls
+        (pages_for)."""
+        phone_key = self.enroll_phone()
+        self.read(source=test_mobile.PHONE, token=phone_key, draws="pages", path="/ui/mobile")
+        return phone_key
+
     def raw_call(self, path, body=None, source=MAC, token=KEY, headers=None, method=None):
         hdrs = {}
         if source:
@@ -306,9 +313,10 @@ class PageRoutes(PageCase):
         """POST /ui/pages/PG-<id>/rows accepts only hand 'app' or 'device', refuses tool/job/other with 403, enforces
         120/min rate limit, commits inside area('quiet') without waking /ui/wait, and wakes twin /ui/pages/.../wait."""
         self.open_pages()
-        phone_key = self.enroll_phone()
+        phone_key = self.drawing_phone()
         pid = self.seed_artifact()
-        self.assertIn("/ui/pages/{}/rows", owner_mcp.NOT_TOOLS)
+        for route in ("rows", "controls", "press"):
+            self.assertIn(f"/ui/pages/{{}}/{route}", owner_mcp.NOT_TOOLS)
 
         # Disallowed hands -> 403
         for label, extra in (
@@ -413,9 +421,9 @@ class PageRoutes(PageCase):
         code, _, rows_all = self.json_call(f"/ui/pages/PG-{pid}/rows?db={DB}")
         self.assertEqual(code, 200)
         self.assertEqual(rows_all["lists"]["notes"][0]["value"], "from-mac")
-        self.assertEqual(rows_all["lists"]["notes"][0]["hand"], "app")
+        self.assertEqual([rows_all["lists"]["notes"][0][k] for k in ("channel", "hand")], ["page", None])
         self.assertTrue(rows_all["lists"]["events"][0]["struck"])
-        self.assertEqual(rows_all["lists"]["events"][0]["hand"], "device")
+        self.assertEqual([rows_all["lists"]["events"][0][k] for k in ("channel", "hand")], ["page", None])
         code, _, rows_one = self.json_call(f"/ui/pages/PG-{pid}/rows?db={DB}&list=notes")
         self.assertEqual(code, 200)
         self.assertEqual(list(rows_one["lists"].keys()), ["notes"])
@@ -592,14 +600,13 @@ class PageRoutes(PageCase):
         free = [sql for sql, held in seen if not held and page_sql.search(sql)]
         for table in ("FROM pages", "FROM page_versions", "FROM page_files", "FROM page_lists", "FROM page_rows"):
             self.assertTrue(any(table in sql for sql in free), table)
-        # and none reads a table of them whole, but the list of every artifact, which is its answer
-        self.assertEqual(planned(self, calls, whole=("SELECT * FROM pages ORDER BY updated DESC, id DESC",)), codes)
+        self.assertEqual(planned(self, calls), codes)       # and none reads a table of them whole
 
     def test_device_page_exact_routes(self):
         """DEVICE_PAGE admits only the exact artifact read/file/rows/wait routes on an enrolled device and refuses
         every other path or method under /ui/pages/ with 403 device_not_allowed."""
         self.open_pages()
-        phone_key = self.enroll_phone()
+        phone_key = self.drawing_phone()
         pid = self.seed_artifact()
         for method, path in (
             ("GET", f"/ui/pages?db={DB}"),

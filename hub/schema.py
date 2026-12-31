@@ -873,6 +873,7 @@ def migrate(schema_stepped=False):
     made, page_columns = tables_made(), {r["name"] for r in q("PRAGMA table_info(pages)")}
     for name, words in PAGE_KEPT_TRIGGERS.items():
         kept_triggers({name: words}, page_trigger_ready(words, made, page_columns), problems)
+    kept_triggers(PAGES_LIST_TRIGGERS, "removed" in page_columns, problems)
     # A duty is a title, a sentence and an agent that holds it (owner direction, 19 October 2026). A database that
     # still carries the reaction time and the two authority lists loses those columns here.
     try:
@@ -1025,6 +1026,10 @@ def migrate(schema_stepped=False):
         "CREATE INDEX IF NOT EXISTS page_versions_kit ON page_versions(kit_major, page) WHERE kit_major <> 1",
         "CREATE INDEX IF NOT EXISTS page_shares_level ON page_shares(level, page) WHERE level <> 'open'",
         "CREATE INDEX IF NOT EXISTS page_shares_page ON page_shares(page)",
+        # GET /ui/pages, of all agents and of one: the artifacts that the store holds, newest updated first. Each read
+        # is a range of one of these from its cursor on, with no sort: the rows of removed artifacts only grow
+        "CREATE INDEX IF NOT EXISTS pages_listed ON pages(updated, id) WHERE removed IS NULL",
+        "CREATE INDEX IF NOT EXISTS pages_keeper_listed ON pages(keeper, updated, id) WHERE removed IS NULL",
         # what people hold of the artifacts' bytes (page_people_bytes): the artifacts, the versions and the counted rows
         # of the sessions that a person's words drove
         "CREATE INDEX IF NOT EXISTS pages_made_by ON pages(made_by) WHERE made_by IS NOT NULL AND removed IS NULL",
@@ -1259,6 +1264,12 @@ def migrate(schema_stepped=False):
     except Exception as e:      # the start goes on; the fill runs again at the next one (its mark was not written)
         problems.append(f"the artifacts' byte counts: {e}")
     egress_local_merge(problems)        # the outgoing gate's rows of the own machine's ports, from before they were one
+    try:
+        # the old shares of artifacts, also those that an earlier release gave after a rollback: before each other step
+        # that takes a share away (pages_spent_fill), so that the log names every one that ended
+        page_shares_end()
+    except Exception as e:      # the start goes on: no reader takes a share as a right, and the next start tries again
+        problems.append(f"the old shares of artifacts: {e}")
     try:
         pages_spent_fill()      # what an older release did not leave when it removed an artifact, after a rollback
     except Exception as e:      # the start goes on, and the next one tries again
@@ -2760,7 +2771,10 @@ def start_text(agent, task_id, resume=False, note="", row=None, opening=None, fi
             # and the capability packs of its tool list, with their rules (R20): only where the list starts lean, so
             # never in a window's brief, a narrowed task, a browser step or a person's session while people.apart is on
             + ("" if first is not None or bare or apart is not None else packs_start_text(agent, task_id))
-            + (pages_start_text(agent) if kpis and not bare else "")      # and the artifacts that it keeps
+            # and the artifacts that it keeps, whose titles no session that a person's words drive reads: a follow-up of
+            # a person's task and a run of a duty for a person are such too, with people.apart on or off
+            + (pages_start_text(agent) if kpis and not bare and (task_id is None or page_session_person(
+                agent, (None, tref(task_id), None)) is None) else "")
             # and the items of its backlog that need it (spec A-204 4.5): ids and tags only, never raises
             # only where the session's tools hold the pack: no run of a duty with a person (W1), no contact's session
             + (backlog_start_text(agent) if first is None and kpis and not bare and apart is None and not w1 and

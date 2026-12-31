@@ -3226,6 +3226,7 @@ MANAGER_OPS = {
         # a proposal of the Living Company canvas's assistant (Wave 2E), which changes nothing but reads the team
         "/ui/company", "/ui/company/layout", "/ui/knowledge/access", "/ui/company/assistant/propose",
         "/ui/servers/made", "/ui/servers/made/swept", "/ui/servers/{}/install-ended", "/ui/pages/{}/rows",
+        "/ui/pages/{}/controls", "/ui/pages/{}/press",
         "fleet_read page=state", "fleet_read page=owner_chat", "fleet_read page=conversation",
         "fleet_read page=chat_stop", "fleet_read page=command", "fleet_read page=ended_tasks",
         "fleet_read page=need", "fleet_read page=needs", "fleet_read page=task_detail",
@@ -4089,6 +4090,9 @@ def phone_submit_once(data, client, need_id=None, address=None, connection=None,
             if not need:
                 return (404, refusal_words.answer("request_unknown"))
             recipient = need["by"]
+            held = page_need_held(need, hand)       # before the replay: another hand reads no answer of its own there
+            if held:
+                return (403, {"error": held})
             if need["kind"] == "secret":            # owner feature secret_requests: its secure form answers it
                 return (409, {"error": SECRET_NO_WORDS.format(id=need_id)})
             if need["conversation"] and files:      # a conversation window can open no file

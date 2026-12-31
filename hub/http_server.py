@@ -2523,6 +2523,10 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
             return self.ui_outcome(int(parts[2]))
         if len(parts) == 4 and parts[:2] == ["ui", "pages"] and PAGE_REF.fullmatch(parts[2]) and parts[3] == "rows":
             return self.ui_page_rows_post(parts[2])
+        if len(parts) == 4 and parts[:2] == ["ui", "pages"] and PAGE_REF.fullmatch(parts[2]) and parts[3] == "controls":
+            return self.ui_page_control(parts[2])
+        if len(parts) == 4 and parts[:2] == ["ui", "pages"] and PAGE_REF.fullmatch(parts[2]) and parts[3] == "press":
+            return self.ui_page_press(parts[2])
         if parts[:2] == ["helper", "events"] and len(parts) == 3:
             return self.helper_events(parts[2])
         if parts[:2] == ["helper", "control"] and len(parts) == 3:
@@ -2666,6 +2670,8 @@ class Handler(UiRoutes, UiTeamRoutes, HelperRoutes, BaseHTTPRequestHandler):
                     # Teams design 4, S9 (agent-sharing-spec.md 5.7): the code or Refuse, in Founderizer only, so that
                     # no form of the board writes a typed code into the item or to an agent
                     log("owner", f"REFUSED an answer on the board to the join item N-{nid}")      # never the words
+                elif row and answer and row["answer"] is None and page_need_held(row, None):
+                    log("owner", f"REFUSED an answer on the board to N-{nid}, the card of an artifact")
                 elif row and answer and row["answer"] is None and door_signed_answer(row, answer):
                     # the board signs nothing: a press of Run it once or of Full access on <server> here, and their
                     # words, would close the door's card and give the door no statement of the owner's key
@@ -3783,6 +3789,7 @@ def main():
     settle_owner_knowledge(restored=bool(restored))     # R15: a restore's owner files, and those still on the ref
     settle_knowledge_reads()    # once: a knowledge read of before keeps the first line of its answer (CALLS_FIRST_LINE)
     outputs_not_copied(bool(restored))                  # R15: the delivered files that the restored copy did not hold
+    page_kits_start()           # the artifacts' kits in their folder again, from the records of now
     settle_releases(ask=not restored)
     with LOCK:
         pass_held_releases()    # the rows from before the state `passed`, or from a run that this start ended

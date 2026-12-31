@@ -4223,21 +4223,23 @@ CALLS_NOT_ANSWER = f"NOT EXISTS (SELECT 1 FROM kv ak WHERE ak.k='{ANSWER_KEY}'||
 
 
 def history_refusals(a, days, start, before):
-    """calls WHERE ok=0, grouped by agent, tool and the words of the refusal. The cheapest self-diagnosis the fleet
-    has, and the table has been full of it all along. A narrowed pair's calls are in neither window
-    (CALLS_NOT_NARROWED): their words, their task and their count stay with that pair, and the two windows compare the
-    same rows. Nor are the calls of an answer task of B5's way up (CALLS_NOT_ANSWER), whose refusals can quote its
-    person's question."""
+    """calls WHERE ok=0, grouped by agent, tool and the words of the refusal (a page tool's by agent and tool alone:
+    refusal_said). The cheapest self-diagnosis the fleet has, and the table has been full of it all along. A narrowed
+    pair's calls are in neither window (CALLS_NOT_NARROWED): their words, their task and their count stay with that
+    pair, and the two windows compare the same rows. Nor are the calls of an answer task of B5's way up
+    (CALLS_NOT_ANSWER), whose refusals can quote its person's question."""
     where, args = f"ok=0 AND ts>=? AND {CALLS_NOT_NARROWED} AND {CALLS_NOT_ANSWER}", [start]
     if a.get("agent"):
         where, args = where + " AND agent=?", args + [a["agent"]]
     groups, old = {}, {}
+
+    def key_of(r):
+        return r["agent"], r["name"], "" if r["name"] in PAGE_TOOLS else normal_words(r["detail"], 10)
     for r in q(f"SELECT *, {W1_CALL_OF_RUN} w1_run FROM calls WHERE {where}", tuple(args)):
-        groups.setdefault((r["agent"], r["name"], normal_words(r["detail"], 10)), []).append(r)
+        groups.setdefault(key_of(r), []).append(r)
     for r in q(f"SELECT * FROM calls WHERE ok=0 AND ts>=? AND ts<? AND {CALLS_NOT_NARROWED} AND {CALLS_NOT_ANSWER}",
                (before, start)):
-        key = (r["agent"], r["name"], normal_words(r["detail"], 10))
-        old[key] = old.get(key, 0) + 1
+        old[key_of(r)] = old.get(key_of(r), 0) + 1
     out = [f"WHAT WAS REFUSED, the last {days} days against the {days} before them: "
            f"{moved(sum(len(v) for v in groups.values()), sum(old.values()))} refused call(s)"]
     for key, rows in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:HISTORY_ROWS]:
@@ -4248,7 +4250,7 @@ def history_refusals(a, days, start, before):
         run = any(r["w1_run"] for r in rows)        # W1 2.3: a group that holds a run's call gives no words
         out.append(f"  {who} / {key[1]}: {moved(len(rows), old.get(key))}"
                    + (f" on {', '.join(tasks[:4])}" if tasks else "")
-                   + f": {refusal_said(key[0], rows[-1]['detail'], HISTORY_DETAIL * 3, run)}")
+                   + f": {refusal_said(key[0], key[1], rows[-1]['detail'], HISTORY_DETAIL * 3, run)}")
     if len(out) == 1:
         out.append("  Nothing was refused in this window.")
     return out
@@ -4260,17 +4262,21 @@ W1_CALL_OF_RUN = ("EXISTS (SELECT 1 FROM tasks w1_c WHERE w1_c.id=calls.task AND
                   "w1_c.source_conversation IS NOT NULL)")
 
 
-def refusal_said(agent, detail, limit, run=False):
-    """The words of a refused call for a reader that is not its caller: a line of the manager's circles, or a lead's
-    or the manager's read of what was refused. A refusal can quote an argument of its call ("'<value>' is not a task
-    id"), so the refusal of an agent whose Shell box is off is not passed on: no words of its sessions go up (H7).
+def refusal_said(agent, name, detail, limit, run=False):
+    """The words of a refused call of tool `name` for a reader that is not its caller: a line of the manager's circles,
+    or a lead's or the manager's read of what was refused. A refusal can quote an argument of its call ("'<value>' is
+    not a task id"), so the refusal of an agent whose Shell box is off is not passed on: no words of its sessions go up
+    (H7).
     Nor are the words of a refusal in a run of work for one person (run; W1 2.3, piece 3b): a refusal of
-    message_contact, for example, holds the person's name and their messages. The count, the tool and the task say
-    enough to look at it."""
+    message_contact, for example, holds the person's name and their messages. Nor are those of a page tool: they can
+    say what an artifact holds, and only its keeper and the owner open it; a record of before said its title. The
+    count, the tool and the task say enough to look at it."""
     if shell_off(agent):
         return "its Shell box is off, so the words of its refusal are not passed on"
     if run:
         return "it is work for one person, whose words are that person's, so the words of its refusal are not passed on"
+    if name in PAGE_TOOLS:
+        return "only the keeper and the owner open an artifact, so the words of its refusal are not passed on"
     return clip(detail, limit)
 
 
@@ -4876,8 +4882,9 @@ def circle_chain(t):
 
 def refused_again():
     """The rows of section 4 of circles(): each group of CIRCLE_REFUSALS or more refused calls of one task, one agent
-    and one tool whose words begin the same. A group of a task that ended can be among them: the caller asks for the
-    open task again.
+    and one tool whose words begin the same; a page tool's by the tool alone, whose words nobody reads here
+    (refusal_said): two of them would be one key twice. A group of a task that ended can be among them: the caller asks
+    for the open task again.
 
     Only an open task's refusals are said, and most refused calls are of tasks that ended. So with at most
     CIRCLE_NARROW open tasks that have at most CIRCLE_NARROW refused calls together, it reads the calls of those tasks
@@ -4888,9 +4895,10 @@ def refused_again():
 
     Its statements are of one moment: the timers' pass holds LOCK for the whole check (tick_slice), and a read of the
     state has its own moment (q)."""
+    words = f"CASE WHEN name IN ({','.join('?' * len(PAGE_TOOLS))}) THEN '' ELSE SUBSTR(detail,1,?) END"
     full = ("SELECT task, agent, name, detail, COUNT(*) n FROM calls WHERE ok=0 AND task IS NOT NULL AND "
-            f"scope_person IS NULL AND {CALLS_NOT_ANSWER} GROUP BY task, agent, name, SUBSTR(detail,1,?) HAVING "
-            "n>=? ORDER BY task", (HISTORY_DETAIL, CIRCLE_REFUSALS))
+            f"scope_person IS NULL AND {CALLS_NOT_ANSWER} GROUP BY task, agent, name, {words} HAVING "
+            "n>=? ORDER BY task", (*PAGE_TOOLS, HISTORY_DETAIL, CIRCLE_REFUSALS))
     ids = [r["id"] for r in q(f"SELECT id FROM tasks WHERE {OPEN_TASK} LIMIT {CIRCLE_NARROW + 1}")]
     if not ids:
         return []
@@ -4900,7 +4908,8 @@ def refused_again():
         return q(*full)
     rows = q("SELECT task, agent, name, detail, COUNT(*) n, MIN(detail) IS MAX(detail) AS uniform FROM calls WHERE "
              f"ok=0 AND task IS NOT NULL AND scope_person IS NULL AND {of_open} AND {CALLS_NOT_ANSWER} GROUP BY task, "
-             "agent, name, SUBSTR(detail,1,?) HAVING n>=? ORDER BY task", (*ids, HISTORY_DETAIL, CIRCLE_REFUSALS))
+             f"agent, name, {words} HAVING n>=? ORDER BY task",
+             (*ids, *PAGE_TOOLS, HISTORY_DETAIL, CIRCLE_REFUSALS))
     if not all(r["uniform"] for r in rows) or len({r["task"] for r in rows}) < len(rows):
         return q(*full)
     return rows
@@ -4952,7 +4961,7 @@ def circles(t0):
             continue                # the locked window's refusals: their words and its task stay with that pair
         found.append((f"refusals:{r['task']}:{r['name']}:{r['n'] // CIRCLE_REFUSALS}",
                       f"{r['agent']} called {r['name']} on {tref(r['task'])} {r['n']} times and was refused every "
-                      f"time: {refusal_said(r['agent'], r['detail'], 160, w1_run_task(t))}"))
+                      f"time: {refusal_said(r['agent'], r['name'], r['detail'], 160, w1_run_task(t))}"))
     # 5. a case, or a task of an agent whose Shell box is off, that comes back again and again at its own times
     found += case_reminder_circles()
     # Two agents that only talk are no circle here: the talk guard refuses their next message and tells the manager

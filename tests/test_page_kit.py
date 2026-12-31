@@ -118,7 +118,7 @@ class PageKit(DrawsCase):
             vid = hub.DB.execute(
                 "INSERT INTO page_versions(page,version,total_bytes,own_bytes,own_files,made_by,created,kit_sha256) "
                 "VALUES(?,1,?,?,?,NULL,?,?)",
-                (pid, total, total, len(written), t0, hub.page_kit_sha256()),
+                (pid, total, total, sum(not rel.startswith("kit/") for rel in files), t0, hub.page_kit_sha256()),
             ).lastrowid
             for rel, sha, sz in written:
                 hub.DB.execute("INSERT INTO page_files(version_id,path,sha256,size) VALUES(?,?,?,?)",
@@ -162,6 +162,13 @@ class PageKit(DrawsCase):
         # No white primary button background
         self.assertIsNone(re.search(r"\.k-btn[^{]*\{[^}]*background\s*:\s*(?:#fff\b|#ffffff\b|white\b)", css_low))
 
+    def test_the_kit_of_this_checkout_is_one_that_a_locked_artifact_takes(self):
+        """PAGE_KITS_SHIPPED names the kit that page_kit/ holds now, last, and each kit once. The bug: a change of
+        kit.js or kit.css goes out with no entry, so each artifact with a locked layout that is written with it answers
+        410 for its kit's files."""
+        self.assertEqual(hub.PAGE_KITS_SHIPPED[-1], hub.page_kit_sha256())
+        self.assertEqual(len(set(hub.PAGE_KITS_SHIPPED)), len(hub.PAGE_KITS_SHIPPED))
+
     def test_manifest_and_file_download_with_h12_headers(self):
         """Manifest exposes kit/kit.js and kit/kit.css with verified SHA-256/size and kit=True; downloads return exact
         bytes with H12 sandbox headers on Mac and enrolled devices, and resist legacy DB shadowing."""
@@ -172,6 +179,7 @@ class PageKit(DrawsCase):
                 "INSERT OR REPLACE INTO owner_devices(device,sha256,created,kind) VALUES(?,?,?,?)",
                 ("iphone", hashlib.sha256(phone_key.encode()).hexdigest(), hub.now(), "iphone"),
             )
+        self.read(source=test_mobile.PHONE, token=phone_key, draws="pages", path="/ui/mobile")     # its app says it
         # Include a rogue kit/kit.js row directly in DB to prove hub always serves its own bundled kit
         pid = self.seed_artifact({"index.html": b"<!doctype html><p>ok</p>", "kit/kit.js": b"/* rogue */"})
 
@@ -210,10 +218,10 @@ class PageKit(DrawsCase):
         # Unlisted file under kit/ -> 404
         code, _, _ = self.json_call(f"/ui/pages/PG-{pid}/files/kit/other.js?db={DB}")
         self.assertEqual(code, 404)
-        # A page with no version yet has no kit file, and the words name the file as the file and the page as the page
+        # A page whose records name no version is not whole, so it gives no kit file either
         hub.q("UPDATE pages SET current_version=0 WHERE id=?", (pid,))
         code, _, said = self.json_call(f"/ui/pages/PG-{pid}/files/kit/kit.js?db={DB}")
-        self.assertEqual((code, said["error"]), (404, f"File kit/kit.js is missing from PG-{pid}."))
+        self.assertEqual((code, said["error"]), (410, hub.PAGE_FILES_GONE))
 
     def test_upload_refuses_kit_prefix(self):
         """write_page / POST /helper/pages/<agent> refuses any agent file path under kit/ (case-insensitive)."""

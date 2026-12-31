@@ -379,7 +379,7 @@ DEVICE_PAGE = re.compile(
     r"/ui/pages(?:/PG-[1-9][0-9]{0,17}(?:/(?:rows|wait|"
     r"files/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)*)))?)?"
 )
-DEVICE_PAGE_WRITE = re.compile(r"/ui/pages/PG-[1-9][0-9]{0,17}/rows")
+DEVICE_PAGE_WRITE = re.compile(r"/ui/pages/PG-[1-9][0-9]{0,17}/(?:rows|controls|press)")
 
 
 def owner_devices():
@@ -674,7 +674,7 @@ def device_may(path, method):
         return True
     if method == "GET" and DEVICE_PAGE.fullmatch(path):        # exact artifact read/wait/file routes (H16)
         return True
-    if method == "POST" and DEVICE_PAGE_WRITE.fullmatch(path):  # exact artifact row write route (H16)
+    if method == "POST" and DEVICE_PAGE_WRITE.fullmatch(path):  # exact artifact row and press routes (H16)
         return True
     return any(method in methods and (path == p or path.startswith(p + "/")) for p, methods in DEVICE_PATHS)
 

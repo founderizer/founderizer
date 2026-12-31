@@ -18,10 +18,12 @@ from test_report_up import Base
 MOST = 256                          # open tasks, and refused calls of theirs, up to which the short read decides
 COUNTS = (0, 1, MOST, MOST + 1)
 SAME = "The vault refused this login for this session and names it x"        # 60 characters
-# The statement of section 4 before refused_again, word for word. It still decides wherever the short read does not.
+# The statement of section 4 before refused_again, word for word, but for the page tools: their refusals are one group
+# for each tool, whatever their words (refusal_said). It still decides wherever the short read does not.
 FULL = ("SELECT task, agent, name, detail, COUNT(*) n FROM calls WHERE ok=0 AND task IS NOT NULL AND "
-        f"scope_person IS NULL AND {hub.CALLS_NOT_ANSWER} GROUP BY task, agent, name, SUBSTR(detail,1,?) HAVING "
-        "n>=? ORDER BY task")
+        f"scope_person IS NULL AND {hub.CALLS_NOT_ANSWER} GROUP BY task, agent, name, CASE WHEN name IN "
+        f"({','.join('?' * len(hub.PAGE_TOOLS))}) THEN '' ELSE SUBSTR(detail,1,?) END HAVING n>=? ORDER BY task")
+ARGS = (*hub.PAGE_TOOLS, hub.HISTORY_DETAIL, hub.CIRCLE_REFUSALS)
 # Which statement of the check a text is: the ids of the open tasks, whether their refused calls are too many, and
 # their groups alone.
 OPEN, PROBE, SHORT, WHOLE = "open tasks", "too many?", "their refusals", "every refusal"
@@ -35,13 +37,13 @@ def load_tests(_loader, _tests, _pattern):
 def refusals_of_before():
     """What section 4 of circles() found before refused_again: its statement and its loop, word for word."""
     found = []
-    for r in hub.q(FULL, (hub.HISTORY_DETAIL, hub.CIRCLE_REFUSALS)):
+    for r in hub.q(FULL, ARGS):
         t = hub.q1(f"SELECT * FROM tasks WHERE id=? AND {hub.OPEN_TASK}", (r["task"],))
         if not t or hub.narrowed_from(t, None):
             continue
         found.append((f"refusals:{r['task']}:{r['name']}:{r['n'] // hub.CIRCLE_REFUSALS}",
                       f"{r['agent']} called {r['name']} on {hub.tref(r['task'])} {r['n']} times and was refused every "
-                      f"time: {hub.refusal_said(r['agent'], r['detail'], 160, hub.w1_run_task(t))}"))
+                      f"time: {hub.refusal_said(r['agent'], r['name'], r['detail'], 160, hub.w1_run_task(t))}"))
     return found
 
 
@@ -85,7 +87,7 @@ class Refusals(Base):
         return ran
 
     def kind(self, sql, args):
-        if sql == FULL and tuple(args) == (hub.HISTORY_DETAIL, hub.CIRCLE_REFUSALS):
+        if sql == FULL and tuple(args) == ARGS:
             return WHOLE
         if sql.startswith("SELECT id FROM tasks WHERE ") and sql.endswith(f" LIMIT {MOST + 1}"):
             return OPEN

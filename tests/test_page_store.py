@@ -2,13 +2,14 @@
 - APP_DRAWS['pages'] and pages_open() (closed on a keyless hub, H6, and while any owner app has not advertised pages)
 - artifact store tables, ~/.fleet/pages/ isolation from ~/.fleet/attachments/ (H1), version budget + file sweep
 - agent rename, agent removal keeper transfer (H9), and person removal clearing shares/rows (Teams D24, D69)
-- hub restore (read_bundle) accepts streamed pages/PG-<id>/<file> members (H4 release 1; backup writes none yet), by
+- hub restore (read_bundle) accepts streamed pages/PG-<id>/<file> members (H4 release 1), by
   the one name rule of app/vectors/page-box.json, which the Mac's check of a copy reads too (C5)."""
 import hashlib
 import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -52,14 +53,66 @@ def wall_bindings(name):
     }
 
 
-def hub_files_text():
-    """Each file of the hub that a start can run, as one text: every .py file under hub/, found by a list of the folder,
-    and the launcher hub.py. Not leftovers.hub_source(), which is hub/__init__.py and its PARTS (the parts in their
-    order, which other tests read): the service's hub/__main__.py (`python3 -m hub`) and a start by the path's hub.py
-    run at each start and are no parts, and a later file of the package that is no part is in this list too."""
-    files = sorted(Path(ROOT, "hub").rglob("*.py")) + [Path(ROOT, "hub.py")]
-    texts = [one.read_text(encoding="utf-8") for one in files]
-    return "".join(text if text.endswith("\n") else text + "\n" for text in texts)
+def checkout_files(root=ROOT):
+    """The path, from `root`, of each Python file of the checkout that is no test: every .py file of the root (the
+    launcher hub.py, and the modules that the hub imports from there), of hub/ and of each other folder, at any depth,
+    the apps' tools (app/) and the folders with a dot (.github/) too. Found by a list of the files and never by a name:
+    a new module counts from its first day, and a published tree, which holds fewer of them, passes too. Not
+    leftovers.hub_source(), which is hub/__init__.py and its PARTS: the service's hub/__main__.py (`python3 -m hub`)
+    runs at each start and is no part. Left out: tests (test_*.py, and a published tree's tests/, which open the wall
+    for a hub of their own) and .git/.
+
+    In a git checkout these are the files that git tracks, and the new ones that it does not track yet, but not those
+    in a folder with a dot (an environment, other checkouts under .claude/). A tree with no .git, as a published one,
+    has nothing of that kind: there it is each file on the disk."""
+    found, tracked = set(), None
+    if Path(root, ".git").exists():
+        got = subprocess.run(["git", "ls-files", "-z", "--", "*.py"], cwd=root, capture_output=True)
+        tracked = [one for one in got.stdout.decode("utf-8").split("\0") if one] if got.returncode == 0 else None
+    for folder, below, names in os.walk(root):
+        here = Path(folder).relative_to(root)
+        below[:] = [one for one in below if one not in (".git", "__pycache__") and
+                    not (tracked is not None and one.startswith("."))]
+        found.update((here / name).as_posix() for name in names if name.endswith(".py"))
+    found.update(one for one in tracked or () if Path(root, one).is_file())     # not one that is removed here
+    return sorted(one for one in found
+                  if not Path(one).name.startswith("test_") and Path(one).parts[0] != "tests")
+
+
+def wall_faults(root=ROOT):
+    """[(path or None, what is wrong)]: each way in which a Python file of the checkout (checkout_files) opens the wall
+    past its one line, `PAGES_SHIPPED = False` or `= True` at the first column of a file of the hub, and [] while there
+    is none (test_the_wall_opens_only_with_doors_pass_on_record says which forms). A file that names neither the
+    constant nor pages_open can hold none of the forms, and is not searched."""
+    faults, writes, opens = [], [], []
+    assign = r"\s*(?::=|//=|\*\*=|<<=|>>=|[-+*/|&^%@]?=(?!=))"
+    for path in checkout_files(root):
+        source = Path(root, path).read_text(encoding="utf-8")
+        if "PAGES_SHIPPED" not in source and "pages_open" not in source:
+            continue
+        source += "\n"
+        writes += [(path, line) for line in re.findall(rf"(?m)^.*\bPAGES_SHIPPED\b{assign}.*$", source)]
+        opened = rf"(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+pages_open\b|\bpages_open\b{assign}"
+        opens += [path] * len(re.findall(opened, source))
+        for name in ("PAGES_SHIPPED", "pages_open"):
+            faults += [(path, f"binds {name} in another form: {form}") for form, pattern in wall_bindings(name).items()
+                       if re.search(pattern, source)]
+        if re.search(r"\bdef\s+PAGES_SHIPPED\b", source):
+            faults.append((path, "binds PAGES_SHIPPED in another form: a def"))
+        if re.search(r"(?m)^[ \t]*@[^\n]*\n(?:[ \t]*(?:#[^\n]*)?\n)*[ \t]*(?:async[ \t]+)?def[ \t]+pages_open\b",
+                     source):
+            faults.append((path, "a decorator wraps pages_open()"))
+        first = r'(?m)^def pages_open\(\):\n    """(?:[^"]|"(?!""))*"""\n    if not PAGES_SHIPPED:\n' \
+                r"        return False\n"
+        if path in opens and not re.search(first, source):
+            faults.append((path, "pages_open() must read the wall alone, first"))
+    if not (len(writes) == 1 and writes[0][0].startswith("hub") and
+            writes[0][1] in ("PAGES_SHIPPED = False", "PAGES_SHIPPED = True")):
+        faults += [(path, f"the hub must write PAGES_SHIPPED once, at its first column, as the literal True or False: "
+                          f"{line.strip()}") for path, line in writes or [(None, "no line writes it")]]
+    if len(opens) != 1:
+        faults += [(path, "the hub's files must bind pages_open once, with its def") for path in opens or [None]]
+    return faults
 
 
 class PageGuard(DrawsCase):
@@ -104,29 +157,17 @@ class PageGuard(DrawsCase):
         not hold). And the bug of Door's ruling of 7 December 2026: a write of the constant in a file that a start runs
         but that is no part of the hub (hub/__main__.py, the launcher hub.py) passes a check of the parts alone.
 
-        It reads the hub's files as one text (hub_files_text(); ast.parse of the hub takes seconds) for these forms, and
-        no other: an assignment of PAGES_SHIPPED other than its one line at its first column, the literal True or False,
-        and of pages_open other than its one def (=, := or an augmented one); for either name, an annotation, a target
-        in a tuple, in brackets or after `for`, an import, an `as`, a class, a case pattern, global or nonlocal, or the
-        name in quotes (globals()[...], setattr); a def of PAGES_SHIPPED; a decorator line over def pages_open; and
-        pages_open() with anything but the wall as its first statement after its docstring (a condition beside it, such
-        as `if not (PAGES_SHIPPED or os.environ.get(...))`, opens what the constant keeps shut)."""
-        source = hub_files_text()                               # every file of the hub, as one text
-        assign = r"\s*(?::=|//=|\*\*=|<<=|>>=|[-+*/|&^%@]?=(?!=))"
-        writes = re.findall(rf"(?m)^.*\bPAGES_SHIPPED\b{assign}.*$", source)
-        self.assertIn(writes, (["PAGES_SHIPPED = False"], ["PAGES_SHIPPED = True"]),
-                      "the hub must write PAGES_SHIPPED once, at its first column, as the literal True or False")
-        opens = rf"(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+pages_open\b|\bpages_open\b{assign}"
-        self.assertEqual(len(re.findall(opens, source)), 1, "the hub's files must bind pages_open once, with its def")
-        for name in ("PAGES_SHIPPED", "pages_open"):
-            for form, pattern in wall_bindings(name).items():
-                self.assertNotRegex(source, pattern, f"the hub's files bind {name} in another form: {form}")
-        self.assertNotRegex(source, r"\bdef\s+PAGES_SHIPPED\b",
-                            "the hub's files bind PAGES_SHIPPED in another form: a def")
-        self.assertNotRegex(source, r"(?m)^[ \t]*@[^\n]*\n(?:[ \t]*(?:#[^\n]*)?\n)*[ \t]*(?:async[ \t]+)?def[ \t]+"
-                                    r"pages_open\b", "a decorator wraps pages_open()")
-        self.assertRegex(source, r'(?m)^def pages_open\(\):\n    """(?:[^"]|"(?!""))*"""\n    if not PAGES_SHIPPED:\n'
-                                 r"        return False\n", "pages_open() must read the wall alone, first")
+        And the bug of the first reads of the opening's list: a module of the root that the hub imports (hubsetup.py),
+        or that runs beside it, opens the wall, and a check of the hub's own folder passes. So it reads every Python
+        file of the checkout that is no test (checkout_files), as text (ast.parse of the hub takes seconds), for these
+        forms, and no other: an assignment of PAGES_SHIPPED other than its one line at its first column, the literal
+        True or False, and of pages_open other than its one def (=, := or an augmented one); for either name, an
+        annotation, a target in a tuple, in brackets or after `for`, an import, an `as`, a class, a case pattern, global
+        or nonlocal, or the name in quotes (globals()[...], setattr); a def of PAGES_SHIPPED; a decorator line over def pages_open;
+        and pages_open() with anything but the wall as its first statement after its docstring (a condition beside it,
+        such as `if not (PAGES_SHIPPED or os.environ.get(...))`, opens what the constant keeps shut). A module of the
+        root that needs the answer calls hub.pages_open()."""
+        self.assertEqual(wall_faults(), [])
         if not hub.PAGES_SHIPPED:
             return
         lane = Path(hub.CODE_DIR).resolve() / "lanes" / "agent-artifacts.md"
@@ -136,6 +177,69 @@ class PageGuard(DrawsCase):
         self.assertTrue(any(re.fullmatch(r"GATE-PASS pages-constant [0-9a-f]{40}", line) for line in lines),
                         "PAGES_SHIPPED is True with no 'GATE-PASS pages-constant <40 hex>' line in "
                         "lanes/agent-artifacts.md")
+
+    def test_a_line_that_opens_the_wall_is_found_in_each_file_of_the_checkout(self):
+        """Break-first proof of wall_faults, in a small tree with a file for each Python file of this checkout: a line
+        that opens the wall is found in each file of the root, in one of each other folder that has any (the apps'
+        tools, .github/), and in a new file at any depth of a new folder; and a tree with no such line passes, also one
+        with fewer files, as a published one, and with tests that open the wall for themselves. In a git checkout a
+        file that git tracks counts in each folder, and another checkout under .claude/ is not this one. The bugs: the
+        list of the files names the modules, and a new one is not in it; it reads hub/ alone, so hubsetup.py, which the
+        hub imports at its start, opens artifacts with no pass; it leaves out app/ and each folder with a dot, so
+        app/ios/make_sample.py opens them, and the test says that no file of the checkout does."""
+        files = checkout_files()
+        root_modules = sorted(one.name for one in Path(ROOT).glob("*.py") if not one.name.startswith("test_"))
+        self.assertEqual([path for path in files if "/" not in path], root_modules)
+        self.assertLessEqual({"hub/__init__.py", "hub/__main__.py", "hub/auth.py"}, set(files))
+        for own in ("app/ios/make_sample.py", ".github/ci_py_shard.py"):
+            self.assertEqual(own in files, Path(ROOT, own).exists())
+        lines = ("PAGES_SHIPPED = True", "hub.PAGES_SHIPPED = True", "    hub.PAGES_SHIPPED = 1",
+                 "x = hub.PAGES_SHIPPED = True",
+                 "vars(hub).update(PAGES_SHIPPED=True)", "setattr(hub, 'PAGES_SHIPPED', True)",
+                 "hub.pages_open = lambda: True", "def pages_open():\n    return True",
+                 "from hub import PAGES_SHIPPED", "hub.PAGES_SHIPPED |= True")
+        with tempfile.TemporaryDirectory() as tree:
+            def put(path, text=""):
+                one = Path(tree, path)
+                one.parent.mkdir(parents=True, exist_ok=True)
+                one.write_text(text, encoding="utf-8")
+                return one
+            put("hub/auth.py", 'PAGES_SHIPPED = False\n\n\ndef pages_open():\n    """The wall."""\n'
+                               "    if not PAGES_SHIPPED:\n        return False\n    return True\n")
+            for path in ("test_wall.py", "tests/wall.py", "app/test_tool.py", ".git/hook.py"):
+                put(path, "PAGES_SHIPPED = True\n")
+            self.assertEqual(wall_faults(tree), [])         # a published tree: fewer files, and its tests
+            for path in files:
+                if path != "hub/auth.py":
+                    put(path, "import hub\n")
+            self.assertEqual(wall_faults(tree), [])
+            named = {"hubsetup.py", "errorreports.py", "verify.py"} & set(root_modules)
+            new = ["a_module_of_tomorrow.py", "hub/parts/deep/new.py", "newpackage/inner/one.py", "hub/__main__.py",
+                   "app/ios/make_sample.py", ".github/new.py"]
+            folders = {path.rsplit("/", 1)[0]: path for path in files if "/" in path and path != "hub/auth.py"}
+            for n, path in enumerate(dict.fromkeys((*root_modules, *new, *folders.values()))):
+                kept = Path(tree, path).read_text(encoding="utf-8") if Path(tree, path).exists() else ""
+                for line in lines if path in named or path in new else [lines[n % len(lines)]]:
+                    one = put(path, f"{kept}{line}\n")
+                    self.assertIn(path, {fault[0] for fault in wall_faults(tree)}, line)
+                one.write_text(kept, encoding="utf-8")
+            self.assertEqual(wall_faults(tree), [])
+            put("hub/auth.py", "")
+            self.assertEqual([fault[0] for fault in wall_faults(tree)], [None, None])      # and there is a wall
+
+        with tempfile.TemporaryDirectory() as tree:
+            for path in ("hub/auth.py", "app/ios/make_sample.py", ".github/tool.py", ".claude/x/hub/auth.py", "new.py",
+                         "app/new.py", "gone.py"):
+                put(path)
+            subprocess.run(["git", "init", "-q"], cwd=tree, check=True)
+            self.assertEqual(checkout_files(tree), ["app/ios/make_sample.py", "app/new.py", "gone.py", "hub/auth.py",
+                                                    "new.py"])
+            subprocess.run(["git", "add", "--", "hub", "app/ios", ".github", "gone.py"], cwd=tree, check=True)
+            Path(tree, "gone.py").unlink()
+            self.assertEqual(checkout_files(tree), [".github/tool.py", "app/ios/make_sample.py", "app/new.py",
+                                                    "hub/auth.py", "new.py"])
+            put(".github/tool.py", "import hub\nhub.PAGES_SHIPPED = True\n")
+            self.assertIn(".github/tool.py", {fault[0] for fault in wall_faults(tree)})
 
     @patch.object(hub, "PAGES_SHIPPED", True)
     def test_pages_open_requires_valid_owner_key_and_computer_draws_mac_first(self):
@@ -347,7 +451,7 @@ class PageStore(DrawsCase):
         shown = hub.page_format_rows("nova", kept,
                                      hub.q1("SELECT * FROM page_lists WHERE page=? AND name='items'", (p1,)),
                                      hub.q("SELECT * FROM page_rows WHERE page=? AND list='items'", (p1,)), True)
-        self.assertIn('  i1 (rev 1, from keeper): "first"', shown)
+        self.assertIn('  "i1" (rev 1, from keeper): "first"', shown)
 
     def team(self, **lines):
         """Agents of the test's team, each with the agent that it reports to (None: the manager's line)."""
@@ -378,13 +482,15 @@ class PageStore(DrawsCase):
         self.assertIsNone(hub.AGENT_NAME.fullmatch(row["keeper"]))
 
     def test_restore_accepts_streamed_page_members_and_refuses_bad_ones(self):
-        # Make a real backup first and confirm it writes no pages/ member yet (H4 release 1)
+        # Make a real backup first: a fleet with no artifact has no pages/ member
         bundle_dir = Path(self.tmp.name) / "bundle"
         bundle_dir.mkdir()
         zip_path, manifest = hub.backup_bundle(str(bundle_dir))
         self.assertFalse(any(k.startswith("pages/") for k in manifest["files"]))
+        self.assertNotIn("pages", manifest)
 
-        # Add a valid pages/PG-1/index.html member and check read_bundle streams it into page_dir
+        # A valid pages/PG-1/index.html member that no record of the copy names: the copy comes back, and the store
+        # takes nothing of it, because no artifact would ever show it, and nothing would say where it came from
         body = b"<!doctype html><p>ok</p>"
         sha = hashlib.sha256(body).hexdigest()
         with_page = Path(self.tmp.name) / "with-page.zip"
@@ -399,7 +505,8 @@ class PageStore(DrawsCase):
 
         records_out = str(Path(self.tmp.name) / "unpacked.sqlite3")
         hub.read_bundle(str(with_page), records_out)
-        self.assertEqual(hub.page_bytes(sha, len(body)), body)
+        self.assertIsNone(hub.page_bytes(sha, len(body)))
+        self.assertEqual([one for one in Path(hub.page_dir()).iterdir()], [])
 
         # Bad path (disallowed extension .py) must be refused
         bad_zip = Path(self.tmp.name) / "bad-page.zip"

@@ -219,12 +219,16 @@ class Call(threading.local):
     request works for (agent, see TeamLock), the Drive folder that a grant_access call gives, as its account read
     it before LOCK (folder, see grant_folder_ahead), and the answer of the MCP server that an add_mcp_server call
     saves, as the hub asked it before LOCK (mcp, see manager_mcp_ahead), and the store of a request_secret, as the
-    door read it before LOCK (store, see store_request_ahead). None for a thread that serves no such request."""
+    door read it before LOCK (store, see store_request_ahead), and the artifact and the file of it that a page_data or
+    a read_page asks for, as they were read before LOCK (pages and page_file, see page_looks_ahead). None, or {}, for a
+    thread that serves no such request."""
     context = None
     agent = None
     folder = None
     mcp = None
     store = None
+    pages = {}              # {id: PageLook}, never changed in place
+    page_file = None
     heads = ()              # the conversations whose words this tool call's answer gives (conversation_head)
     hand = None             # the hand of the owner command whose act runs now (command_run, command_actor)
     mail_kept = False       # P2 piece 2: this mail send is the repeat of one whose receipt is kept (mail_send_kept)
@@ -1042,6 +1046,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS page_versions_page_ver ON page_versions(page, 
 CREATE TABLE IF NOT EXISTS page_files(version_id INTEGER NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL,
   size INTEGER NOT NULL, PRIMARY KEY(version_id, path));
 CREATE INDEX IF NOT EXISTS page_files_sha256 ON page_files(sha256);
+-- The one version of an artifact that waits for a person's yes (page_version_hold). Its files stand in page_versions
+-- and page_files, as those of each version, so each step that keeps files keeps these too. What else it changes stands
+-- only here until the yes (page_version_yes): the title, and the lists of its page.json as {name: [kind, value_type,
+-- spec]}, NULL when it names none and each list stays. why: the words that say why a person decides. moved: how often
+-- the artifact went to another keeper since, which a new name of the keeper does not change (pages_move_keeper).
+CREATE TABLE IF NOT EXISTS page_waits(page INTEGER PRIMARY KEY, version INTEGER NOT NULL, title TEXT NOT NULL,
+  lists TEXT, why TEXT NOT NULL, created REAL NOT NULL, moved INTEGER NOT NULL DEFAULT 0);
+-- The kits that the kept versions were written with, whole (page_versions.kit_sha256): the list of a kit's files, and
+-- their bytes in base64. ~/.fleet/page-kits serves them; this is where they come back from (page_kits_mend), because
+-- the records go through each copy, restore and rollback, also through a release that knows nothing of a kept kit.
+CREATE TABLE IF NOT EXISTS page_kits(kit_sha256 TEXT PRIMARY KEY, manifest_json TEXT NOT NULL,
+  files_json TEXT NOT NULL, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS page_lists(page INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
   value_type TEXT NOT NULL, spec TEXT NOT NULL DEFAULT '{}', revision INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(page, name));
@@ -1086,6 +1102,7 @@ CREATE INDEX IF NOT EXISTS page_record_at ON page_record(at);
 CREATE TABLE IF NOT EXISTS page_links(page INTEGER NOT NULL, report INTEGER NOT NULL,
   created REAL NOT NULL, PRIMARY KEY(page, report));
 CREATE INDEX IF NOT EXISTS page_links_report ON page_links(report);
+-- The shares of before artifacts opened. No reader takes a row as a right, and each start ends them (page_shares_end).
 CREATE TABLE IF NOT EXISTS page_shares(id INTEGER PRIMARY KEY, page INTEGER NOT NULL, agent TEXT,
   person INTEGER, level TEXT NOT NULL, created REAL NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS page_shares_agent ON page_shares(page, agent) WHERE agent IS NOT NULL;

@@ -536,6 +536,8 @@ def need_unclarified(need):
         return "a key request takes the owner's words with its own Needs clarification, which answers it"
     if need["kind"] == JOIN_KIND:       # Teams design 4, S9: the owner's code or Refuse, and nobody's talk
         return JOIN_NO_TALK
+    if need["kind"] == PAGE_NEED_KIND:  # its answer is a person's press alone (page_need_held)
+        return PAGE_NO_TALK
     # B5's way up: its question's answer session replies, whoever raised it (need_marked reads only for a card that
     # the manager did not raise: need_view reads nothing for the manager's own, test_state_read)
     if need["by"] != manager_name() and not need_marked(need):
@@ -656,8 +658,9 @@ NEED_MONEY = re.compile(
     r"cargos?(?!\s+(?:build|test|run|check|update|install|clippy|fmt|publish)\b)|"
     r"tarjetas?\s+de\s+cr[eé]dito|transferencias?\s+bancarias?|al\s+mes|por\s+mes)\b", re.IGNORECASE)
 # The kinds of item whose answer is never spoken: a key or a login (secret), a step on an agent's screen (takeover),
-# a person's join (join), and a person's question or work request (question, work), which goes back to that person
-NEED_UNSPOKEN_KINDS = ("secret", "takeover", "join", "question", "work")     # "join" is JOIN_KIND, defined later
+# a person's join (join), a person's question or work request (question, work), which goes back to that person, and the
+# card of an artifact (page), which a person looks at first
+NEED_UNSPOKEN_KINDS = ("secret", "takeover", "join", "question", "work", "page")     # JOIN_KIND, PAGE_NEED_KIND: later
 # The columns of an item about access, a key or a sign-in, whose answer is never spoken either
 NEED_UNSPOKEN_COLUMNS = ("team_plan", "door_call", "door_host", "door_auto", "github_app", "github_key",
                          "key_swap_server", "add_device", "sign_in_agent", "sign_in_runtime", "sign_in_server",
@@ -1286,11 +1289,10 @@ def need_quote_name(m, qu, asking, above, raiser):
     task's goal by its title; a case of the asker's duty, only as R-<duty>/C-<case> (a conversation counts from 1 too),
     by its title; a standing item of the asker by its words; a duty of the asker by its name (duty_name); a message of
     the owner's to the asker or that the asking task comes from by the start of its words; an artifact (PG-<n>) that
-    the asker keeps or that its keeper shared with it (page_can_read) by its title, which the asker could write and
-    named to the raiser itself; and a message, a permission request, a report or a word to the owner of the asker's
-    by NEED_QUOTE_KINDS. A task of a narrowed pair and its question, a card of a conversation and a standing item of a
-    person get no words: the manager that raised the card reads its details too, and no session outside that pair
-    learns of the task (narrowed_from)."""
+    the asker keeps (page_can_read) by its title, which the asker could write and named to the raiser itself; and a
+    message, a permission request, a report or a word to the owner of the asker's by NEED_QUOTE_KINDS. A task of a
+    narrowed pair and its question, a card of a conversation and a standing item of a person get no words: the manager
+    that raised the card reads its details too, and no session outside that pair learns of the task (narrowed_from)."""
     if any(len(d) > 18 for d in (m["duty"], m["case"], m["n"]) if d is not None):    # no row has such a number
         return None
     asker = qu["asker"]

@@ -734,6 +734,9 @@ NOT_TOOLS = {
                          "gives, with the switch Settings › Help › Help improve Founderizer or the first page of the "
                          "setup in the app, and never an agent (the owner's "
                          "yes of 16 November 2026, feedback-diagnostics-plan.md Phase 3)",
+    "/ui/pages/{}/controls": "a control that Founderizer draws beside an artifact: only the owner's app or an enrolled "
+                             "device asks for one, and an AI session opens no artifact",
+    "/ui/pages/{}/press": "the owner's own press in such a control, never an AI session's or a program's",
     "/ui/pages/{}/rows": "interactive writes to an agent artifact's typed lists come only from Founderizer on the "
                          "owner's computer or an enrolled device (hand 'app' or 'device'), never from an AI session "
                          "or program (agent artifacts design 5.2, H14)",

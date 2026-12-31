@@ -50,7 +50,8 @@ ROOT = TEST_DIR if any(os.path.isfile(os.path.join(TEST_DIR, name)) for name in 
 # has a name, it shows a frame of that file as `lib`. The app's change that adds a name takes it out here, which
 # test_hub_package.py and test_publish.py hold.
 APP_NAMES_LATER = frozenset({"cloud_server_enroll.py", "cloud_server_ops.py", "hub/access_changes.py",
-                             "hub/access_followups.py", "hub/signing_keys.py"})
+                             "hub/access_followups.py", "hub/page_controls.py", "hub/page_copies.py",
+                             "hub/page_looks.py", "hub/signing_keys.py"})
 
 
 # The hub's code is the package hub/ (R16): hub/__init__.py runs each part of its PARTS, in that order, in the one

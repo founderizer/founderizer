@@ -18,6 +18,13 @@ def owner_list_limit(query, filters, default, maximum):
     return owner_read_number(query, "limit", 1, maximum) if "limit" in query else default
 
 
+PAGES_LIST_MOST = 200               # GET /ui/pages: the artifacts of one answer, which is also what no limit gives
+PAGES_LIST_BYTES = 1_500_000        # and its bytes as they go out, below the 2,097,152 that the Mac app reads of one
+PAGES_LIST_LOOKED = 2_000           # and about how many it looks at, when it refuses most of them (pages_shown)
+PAGES_LIST_AGAIN = 5                # and how often a first part reads its rows again, when a write came between them
+PAGES_CURSOR = re.compile(r"([0-9]{1,12}(?:\.[0-9]{1,20})?)-([1-9][0-9]{0,17})-([0-9]{1,18})")
+
+
 def owner_list_item(row, query, where):
     """Mask a whole item before the optional display filter. Keep counts for this item only until it fits."""
     safe = scrub(row)
@@ -1943,15 +1950,24 @@ class UiRoutes:
         return self.json(200, {"db": generation, "token": change_token()}, {"Cache-Control": "no-store"})
 
     def ui_pages_gate(self, query=None):
-        """Common access + key + dormancy + generation check for /ui/pages/ routes (step C7, H6/H16)."""
+        """Common access + key + dormancy + app + generation check for /ui/pages/ routes (step C7, H6/H16). The app is
+        the one that calls, by its own word (pages_for): a phone or a PC whose app never said "pages" gets no artifact,
+        also while the owner's computer draws them."""
         if not self.ui_allowed():
             return None
         held = owner_key()
         if not held or not held.get("sha256"):
             self.json(409, {"error": "Founderizer has no saved key for the owner's computer."})
             return None
-        if not pages_open():
-            self.json(409, {"error": PAGES_CLOSED_WORDS})
+        if not pages_for(self.draws_app()):
+            self.json(409, {"error": PAGES_APP_WORDS if pages_open() else PAGES_CLOSED_WORDS})
+            return None
+        # the owner's AI tools open no artifact (S25): their reads can come with no label (draws_heard). ui_page_sent
+        # refuses their writes, and those of each other program, with words of its own
+        label, session = ((self.headers.get(h) or "").strip() for h in ("X-Fleet-Client", "X-Fleet-Session"))
+        if query is not None and (request_hand(label, self.ui_device, session=session) == "tool" or not label and
+                                  self.headers.get("User-Agent", "").startswith(OWNER_TOOL_AGENTS)):
+            self.json(403, {"error": PAGE_TOOL_HELD})
             return None
         generation = kv_get("db_id")
         if query is not None and query.get("db") != generation:
@@ -1959,20 +1975,85 @@ class UiRoutes:
             return None
         return generation
 
+    def ui_pages_again(self):
+        """The gate's two questions about the app once more, for a request that waited for LOCK or for a change, right
+        before it writes or answers: None, or the refusal as (status, body), which its caller sends with LOCK free,
+        because a slow client can hold the socket for seconds. The key that the request came with must still be the one
+        of its app (stream_authorized), because a phone that the owner removed, or a new one under the same name, can
+        come while an older request waits; and that app must still say "pages" (pages_for)."""
+        if not self.stream_authorized():
+            return 403, refusal_words.answer("not_owner_device", address=self.client_address[0] if not getattr(
+                self, "cloud_socket", False) else "cloud-unix")
+        if not pages_for(self.draws_app()):
+            return 409, {"error": PAGES_APP_WORDS if pages_open() else PAGES_CLOSED_WORDS}
+        return None
+
+    def ui_page_opens(self, row):
+        """True when this hub holds the newest version of artifact `row` whole, else the 410 as its answer: it stays
+        closed on each route that gives something of it (page_closed)."""
+        words = page_closed(row)
+        if words:
+            self.json(410, {"error": words})
+        return not words
+
     def ui_pages_list(self, query):
-        """GET /ui/pages?db=<gen>[&agent=<name>] (feature pages): list artifacts, optionally filtered by keeper."""
+        """GET /ui/pages?db=<gen>[&agent=<name>][&limit=<n>][&cursor=<c>] (feature pages): the artifacts that the store
+        holds, of all agents or of one, newest updated first. One that the sweep removed is not among them: its row
+        stays only for the title of the messages that link it. Nor is one that this hub refuses (pages_shown): the
+        answer goes on behind it, and looks at PAGES_LIST_LOOKED for that at most. One answer has at most `limit` of
+        them (PAGES_LIST_MOST) and PAGES_LIST_BYTES. When that cuts the list, `next` is the cursor of the rest, so no
+        app reads an artifact that is not there as one that went. The last answer to a cursor says `next`: null.
+
+        A write between two parts moves its artifact to the start, over the parts that the app has already, so the rest
+        would not hold it and `next`: null would say that the app has all. So a cursor is of one generation of the list
+        (pages_list_gen), read before its rows, and after each look at the rows it must still be the one: else 409
+        with the code cursor_stale, and the app reads the list from its start. A first part, which has given nothing
+        yet, reads its rows again instead: else its own `next` would be of a list that is gone already."""
         generation = self.ui_pages_gate(query)
         if generation is None:
             return
-        agent = query.get("agent")
-        if agent:
-            if not AGENT_NAME.fullmatch(agent):
-                return self.json(400, {"error": "Enter a valid agent name."})
-            rows = db_read("SELECT * FROM pages WHERE keeper=? ORDER BY updated DESC, id DESC", (agent,))
-        else:
-            rows = db_read("SELECT * FROM pages ORDER BY updated DESC, id DESC")
-        return self.json(200, scrub({"db": generation, "pages": [page_summary(r) for r in pages_shown(rows)]}),
-                         {"Cache-Control": "no-store"})
+        agent, limit = query.get("agent"), query.get("limit") or str(PAGES_LIST_MOST)
+        if agent and not AGENT_NAME.fullmatch(agent):
+            return self.json(400, {"error": "Enter a valid agent name."})
+        if not (re.fullmatch(r"[1-9][0-9]{0,2}", limit) and int(limit) <= PAGES_LIST_MOST):
+            return self.json(400, {"error": f"Enter a whole number from 1 to {PAGES_LIST_MOST} for the limit."})
+        after, limit = PAGES_CURSOR.fullmatch(query["cursor"]) if query.get("cursor") else None, int(limit)
+        if query.get("cursor") and not after:
+            return self.json(400, {"error": "Use the next value of an earlier answer for the cursor."})
+        # with no cursor from the end of time on: the same statement, a range of the index in each case
+        at = (float(after.group(1)), int(after.group(2))) if after else (1e300, 0)
+        gen = int(after.group(3)) if after else pages_list_gen()
+        whose, who = ("keeper=? AND ", (agent,)) if agent else ("", ())
+        pages, size, looked, more, full, again = [], 0, 0, True, False, PAGES_LIST_AGAIN
+        while more and not full and len(pages) < limit and looked < PAGES_LIST_LOOKED:
+            step = PAGES_LIST_MOST if looked else limit     # more than the limit only behind artifacts that are refused
+            rows = db_read(f"SELECT * FROM pages WHERE {whose}removed IS NULL AND (updated, id) < (?, ?) "
+                           "ORDER BY updated DESC, id DESC LIMIT ?", (*who, *at, step + 1))
+            if (after or looked or again) and pages_list_gen() != gen:  # the rows that it gives are of one generation
+                if after:
+                    return self.json(409, {"error": "The list of artifacts changed. Read it again from its start.",
+                                           "code": "cursor_stale"})
+                if looked:
+                    break               # what was read before the change, and a `next` that says so
+                gen, again = pages_list_gen(), again - 1
+                continue
+            more, rows = len(rows) > step, rows[:step]
+            shown, looked = {r["id"] for r in pages_shown(rows)}, looked + len(rows)
+            for r in rows:
+                if r["id"] in shown:
+                    page = scrub(page_summary(r))
+                    size += len(json.dumps(page).encode()) + 2      # as json() sends it, with what is between two
+                    full = len(pages) == limit or bool(pages) and size > PAGES_LIST_BYTES
+                    if full:
+                        break
+                    pages.append(page)
+                at = (r["updated"], r["id"])        # the cursor goes past a refused one too, so it never stops there
+        answer = {"db": generation, "pages": pages}
+        if more or full:
+            answer["next"] = f"{at[0]!r}-{at[1]}-{gen}"
+        elif after:
+            answer["next"] = None
+        return self.json(200, answer, {"Cache-Control": "no-store"})
 
     def ui_page_get(self, ref, query):
         """GET /ui/pages/PG-<id>?db=<gen>[&version=<n>] (feature pages): metadata, version info, lists schema, and file
@@ -1992,7 +2073,9 @@ class UiRoutes:
             ver = int(ver_raw)
         else:
             ver = row["current_version"]
-        ver_row = db_read_one("SELECT * FROM page_versions WHERE page=? AND version=?", (pid, ver)) if ver else None
+        if not self.ui_page_opens(row):
+            return
+        ver_row = page_version_row(pid, ver) if ver else None
         file_rows = page_version_files(row, ver_row) if ver_row else []
         if ver and (not ver_row or file_rows is None):      # also an older one that the app asks for, or one that went
             return self.json(404, {"error": f"PG-{pid} doesn't have version {ver}."})
@@ -2018,7 +2101,7 @@ class UiRoutes:
                 "script_hashes": hashes if ext == "html" else [],
             })
         if ver_row:         # exactly the kit that it was written with; none when the hub does not hold that one
-            files_out.extend(page_kit_entries(page_version_kit(ver_row["kit_sha256"]) or {}))
+            files_out.extend(page_kit_entries(page_version_kit(ver_row["kit_sha256"], row["layout_locked"] != 0) or {}))
         lists_rows = db_read("SELECT name, kind, value_type, spec, revision FROM page_lists WHERE page=? "
                              "ORDER BY name", (pid,))
         lists_out = [{"name": l["name"], "kind": l["kind"], "type": l["value_type"],
@@ -2051,16 +2134,19 @@ class UiRoutes:
             ver = int(ver_raw)
         else:
             ver = row["current_version"]
-        ver_row = db_read_one("SELECT * FROM page_versions WHERE page=? AND version=?", (pid, ver)) if ver else None
+        if not self.ui_page_opens(row):
+            return
+        ver_row = page_version_row(pid, ver) if ver else None
         file_rows = page_version_files(row, ver_row) if ver_row else []
         if ver and (not ver_row or file_rows is None):      # also an older one that the app asks for, or one that went
             return self.json(404, {"error": f"PG-{pid} doesn't have version {ver}."})
         if page_path_reserved(rel):     # the kit's, whatever a row of page_files says
             if not ver_row:
                 return self.json(404, {"error": f"File {rel} is missing from PG-{pid}."})
-            kit = page_version_kit(ver_row["kit_sha256"])
+            named = ver_row["kit_sha256"], row["layout_locked"] != 0
+            kit = page_version_kit(*named)
             if kit is None:
-                return self.json(410, {"error": PAGE_KIT_GONE})
+                return self.json(410, {"error": page_kit_missing(*named)})
             if rel not in kit:
                 return self.json(404, {"error": f"File {rel} is missing from PG-{pid}."})
             data = kit[rel]
@@ -2099,6 +2185,8 @@ class UiRoutes:
         row = db_read_one("SELECT * FROM pages WHERE id=?", (pid,))
         if not row or not page_shown(row):
             return self.json(404, {"error": f"Couldn’t find item PG-{pid}."})
+        if not self.ui_page_opens(row):
+            return
         all_lists = db_read("SELECT name, kind, value_type, spec, revision FROM page_lists WHERE page=? ORDER BY name",
                             (pid,))
         lname = query.get("list")
@@ -2113,9 +2201,12 @@ class UiRoutes:
             selected = all_lists
             raw_rows = db_read("SELECT * FROM page_rows WHERE page=? ORDER BY list, key", (pid,))
         by_list = {l["name"]: [] for l in selected}
+        held = {name: [] for name in by_list}
         for r in raw_rows:
-            if r["list"] not in by_list:
-                continue
+            if r["list"] in held:
+                held[r["list"]].append(r)
+        seen = {}
+        for r in (r for l in selected for r in page_rows_fit(pid, l, held[l["name"]], seen)):
             try:
                 val = json.loads(r["value"])
             except ValueError:
@@ -2125,7 +2216,8 @@ class UiRoutes:
                 "value": val,
                 "by": r["by"],
                 "made_by": r["made_by"],
-                "hand": r["hand"],
+                "hand": r["hand"] if r["channel"] == PAGE_NATIVE else None,     # an old row of a page has one too
+                "channel": r["channel"],
                 "updated": r["updated"],
                 "revision": r["revision"],
                 "struck": bool(r["struck"]),
@@ -2141,13 +2233,14 @@ class UiRoutes:
             "lists": by_list,
         }), {"Cache-Control": "no-store"})
 
-    def ui_page_rows_post(self, ref):
-        """POST /ui/pages/PG-<id>/rows (feature pages, design 5.2, H14): write/update/remove/strike one row from the
-        owner's app or enrolled device hand ONLY (hand in ('app', 'device')); every other hand is refused with 403.
-        Enforces 120 writes/min per artifact per app, runs inside area('quiet'), and notifies PAGE_CHANGES."""
+    def ui_page_sent(self, fields):
+        """The JSON body of a POST under /ui/pages/PG-<id>/ from Founderizer's own app or an enrolled device (every
+        other hand: 403), with no field but `fields`, for the fleet's records of now. With "list" among the fields it
+        names one write: its list, its op (put without one) and the value of a put or an add. None once a refusal went
+        out."""
         generation = self.ui_pages_gate()
         if generation is None:
-            return
+            return None
         session = (self.headers.get("X-Fleet-Session") or "").strip() or None
         hand = request_hand(self.headers.get("X-Fleet-Client", "").strip(), self.ui_device, None, None, session)
         if hand not in ("app", "device"):
@@ -2163,11 +2256,13 @@ class UiRoutes:
             return self.json(400, {"error": "Founderizer couldn’t read the information you sent. Try again."})
         if not isinstance(data, dict):
             return self.json(400, {"error": "JSON object required"})
-        extra = sorted(set(data) - {"db", "list", "op", "key", "value", "revision"})
+        extra = sorted(set(data) - fields)
         if extra:
             return self.json(400, {"error": f"unknown field {extra[0]}"})
         if data.get("db") != generation:
             return self.json(409, refusal_words.answer("hub_changed"))
+        if "list" not in fields:
+            return data
         lname = data.get("list")
         if not isinstance(lname, str) or not PAGE_LIST_NAME.fullmatch(lname):
             return self.json(400, {"error": "Choose a list that belongs to this item."})
@@ -2176,33 +2271,79 @@ class UiRoutes:
             return self.json(400, {"error": "Choose Replace, Add, Remove or Cross out."})
         if op in ("put", "add") and "value" not in data:
             return self.json(400, {"error": f"Enter a value for “{op}”."})
-        pid = int(PAGE_REF.fullmatch(ref).group(1))
+        return dict(data, op=op)
+
+    def ui_page_under_lock(self, pid, generation, act):
+        """`act(the row of artifact pid)` under LOCK, for a live artifact that this hub shows and holds whole, in the
+        fleet's records `generation`: its answer, or None once a refusal went out. When a version came or a file went
+        while the request waited for LOCK, it looks once more, PAGE_LOOKS times in all: a version that nobody looked at
+        is never taken for one that opens."""
+        for _look in range(PAGE_LOOKS):
+            # with LOCK free alone: a signature is checked, and the artifact's files are read (page_look)
+            row = db_read_one("SELECT * FROM pages WHERE id=?", (pid,))
+            look = page_look(row) if row and page_shown(row) else None
+            with LOCK:
+                refused, done = self.ui_page_act(pid, generation, look, act)
+            if refused:
+                return self.json(*refused)
+            if done is not None:
+                return done
+        # it changed at each look: nothing was done, and the app asks again
+        return self.json(503, refusal_words.answer("hub_busy"), {"Retry-After": "1", "Cache-Control": "no-store"})
+
+    def ui_page_act(self, pid, generation, look, act):
+        """Under LOCK, for ui_page_under_lock: (the refusal as (status, body), which it sends with LOCK free, or None;
+        the answer of `act`). Both are None when the artifact is not the one that `look` (page_look) saw."""
+        if kv_get("db_id") != generation:
+            return (409, refusal_words.answer("hub_changed")), None
+        refused = self.ui_pages_again()         # it waited for LOCK: the key and the word of its app are asked again
+        if refused:
+            return refused, None
+        page_row = read_row("SELECT * FROM pages WHERE id=?", (pid,))
+        if not page_row or not page_shown(page_row):
+            return (404, {"error": "Couldn’t find this item."}), None
+        if page_row["ended"] is not None:      # before its lists: a removed artifact has none (reader A N2)
+            return (409, scrub({"error": page_ended_words(page_row)})), None
+        if not page_look_holds(look, page_row):
+            return None, None
+        if look.words:
+            return (410, {"error": look.words}), None
+        try:
+            return None, act(page_row)
+        except (ToolError, Refusal) as e:       # its status comes with it (PageRefused), never from its words, which
+            return (getattr(e, "status", 400), scrub(refusal_body(e))), None        # hold the title; or 400
+
+    def ui_page_rows_post(self, ref):
+        """POST /ui/pages/PG-<id>/rows (feature pages, design 5.2, H14): write/update/remove/strike one row for the
+        code of the page that is open in the owner's app, from an app or enrolled device ONLY (hand in ('app',
+        'device')); every other hand is refused with 403. The page chose the list, the key and the value, so the row is
+        stored with the channel "page" and no hand, whatever the request says of itself. Enforces 120 writes/min per
+        artifact per app, runs inside area('quiet'), and notifies PAGE_CHANGES."""
+        data = self.ui_page_sent({"db", "list", "op", "key", "value", "revision"})
+        if data is None:
+            return
+        lname, op, pid = data["list"], data["op"], int(PAGE_REF.fullmatch(ref).group(1))
         app_id = DRAWS_COMPUTER if self.ui_device is None else device_app(self.ui_device)
         if not page_write_rate_ok(pid, app_id):         # words that reach the owner's app: no code of the artifact
             return self.json(429, {"error": f"This app has reached the limit of {PAGE_WRITE_RATE_LIMIT} changes per "
                                             "minute for this item."}, {"Retry-After": "1", "Cache-Control": "no-store"})
-        pages_shown(db_read("SELECT * FROM pages WHERE id=?", (pid,)))      # a signature is checked before LOCK alone
-        with LOCK:
-            if kv_get("db_id") != generation:
-                return self.json(409, refusal_words.answer("hub_changed"))
-            page_row = read_row("SELECT * FROM pages WHERE id=?", (pid,))
-            if not page_row or not page_shown(page_row):
-                return self.json(404, {"error": "Couldn’t find this item."})
-            if page_row["ended"] is not None:      # before its lists: a removed artifact has none (reader A N2)
-                return self.json(409, scrub({"error": page_ended_words(page_row)}))
+
+        def write(page_row):
             list_row = read_row("SELECT * FROM page_lists WHERE page=? AND name=?", (pid, lname))
             if not list_row:
-                return self.json(404, scrub({"error": f"{page_called(page_row)} doesn't have a list named {lname}."}))
-            try:
-                key, new_rev, token = page_write_row(
-                    page_row, list_row, op, data.get("key"), data.get("value"), "owner", hand, None,
-                    revision=data.get("revision"), agent=None, channel="page")
-            except ToolError as e:      # its status comes with it (PageRefused), never from its words, which hold the
-                return self.json(getattr(e, "status", 400), scrub(refusal_body(e)))     # title; any other refusal: 400
+                raise PageRefused(404, f"{page_called(page_row)} doesn't have a list named {lname}.")
+            key, new_rev, token = page_write_row(
+                page_row, list_row, op, data.get("key"), data.get("value"), "owner", None, None,
+                revision=data.get("revision"), agent=None, channel="page")
             total_rev = read_row("SELECT COALESCE(SUM(revision), 0) r FROM page_lists WHERE page=?", (pid,))["r"]
-        return self.json(200, {
+            return key, new_rev, token, total_rev
+        written = self.ui_page_under_lock(pid, data["db"], write)
+        if written is None:
+            return
+        key, new_rev, token, total_rev = written
+        return self.json(200, scrub({
             "ok": True,
-            "db": generation,
+            "db": data["db"],
             "page": f"PG-{pid}",
             "list": lname,
             "key": key,
@@ -2210,11 +2351,66 @@ class UiRoutes:
             "list_revision": new_rev,
             "revision": total_rev,
             "token": token,         # this write's own: a token read after LOCK can be of a later write (HC-6)
-        }, {"Cache-Control": "no-store"})
+        }), {"Cache-Control": "no-store"})
+
+    def ui_page_control(self, ref):
+        """POST /ui/pages/PG-<id>/controls (feature pages): Founderizer's app is about to draw a control of its own for
+        one write of a row, which it says whole: {db, place, list, op, key, value}. The answer gives what the press will
+        do, as the app must show it (`press`), the hash of exactly that (`shown`), and the control's id, which works
+        once (page_control_open). The app gives neither the id nor the hash to the code of the page."""
+        data = self.ui_page_sent({"db", "place", "list", "op", "key", "value"})
+        if data is None:
+            return
+        place, pid = data.get("place"), int(PAGE_REF.fullmatch(ref).group(1))
+        if not isinstance(place, str) or not PAGE_CONTROL_PLACE.fullmatch(place):
+            return self.json(400, {"error": "place names the control: 1 to 64 of a-z, 0-9, '.', '_' and '-'"})
+        app_id = DRAWS_COMPUTER if self.ui_device is None else device_app(self.ui_device)
+        with LOCK:              # before each refusal below: the button of before must not stay for what is new there
+            page_control_end(pid, app_id, place)
+        # its own count, so the writes of the page's code (ui_page_rows_post) leave the owner's own presses theirs
+        if not page_write_rate_ok(pid, (app_id, PAGE_NATIVE)):
+            return self.json(429, {"error": f"This app has reached the limit of {PAGE_WRITE_RATE_LIMIT} changes per "
+                                            "minute for this item."}, {"Retry-After": "1", "Cache-Control": "no-store"})
+        ask = {name: data.get(name) for name in ("list", "op", "key", "value")}
+
+        def draw(page_row):
+            list_row = read_row("SELECT * FROM page_lists WHERE page=? AND name=?", (pid, ask["list"]))
+            if not list_row:
+                raise PageRefused(404, f"{page_called(page_row)} doesn't have a list named {ask['list']}.")
+            if ask["op"] in ("remove", "strike"):
+                ask["value"] = None                 # the press takes none, so the screen shows none
+            page_write_row(page_row, list_row, ask["op"], ask["key"], ask["value"], "owner", None, None,
+                           channel=PAGE_NATIVE, look=True)      # no button for a write that the press would refuse
+            body = page_press_body(page_row, ask)
+            if (body["list"], body["key"]) != (ask["list"], ask["key"]):    # masked: no screen can say which row it is
+                raise PageRefused(422, "Blocked: the list or the key of this row contains a saved login.")
+            return body, *page_control_open(page_row, app_id, self.ui_device, place, "row", body, ask)
+        drawn = self.ui_page_under_lock(pid, data["db"], draw)
+        if drawn is not None:
+            body, control, shown = drawn
+            self.json(200, {"ok": True, "control": control, "shown": shown, "press": body},
+                      {"Cache-Control": "no-store"})
+
+    def ui_page_press(self, ref):
+        """POST /ui/pages/PG-<id>/press (feature pages): the person pressed in the control {control}, which showed what
+        {shown} is the hash of. The hub makes the one write of that control as the person's own hand, once
+        (page_press_row). The id stands in the body and never in the path, because the hub's log keeps the path."""
+        data = self.ui_page_sent({"db", "control", "shown"})
+        if data is None:
+            return
+        pid = int(PAGE_REF.fullmatch(ref).group(1))
+        pressed = self.ui_page_under_lock(pid, data["db"], lambda page_row: page_press_row(
+            page_row, page_proof(self, data.get("control"), data.get("shown"))))
+        if pressed is not None:
+            done, again = pressed
+            self.json(200, scrub({"ok": True, "db": data["db"], "page": f"PG-{pid}", **done,
+                                  **({"replayed": True} if again else {})}), {"Cache-Control": "no-store"})
 
     def ui_page_wait(self, ref, query):
         """GET /ui/pages/PG-<id>/wait?db=<gen>&since=<rev>&wait=<sec> (feature pages): twin of ui_wait using
-        PAGE_CHANGES and bounded PAGE_CHANGE_REVS (WAIT_MAX, WAIT_GATHER, no LOCK held, counted in PAGE_CHANGE_WAITS)."""
+        PAGE_CHANGES and bounded PAGE_CHANGE_REVS (WAIT_MAX, WAIT_GATHER, no LOCK held while it waits, counted in
+        PAGE_CHANGE_WAITS). After the wait it takes LOCK once, for ui_pages_again alone.
+        An artifact that this hub does not hold whole has a wait too: so its app learns of the version that opens it."""
         generation = self.ui_pages_gate(query)
         if generation is None:
             return
@@ -2248,6 +2444,10 @@ class UiRoutes:
                 PAGE_CHANGE_WAITS[0] -= 1
         if news and wait and not STOPPING.is_set():
             time.sleep(WAIT_GATHER)
+        with LOCK:      # after a wait of up to WAIT_MAX the key and the word of its app are asked again
+            refused = self.ui_pages_again()
+        if refused:
+            return self.json(*refused)
         token = page_rev_current(pid)       # before the revision, as in the GETs
         total_rev = (db_read_one("SELECT COALESCE(SUM(revision), 0) r FROM page_lists WHERE page=?",
                                  (pid,)) or {"r": 0})["r"]
@@ -2282,15 +2482,20 @@ class UiRoutes:
         with BACKUP_LOCK, copy_going("a copy goes to the owner's computer"):
             folder = None
             try:
-                with LOCK:
-                    # before anything is written: for a client without X-Fleet-Zip64 the format's bound, and the room
-                    # on the disk
-                    packed = copy_fits(zip64)
-                    folder = copy_folder()
-                    read = backup_read(folder, central, packed)
+                for last in (False, True):
+                    ahead = pages_ahead()       # it reads the files of every artifact, so LOCK is free here
+                    with LOCK:
+                        if not last and pages_later(ahead):
+                            continue            # a version came since: its bytes count too, so once more
+                        # before anything is written: for a client without X-Fleet-Zip64 the format's bound, and the
+                        # room on the disk
+                        packed = copy_fits(zip64, pages_bytes(ahead))
+                        folder = copy_folder()
+                        read = backup_read(folder, central, packed, zip64, ahead)
+                        break
                 # the records, the sums and the compression: LOCK free
                 path, manifest = backup_packed(read, folder, zip64)
-                del read
+                del read, ahead
                 over = copy_over_restore(path, manifest, zip64)
                 if over:
                     return self.json(413, {"error": over})

@@ -91,6 +91,36 @@ def scanned_tables(db, sql, params=(), bounded=()) -> set[str]:
     return scanned
 
 
+def planned(case, hub, call, tables, whole=()):
+    """(call(), {each statement on the tables of `tables` that it ran: its values}), after the plan of each one, as it
+    ran on the hub's own connection: none reads such a table whole, but a statement of `whole`, whose answer is the
+    whole table. tables: the start of the tables' names, such as "page" for every table of the artifacts, so that a
+    table that comes later counts too. The hub's reads outside LOCK run on that connection while it has no reader of
+    its own (hub.readers_for), as in a test that opens none."""
+    kept = Kept(hub.DB)
+    try:
+        hub.DB = kept
+        answer = call()
+    finally:
+        hub.DB = kept.db
+    names = {row[0] for row in kept.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+             if row[0].startswith(tables)}
+    ran = {sql: args for sql, args in kept.ran if names & set(re.findall(r"\w+", sql))}
+    case.assertTrue(ran, f"no statement on the tables {tables}* ran")
+    for sql, args in ran.items():
+        if sql not in whole:
+            assert_no_scan(case, kept.db, sql, args, tables=names)
+    return answer, ran
+
+
+def assert_no_sort(case, db, sql, params=()):
+    """case.fail when the statement sorts its rows after it read them (USE TEMP B-TREE): its LIMIT then bounds the
+    answer and not the read, which takes every row of the range."""
+    plan = plan_lines(db, sql, params)
+    if any("TEMP B-TREE" in line for line in plan):
+        case.fail(f"sorts every row of its range: {' '.join(sql.split())}\n  " + "\n  ".join(plan))
+
+
 def assert_no_scan(case, db, sql, params=(), tables=None, bounded=()):
     """case.fail with the statement and its plan when it reads one of `tables` whole (by default any table)."""
     scanned = scanned_tables(db, sql, params, bounded)

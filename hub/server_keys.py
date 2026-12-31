@@ -369,7 +369,7 @@ AGENT_COLUMNS = (
     ("acts", "agent"),                      # P1 T1: whose act waits for a person (p1-today.md section 4)
     ("mail_choices", "agent"),              # P2 piece 2: the agent whose emails a person's choice is for
     ("pages", "keeper"),                    # artifacts stage 1: the agent that keeps an artifact
-    ("page_shares", "agent"),               # artifacts stage 1: an agent granted read/write access to an artifact
+    ("page_shares", "agent"),               # an agent that an old share of an artifact names: a share gives no access
     ("page_keeper_bytes", "agent"),         # artifacts stage 1: the bytes of the artifacts that the agent keeps
     ("page_lanes", "writer_agent"),         # Spaces, slice 0: the one agent that writes a list of an artifact
     ("hold_changes", "agent"),              # B-1543: the numbered changes of its access

@@ -1852,7 +1852,8 @@ class Restore(Fixture):
         for ends in (0, 1, 0):                  # it goes through; it is refused after the move; nothing to move
             if len(lines) < 2:
                 Path(journal).write_text(f"journal {len(lines)}")
-            fault = patch.object(hub, "restored_team", side_effect=hub.Refusal(503, "The team cannot be read."))
+            # the team is asked before a file of an artifact is kept (restore_ready), and again after that move
+            fault = patch.object(hub, "restored_team", side_effect=[None, hub.Refusal(503, "The team cannot be read.")])
             try:
                 with contextlib.redirect_stdout(io.StringIO()) as said, fault if ends else contextlib.nullcontext():
                     self.assertEqual(hub.restore_by_hand(copy, self.path), ends, said.getvalue())

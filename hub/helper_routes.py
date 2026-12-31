@@ -2130,7 +2130,7 @@ class HelperRoutes:
                 files[path] = data
             if "index.html" not in files:
                 return fail(400, "index.html is required")
-            lists, json_title = {}, None
+            lists, json_title = None, None      # no page.json, or none with "lists": the artifact keeps its lists
             try:
                 if "page.json" in files:
                     lists, json_title = page_parse_config(files["page.json"])
@@ -2143,8 +2143,8 @@ class HelperRoutes:
                 return fail(422, "the hub could not check this version, so nothing was kept")
             with LOCK:
                 try:
-                    page_budget_check(agent, page_version_cost(total, read_row(
-                        "SELECT 1 FROM pages WHERE keeper=? AND name=?", (agent, name)) is None), pending["person"])
+                    page_budget_check(agent, page_version_adds(read_row(
+                        "SELECT id FROM pages WHERE keeper=? AND name=?", (agent, name)), total), pending["person"])
                 except Refusal as e:
                     return fail(e.status, str(e))
             with PAGES_LOCK:

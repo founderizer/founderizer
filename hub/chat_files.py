@@ -92,14 +92,118 @@ def page_write_rate_ok(page_id, app_id, t0=None):
 
 
 # The steps of page_script_hashes through an HTML file, as a browser's tokenizer takes them (the HTML standard, 13.2.5):
-# a comment, a "<!", "<?" or "</" of no element, or a tag; the end of a comment; a tag's attributes, with their values;
-# the end of an element whose content is text only; and the marks inside a script.
+# a comment, a "<!", "<?" or "</" of no element, or a tag; the end of a comment; the end of an element whose content is
+# text only; and the marks inside a script. A tag's attributes are page_html_tag_end's.
 PAGE_HTML_STEP = re.compile(r"<(?:(!--)|([!?]|/(?![a-zA-Z]))|(/?)([a-zA-Z][^ \t\n\f/>]*))")
+PAGE_HTML_SMALL = {upper: upper + 32 for upper in range(ord("A"), ord("Z") + 1)}
 PAGE_HTML_COMMENT_END = re.compile(r"-->|(?<!<!)--!>")
-PAGE_HTML_TAG = re.compile(r"""([^>=]*)(?:(>)|=[ \t\n\f]*(?:"[^"]*"|'[^']*'|[^ \t\n\f>"'][^ \t\n\f>]*|(?=>)))""")
 PAGE_HTML_TEXT = {name: re.compile(rf"</{name}(?=[ \t\n\f/>])", re.IGNORECASE | re.ASCII) for name in (
     "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript")}
 PAGE_HTML_SCRIPT = re.compile(r"<!--|-->|<(/?)script(?=[ \t\n\f/>])", re.IGNORECASE | re.ASCII)
+PAGE_HTML_SCRIPT_END = re.compile(r"</script(?=[ \t\n\f/>])", re.IGNORECASE | re.ASCII)
+# The markup inside <svg> and <math> (13.2.6.5, "in foreign content"): the elements there whose own content is HTML
+# again, the start tags of HTML that end the <svg> around them, and HTML's elements that have no content at all
+PAGE_HTML_POINTS = {"svg": frozenset(("foreignobject", "desc", "title")),
+                    "math": frozenset(("mi", "mo", "mn", "ms", "mtext"))}
+PAGE_HTML_GLYPHS = frozenset(("mglyph", "malignmark"))      # <math>'s own also inside <mi>, <mo>, <mn>, <ms>, <mtext>
+PAGE_HTML_BREAKS = frozenset((
+    "b big blockquote body br center code dd div dl dt em embed h1 h2 h3 h4 h5 h6 head hr i img li listing menu meta "
+    "nobr ol p pre ruby s small span strong strike sub sup table tt u ul var").split())
+PAGE_HTML_VOID = frozenset((
+    "area base basefont bgsound br col embed frame hr image img input keygen link meta param source track wbr").split())
+
+
+PAGE_HTML_SPACE = frozenset(" \t\n\f\r")        # HTML5 ASCII whitespace (13.2.5)
+
+
+def page_html_tag_end(text, at):
+    """Walk the attributes of an HTML/foreign start or end tag from `at` (right after `<tagname` or `</tagname`) using
+    the linear-time WHATWG HTML5 tokenizer attribute states (13.2.5.32-40). Returns `(end_index, attributes_set, alone)`
+    or `None` on EOF inside the tag. Quotes only start quoted values in before-attribute-value state, never inside an
+    attribute name or unquoted value, and only ASCII whitespace / '/' separate attributes."""
+    n, attributes, state, alone = len(text), set(), 0, False
+    # states: 0=before_name, 1=name, 2=after_name, 3=before_value, 4=unquoted, 5=self_closing
+    name_start = at
+    while at < n:
+        c = text[at]
+        if state == 0:                      # before attribute name
+            if c in PAGE_HTML_SPACE:
+                at += 1
+            elif c == "/":
+                state = 5
+                at += 1
+            elif c == ">":
+                return at + 1, attributes, False
+            else:
+                name_start = at
+                state = 1
+                at += 1
+        elif state == 1:                    # attribute name
+            if c in PAGE_HTML_SPACE:
+                attributes.add(page_html_lower(text[name_start:at]))
+                state = 2
+                at += 1
+            elif c == "/":
+                attributes.add(page_html_lower(text[name_start:at]))
+                state = 5
+                at += 1
+            elif c == "=":
+                attributes.add(page_html_lower(text[name_start:at]))
+                state = 3
+                at += 1
+            elif c == ">":
+                attributes.add(page_html_lower(text[name_start:at]))
+                return at + 1, attributes, False
+            else:
+                at += 1
+        elif state == 2:                    # after attribute name
+            if c in PAGE_HTML_SPACE:
+                at += 1
+            elif c == "/":
+                state = 5
+                at += 1
+            elif c == "=":
+                state = 3
+                at += 1
+            elif c == ">":
+                return at + 1, attributes, False
+            else:
+                name_start = at
+                state = 1
+                at += 1
+        elif state == 3:                    # before attribute value
+            if c in PAGE_HTML_SPACE:
+                at += 1
+            elif c == '"' or c == "'":
+                end = text.find(c, at + 1)
+                if end < 0:
+                    return None
+                at = end + 1
+                state = 0
+            elif c == ">":
+                return at + 1, attributes, False
+            else:
+                state = 4
+                at += 1
+        elif state == 4:                    # unquoted attribute value
+            if c in PAGE_HTML_SPACE:
+                state = 0
+                at += 1
+            elif c == ">":
+                return at + 1, attributes, False
+            else:
+                at += 1
+        else:                               # 5=self-closing start tag (just saw '/')
+            if c == ">":
+                return at + 1, attributes, True
+            state = 0                       # reconsume c in before_name
+    return None
+
+
+def page_html_lower(text):
+    """The name of an element or of attributes as a browser's tokenizer takes it: only A to Z become small. str.lower
+    makes ASCII letters of some others too (the Kelvin sign a "k")."""
+    return text.translate(PAGE_HTML_SMALL)
 
 
 def page_script_end(text, at):
@@ -123,15 +227,27 @@ def page_script_end(text, at):
             return m.start()
 
 
-def page_script_hashes(data):
+def page_script_hashes(data, most=None, found=None):
     """The CSP hashes ("sha256-<base64>") of the inline scripts (a <script> with no src, and not empty) of the bytes of
-    an HTML file, each once, in their order. It hashes what a browser hashes: the script's text after the standard's
-    reading of the file ("\r\n" and "\r" are "\n"). Each step goes on from the last one's end, so its time grows with
-    the file's length only: any session that writes an artifact sends these bytes, and html.parser needs more than 20
-    seconds for 50 KB of "<a ", and stops with an error at "<![<"."""
+    an HTML file, each once, in their order, after those of `found` ({hash: True}, which it fills). With `most` it stops
+    at the first one past so many. It hashes what a browser hashes: the script's text after the standard's reading of
+    the file ("\r\n" and "\r" are "\n"). Each step goes on from the last one's end, so its time grows with the
+    file's length only: any session that writes an artifact sends these bytes, and html.parser needs more than 20
+    seconds for 50 KB of "<a ", and stops with an error at "<![<".
+
+    Inside <svg> and <math> a browser reads another language: <title/> is a whole element there, and the text of a
+    <title>, a <style> or a <script> is markup. So `inside` holds the open elements from the outermost <svg> or <math>
+    on, as (name, "svg", "math" or "" for HTML, whether HTML's rules read what is in it), and takes the steps of a
+    browser's tree there for markup whose tags close in their order. Where they do not (`unsure`), or where a script in
+    there has more than plain text, two readings of the file are possible, and one of them hides scripts from the other:
+    a Refusal, and no guess (page_markup_unsure)."""
     text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n").replace("\0", "\ufffd")
-    found, at = {}, 0
-    while True:
+    found, at, inside, unsure = {} if found is None else found, 0, [], False
+
+    def inline(start, end):
+        body = text[start:end].encode("utf-8")
+        found["sha256-" + base64.b64encode(hashlib.sha256(body).digest()).decode("ascii")] = True
+    while most is None or len(found) <= most:
         m = PAGE_HTML_STEP.search(text, at)
         if not m:
             break
@@ -143,28 +259,74 @@ def page_script_hashes(data):
             at = closed.end()
             continue
         if other:
-            at = text.find(">", m.end()) + 1
-            if not at:
+            stop = ">"
+            if (unsure or inside and inside[-1][1]) and text.startswith("<![CDATA[", m.start()):
+                if unsure:
+                    raise page_markup_unsure("![CDATA[")
+                stop = "]]>"            # text, in <svg> and <math> only
+            at = text.find(stop, m.end())
+            if at < 0:
                 break
+            at += len(stop)
             continue
-        at, attributes, name = m.end(), set(), name.lower()
-        while True:
-            piece = PAGE_HTML_TAG.match(text, at)
-            if not piece:               # the file ends in the tag: no element
-                return list(found)
-            at = piece.end()
-            attributes.update(piece.group(1).lower().replace("/", " ").split())
-            if piece.group(2):
-                break
+        parsed = page_html_tag_end(text, m.end())
+        if parsed is None:                  # the file ends in the tag: no element
+            return list(found)
+        at, attributes, alone = parsed
+        name = page_html_lower(name)
         if end_tag:
+            if inside and not unsure:
+                n = len(inside) - 1
+                while n > 0 and inside[n][1] and inside[n][0] != name:
+                    n -= 1              # in <svg> an end tag closes what is open in its element too, up to HTML's
+                if inside[n][0] == name and (inside[n][1] or n == len(inside) - 1):
+                    del inside[n:]
+                else:
+                    unsure = True
             continue
+        if inside and inside[-1][2] and inside[-1][1] == "math" and name in PAGE_HTML_GLYPHS:
+            unsure = True               # of <math> also here, where each other start tag is HTML's
+            continue
+        language = inside[-1][1] if inside and not inside[-1][2] else ""
+        if language and not unsure:
+            if name in PAGE_HTML_BREAKS or name == "annotation-xml" or \
+                    name == "font" and attributes & {"color", "face", "size"}:
+                unsure = True           # a browser leaves <svg> here, or asks for more than the name
+                continue
+            if name == "script" and not alone:
+                end = text.find("<", at)
+                if end < 0 or text.find("&", at, end) >= 0 or not PAGE_HTML_SCRIPT_END.match(text, end):
+                    raise page_markup_unsure(name)
+                if end > at:
+                    inline(at, end)
+                at = end
+            if not alone:
+                inside.append((name, language, name in PAGE_HTML_POINTS[language]))
+            continue
+        if unsure:
+            if name != "script" and name != "plaintext" and name not in PAGE_HTML_TEXT:
+                continue
+            closed = PAGE_HTML_SCRIPT_END.search(text, at) if name == "script" else \
+                PAGE_HTML_TEXT[name].search(text, at) if name != "plaintext" and not alone else None
+            if alone or not closed or text.find("<", at, closed.start()) >= 0 or \
+                    name == "script" and text.find("&", at, closed.start()) >= 0:
+                raise page_markup_unsure(name)
+            if name == "script" and closed.start() > at:
+                inline(at, closed.start())
+            at = closed.start()
+            continue
+        if name in PAGE_HTML_POINTS:            # <svg> or <math>
+            if not alone:
+                inside.append((name, name, False))
+            continue
+        if inside and name not in PAGE_HTML_VOID:
+            inside.append((name, "", True))
         if name == "script":
             end = page_script_end(text, at)
             if end < 0:                 # a script that does not end does not run
                 break
             if end > at and "src" not in attributes:
-                body = text[at:end].encode("utf-8")
-                found["sha256-" + base64.b64encode(hashlib.sha256(body).digest()).decode("ascii")] = True
+                inline(at, end)
             at = end
         elif name == "plaintext":
             break
@@ -174,6 +336,14 @@ def page_script_hashes(data):
                 break
             at = closed.start()
     return list(found)
+
+
+def page_markup_unsure(name):
+    """The refusal of an HTML file whose <`name`> two readings of its markup take in two ways (page_script_hashes)."""
+    return Refusal(422, f"<{name}> comes inside or after an <svg> or <math> in a place where browsers can read it in "
+                        f"two ways, so nobody can say which inline scripts the page has. Close each tag inside <svg> "
+                        f"and <math> in its order, write no <title/>, <style/> or <script/>, and put the code into .js "
+                        f"files")
 
 
 def page_summary(row):
@@ -218,7 +388,8 @@ def page_link_view(row):
 
 def page_link_rows(agent, page_ids):
     """Validate PG-<id> refs named in files of message_owner/tell_owner: only the keeper may name a non-ended artifact
-    that has a saved version and that this hub shows (pages_shown). read_row and db_read only; links are inserted by
+    that has a saved version and that this hub shows (pages_shown). A refusal names it by its number alone, because
+    other agents can read what was refused (history_refusals). read_row and db_read only; links are inserted by
     page_links_carry inside the message transaction."""
     rows = []
     for pid in page_ids:
@@ -227,12 +398,10 @@ def page_link_rows(agent, page_ids):
             raise ToolError(f"PG-{pid} is not an artifact that you keep: only an artifact's keeper may name it in "
                             f"files. Nothing was sent.")
         if row["ended"] is not None:
-            raise ToolError(f"PG-{pid} ({row['name']}) has ended and cannot be attached to a new message. "
-                            f"Nothing was sent.")
+            raise ToolError(f"PG-{pid} has ended and cannot be attached to a new message. Nothing was sent.")
         if not row["current_version"] or not read_row(
                 "SELECT 1 FROM page_versions WHERE page=? AND version=?", (pid, row["current_version"])):
-            raise ToolError(f"PG-{pid} ({row['name']}) has no saved version yet: call write_page first. "
-                            f"Nothing was sent.")
+            raise ToolError(f"PG-{pid} has no saved version yet: call write_page first. Nothing was sent.")
         rows.append(row)
     return rows
 
