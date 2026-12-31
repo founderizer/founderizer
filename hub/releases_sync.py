@@ -1744,7 +1744,7 @@ def machine_rows():
         seen = data.get("access") or {}
         access = {"ssh": {"user": ways["ssh_user"], "port": ways.get("ssh_port", 22), "available": seen.get("ssh")}
                   if ways.get("ssh_user") else None,
-                  "screen_sharing": {"available": seen.get("screen_sharing")} if ways.get("screen_sharing") else None}
+                  "screen_sharing": {"available": seen.get("screen_sharing")} if screen_on_page(a, seen) else None}
         runtime_now, runtimes_now = signed_in_view(name, data)
         stale = (st is None) or t0 - st["reported"] > MACHINE_STALE
         rows.append({"agent": name, "machine": a.get("machine"), "role": a.get("role"), "access": access,
@@ -1772,6 +1772,22 @@ def machine_rows():
                      "sign_in_shared": sign_in_shared(name),      # whom a change of its account stops too
                      "reported_at": st["reported"] if st else None, "stale": stale})
     return desired, rows
+
+
+def screen_on_page(a, seen):
+    """Whether the owner's app offers Screen Sharing on the line of the agent `a` (its entry of team.json), whose last
+    report says `seen` of its machine's access. The owner's record decides where it says something. A join writes no
+    record of a Mac (join_server), so there any word of the Mac's own report gives the button, a no too: the app gets
+    that word beside it (`available`). The report alone is not enough: it is the agent's word, and after a reload_team
+    that changed the agent's machine it can still be that of the Mac before. On a Linux server any program can hold
+    port 5900, so the join's own kind must say that this machine is a Mac. On a Mac whose Screen Sharing is off, a
+    program of its desktop account can hold that port too. Its agent is of that account already, so the button gives it
+    no new way to the screen or the files of that account. It is no guard for a password: one that the owner types there
+    can go to that program, as on a Mac whose record says true."""
+    said = ((TEAM.get("access") or {}).get(a.get("machine")) or {}).get("screen_sharing")
+    if said is None and seen.get("screen_sharing") is not None:
+        said = ((TEAM.get("servers") or {}).get(a.get("machine")) or {}).get("kind") == "mac"
+    return bool(said)
 
 
 # ---------------------------------------------------------------- the owner's System status (GET /ui/health)

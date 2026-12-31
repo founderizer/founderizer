@@ -598,6 +598,26 @@ class Servers(OwnerAPI):
         self.assertEqual(team["servers"]["box"], {"kind": "linux", "user": "fleet"})
         self.assertEqual(team["access"]["box"], {"ssh_user": "root", "ssh_port": 2222})
 
+    def test_a_mac_that_joined_names_its_screen_sharing_to_the_apps(self):
+        """The page of a new Mac had no Screen Sharing button. Its join writes no record of how to reach it, and none is
+        needed: the first report of an agent there says it. It names no SSH user, so what needs the app's SSH tunnel, an
+        agent's Take over, stays closed as before."""
+        self.joined()
+        self.assertEqual(self.add_agent()[0], 200)
+
+        def access():
+            status, listed = self.request("/ui/machines?db=test-generation", source=OWNER)
+            self.assertEqual(status, 200, listed)
+            return next(m["access"] for m in listed["machines"] if m["agent"] == "scout")
+        self.assertEqual(access(), {"ssh": None, "screen_sharing": None})       # no report of the agent yet
+        self.assertEqual(self.request("/helper/status/scout", {"os": {"name": "macOS 15.6"}, "access": {
+            "user": "dana", "ssh": True, "screen_sharing": True}}, source=NEW)[0], 200)
+        self.assertEqual(access(), {"ssh": None, "screen_sharing": {"available": True}})
+        for team in (hub.TEAM, self.origin_team()):         # the report wrote no record, here or in team.json
+            self.assertIn("mini", team["servers"])
+            self.assertNotIn("mini", team.get("access") or {})
+        self.assertFalse(hub.takeover_way("scout"))
+
     def test_each_row_says_how_the_fleet_reaches_that_server_by_its_own_record(self):
         """Owner API 1.173: `access` on each row of GET /ui/servers, out of team.json `access`. A server that joined and
         runs no agent is in no other page with it: GET /ui/machines names only a server that an agent runs on, and GET

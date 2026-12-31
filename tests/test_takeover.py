@@ -274,7 +274,58 @@ class Refusals(Fixture):
         hub.TEAM["access"]["ivy-host"] = {"ssh_user": "owner-example", "ssh_port": 22, "screen_sharing": False}
         self.assertIn("no Screen Sharing way", self.refused(self.task()))
         hub.TEAM["access"]["ivy-host"] = {"screen_sharing": True}          # no SSH user: the app has no tunnel
-        self.assertIn("no Screen Sharing way", self.refused(self.task()))
+        self.assertIn("the owner's record of it has no SSH user", self.refused(self.task()))
+
+    def reads(self, kind, record, system, screen):
+        """ivy's machine: its kind in the fleet's record, the owner's record of its access, and its last report."""
+        hub.TEAM["servers"] = {"ivy-host": {"kind": kind, "user": "owner-example"}} if kind else {}
+        hub.TEAM["access"] = {"ivy-host": record} if record else {}
+        hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES('ivy',?,?)", (json.dumps(
+            {"os": {"name": system}, "access": {"screen_sharing": screen}}), hub.now()))
+
+    def test_an_agent_with_the_button_on_its_page_hears_where_it_is(self):
+        """A Mac that joined has no SSH user on record, so no Take over. Its page has the button by its own reading,
+        and the agent heard that the owner had no way to its screen at all."""
+        none, page = "no Screen Sharing way to your machine", "the Screen Sharing button beside your name"
+        server = "Take over cannot open the screen of your browser on this server"
+        for kind, record, system, screen, words in (
+                ("mac", None, "macOS 27.0", True, page), ("mac", None, "macOS 27.0", False, page),
+                ("mac", None, "macOS 27.0", None, none),
+                (None, {"screen_sharing": True}, "macOS 27.0", False, page),   # a last look takes no button away
+                (None, {"screen_sharing": True}, None, None, page),           # no report yet that says the system
+                (None, None, "macOS 27.0", True, none),
+                ("mac", {"screen_sharing": True}, "", True, server),       # the app takes each other name for Linux
+                # that button is not the screen of a browser on Linux, also on a server from before the join codes
+                ("linux", {"screen_sharing": True}, "Ubuntu 24.04.3 LTS", True, server),
+                (None, {"screen_sharing": True}, "Ubuntu 24.04.3 LTS", True, server),
+                ("mac", {"screen_sharing": True}, "Ubuntu 24.04.3 LTS", True, server)):    # the app goes by either
+            with self.subTest(kind=kind, record=record, system=system, screen=screen):
+                self.reads(kind, record, system, screen)
+                self.assertIn(words, self.refused(self.task()))
+
+    def test_a_mac_with_an_ssh_user_asks_where_its_page_has_the_button(self):
+        """One rule for both: the open request shows the screen wherever the page has the button and SSH leads there."""
+        user = {"ssh_user": "owner-example", "ssh_port": 22}
+        for record, screen, may in ((user, True, True), (user, False, True), (user, None, False),
+                                    (dict(user, screen_sharing=False), True, False),
+                                    (dict(user, screen_sharing=True), False, True), (None, True, False)):
+            with self.subTest(record=record, screen=screen):
+                self.reads("mac", record, "macOS 27.0", screen)
+                self.assertEqual(hub.takeover_way("ivy"), may)
+        # a machine from before the join codes: the app shows a Mac's screen this way, and never one of Linux
+        for kind, system, may in ((None, "macOS 27.0", True), (None, "Ubuntu 24.04.3 LTS", False),
+                                  ("mac", "Ubuntu 24.04.3 LTS", False)):      # its last report is of another machine
+            self.reads(kind, dict(user, screen_sharing=True), system, True)
+            self.assertEqual(hub.takeover_way("ivy"), may, (kind, system))
+        self.reads("mac", user, "macOS 27.0", True)
+        tid = self.task()
+        text, err = self.ask(tid)               # and the agent's own request raises the card there
+        self.assertFalse(err, text)
+        need = hub.q1("SELECT * FROM needs WHERE by='ivy'")
+        self.assertEqual((need["kind"], need["takeover_task"]), ("takeover", tid))
+        self.assertEqual(self.state(tid), ("input-required", f"N-{need['id']}"))
+        del hub.TEAM["addresses"]["ivy-host"]
+        self.assertFalse(hub.takeover_way("ivy"))
 
     def test_a_task_that_a_conversation_opened_cannot_ask(self):
         tid = self.task()

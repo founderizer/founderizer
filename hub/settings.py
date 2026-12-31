@@ -3506,10 +3506,11 @@ def machine_readiness(team):
     return out
 
 
-def save_access(body):
+def save_access(body, named=True):
     """How the fleet reaches one machine, on record (owner feature machine_access): the SSH user, the SSH port and
     whether that machine answers Screen Sharing, in the `access` map of team.json, for a machine that is already in
-    the fleet. `{"delete": true}` takes the record out again.
+    the fleet. `{"delete": true}` takes the record out again. named: whether the owner's call says anything of Screen
+    Sharing; where it does not, the body's false is no word of theirs, and the record keeps the one that it has.
 
     Until this route every writer of that map wrote at creation time and never again: `hubsetup.template` for the
     hub's own machine, with the user the hub installer was given; the join of a server, which writes `root` because
@@ -3541,8 +3542,10 @@ def save_access(body):
         raise Refusal(409, "Your Mac connects to Founderizer. Founderizer can’t start a connection to your Mac.")
     ways = dict(team.get("access") or {})
     old = ways.get(machine)
-    entry = None if deleting else {"ssh_user": body["ssh_user"], "ssh_port": body["ssh_port"],
-                                   "screen_sharing": body["screen_sharing"]}
+    entry = None if deleting else {"ssh_user": body["ssh_user"], "ssh_port": body["ssh_port"]}
+    said = body.get("screen_sharing") if named else (old or {}).get("screen_sharing")
+    if entry and said is not None:      # a call with no word about Screen Sharing keeps the one of the record
+        entry["screen_sharing"] = said
     if deleting and old is None:
         raise Refusal(404, f"Your team has no saved connection to {machine}.")
     if entry == old:

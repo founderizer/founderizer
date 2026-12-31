@@ -1579,18 +1579,31 @@ def takeover_title(step):
     return TAKEOVER_TITLES.get(owner_app_language(), TAKEOVER_TITLES["en"])[step]
 
 
+def takeover_is_linux(agent):
+    """True where the owner's app takes this agent's screen for the one of a browser on a Linux server. It goes by two
+    things (TakeOverLinux.onLinuxServer): the kind of the agent's server, and the system that the agent's own last
+    report names. They can differ: the first agent of an older server names no system yet, or an agent moved."""
+    system = (row_data("machine_status", "agent", agent).get("os") or {}).get("name")
+    return server_kind_of(TEAM, (agents().get(agent) or {}).get("machine")) == "linux" or \
+        system is not None and not system.startswith("macOS")
+
+
 def takeover_way(agent):
-    """True when the owner's Mac app can open this agent's screen: its machine has an address and a Screen Sharing way
-    in team.json (access.<machine> with screen_sharing and an ssh_user), as the machine's page reads it for its
-    Screen Sharing button (GET /ui/machines `access.screen_sharing`); or, for an agent on a Linux server, the screen
-    of its own browser there (takeover_linux_way, build plan 04, S6). Take over shows only then, so a card is never
-    raised that he cannot act on with it."""
+    """True when the hub has a way for the owner's Mac app to this agent's screen, for its request: its machine has an
+    address, an SSH user in team.json (access.<machine>), because the card shows the screen through SSH, and the Screen
+    Sharing button on its page (screen_on_page), which needs no SSH user; or, for an agent on a Linux server, the screen
+    of its own browser there (takeover_linux_way, build plan 04, S6). A request is taken only then, so that no card
+    waits for a Take over that the hub knows to be impossible. A card can still have none: where the owner's Mac has no
+    way of its own to a Linux server, and where the last report of a Linux agent is too old for the app (`stale`), which
+    is not looked at here. A Linux server from before the join codes has no such browser, so there is no way to it."""
     if linux_agent(agent):          # its own browser's screen only, also where team.json names a way to the server
         return takeover_linux_way(agent)
-    machine = (agents().get(agent) or {}).get("machine")
+    a = agents().get(agent) or {}
+    machine = a.get("machine")
     ways = (TEAM.get("access") or {}).get(machine) or {}
-    return bool(machine and (TEAM.get("addresses") or {}).get(machine) and ways.get("screen_sharing") is True and
-                ways.get("ssh_user"))
+    return bool(ways.get("ssh_user") and (TEAM.get("addresses") or {}).get(machine) and
+                screen_on_page(a, row_data("machine_status", "agent", agent).get("access") or {}) and
+                not takeover_is_linux(agent))
 
 
 # Take over on a Linux server (build plan 04, S6; D7). His press calls POST /ui/needs/<id>/takeover. The hub tells the
@@ -1839,6 +1852,15 @@ def t_request_takeover(agent, a):
         raise ToolError("Only a browser or screen task works on a screen that the owner can take over. A step that "
                         "only a person can do in other work: ask your requester with ask_my_requester.")
     if not takeover_way(agent):
+        me = agents().get(agent) or {}
+        machine, seen = me.get("machine"), row_data("machine_status", "agent", agent).get("access") or {}
+        if (TEAM.get("addresses") or {}).get(machine) and screen_on_page(me, seen):
+            if takeover_is_linux(agent):        # the button leads to the server, not to its browser
+                raise ToolError("Take over cannot open the screen of your browser on this server. Ask your requester "
+                                "with ask_my_requester.")
+            raise ToolError("Take over does not work on your machine: the owner's record of it has no SSH user. Ask "
+                            "your requester with ask_my_requester, and say that the owner can try to open your screen "
+                            "in the app: on your server's page, with the Screen Sharing button beside your name.")
         raise ToolError("The owner's app has no Screen Sharing way to your machine, so they cannot take over your "
                         "screen. Ask your requester with ask_my_requester.")
     step = a.get("step")

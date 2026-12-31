@@ -194,6 +194,25 @@ class Move(Servers):
         self.assertEqual(self.request("/worker/install/scout", source=SPARE)[0], 200)
         self.assertEqual(self.request("/worker/install/studio", source="127.0.0.5")[0], 200)   # the others stay
 
+    def test_a_status_report_that_waited_for_the_move_is_not_the_new_machines(self):
+        """The old machine's helper had sent it before the move, and the hub wrote it after. Until the helper on the new
+        machine reported, scout's row had the readings of the old one."""
+        report = {"os": {"name": "Ubuntu 24.04.1 LTS"},
+                  "access": {"user": "fleet-scout", "ssh": True, "screen_sharing": None}}
+        real, done = hub.validate_status, []
+
+        def meanwhile(data):
+            result = real(data)
+            if not done:
+                done.append(True)
+                self.assertEqual(self.move()[0], 200)
+            return result
+        with patch.object(hub, "validate_status", meanwhile):
+            status, answer = self.request("/helper/status/scout", report, source=OTHER)
+        self.assertEqual((status, answer.get("auth"), done), (403, "moved", [True]), answer)
+        self.assertIsNone(hub.q1("SELECT 1 FROM machine_status WHERE agent='scout'"))
+        self.assertEqual(self.request("/helper/status/scout", report, source=SPARE)[0], 200)
+
     def test_a_failed_install_there_goes_again_with_the_same_command_and_no_new_commit(self):
         status, receipt = self.move()
         self.assertEqual(status, 200, receipt)

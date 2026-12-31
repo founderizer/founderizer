@@ -559,8 +559,14 @@ class UiTeamRoutes:
         its SSH port and whether Screen Sharing answers there -- or {"delete": true} to take that record out.
 
         It is a command of team.json like every other owner change (`save_access`), and it is the only writer of
-        the `access` map besides a server's own join. The port and Screen Sharing have their defaults here, so the
-        one thing the owner must say is the user, which is the one thing nothing can derive."""
+        the `access` map besides a server's own join. The one thing the owner must say is the user, which is the one
+        thing nothing can derive. The port has its default here. Screen Sharing has none: a call that does not name it
+        keeps what the record says, or says nothing, and then a Mac's own reading decides (screen_on_page). Written as
+        false, a call for the SSH user alone took the button from a Mac, and nobody had said no."""
+        # Whether the call names Screen Sharing stands beside the body, whose form stays: false without a name. The body
+        # is the command's receipt, and a client whose answer was lost asks again also after an update of the hub.
+        found = {}
+
         def read(data):
             base = self.integration_base(data, ("machine", "ssh_user", "ssh_port", "screen_sharing", "delete"))
             machine = data.get("machine")
@@ -580,9 +586,17 @@ class UiTeamRoutes:
             sharing = data.get("screen_sharing", False)
             if not isinstance(sharing, bool):
                 raise ValueError("screen_sharing must be true or false")
+            found["named"] = "screen_sharing" in data
             return {"base_sha256": base, "machine": machine, "ssh_user": user.strip(), "ssh_port": port,
                     "screen_sharing": sharing}
-        return self.ui_command("team/access", read, save_access, unlocked=True)
+
+        def still(body, stored):
+            """A call that names Screen Sharing repeats only a call that left the record as it says: their bodies are
+            the same, false, also where the first one said nothing and the record kept its true, or had no word."""
+            if found.get("named") and (stored.get("access") or {}).get("screen_sharing") is not body["screen_sharing"]:
+                raise Refusal(409, code="command_reused")
+        return self.ui_command("team/access", read, lambda body: save_access(body, found.get("named", False)),
+                               unlocked=True, still=still)
 
     def ui_team_mcp(self):
         """POST /ui/team/mcp (owner feature mcp): one of the owner's own MCP servers, new, changed or deleted. The

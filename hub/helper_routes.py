@@ -577,6 +577,10 @@ class HelperRoutes:
             # after forget_removed_agents took it, for an agent added again under that name to inherit.
             if agent not in agents():
                 return self.json(404, {"error": "unknown agent"})
+            # A move takes the old machine's report away. One that waited here from before it would come back as the
+            # word of the new machine, which then had the readings of the old one. So the caller is asked for again.
+            if not self.allowed(agent):
+                return                              # as each call of the old machine from the move on
             answer = record_status(agent, data)
         return self.json(200, dict(answer, ok=True))
 

@@ -117,13 +117,28 @@ class MachineAccess(OwnerAPI):
         self.assertEqual([l for l in self.logged() if "mac-studio" in l],
                          [f"recorded how the fleet reaches mac-studio in {receipt['revision'][:12]}"])
 
-    def test_the_port_and_screen_sharing_have_their_defaults(self):
-        """The user is the one thing nothing can derive, so it is the one thing the owner must say."""
+    def test_a_record_holds_what_the_call_says(self):
+        """The user is the one thing nothing can derive, so it is the one thing the owner must say; the port has its
+        default. A call with no word about Screen Sharing records none: it recorded false, which now takes the button
+        from a Mac that has it by its own reading, as an AI session's call for that Mac's SSH user did."""
         code, receipt = self.record(ssh_user="dana")
         self.assertEqual(code, 200, receipt)
-        self.assertEqual(receipt["access"], {"ssh_user": "dana", "ssh_port": 22, "screen_sharing": False})
+        self.assertEqual(receipt["access"], {"ssh_user": "dana", "ssh_port": 22})
+        self.assertEqual(self.origin_team()["access"]["mac-studio"], {"ssh_user": "dana", "ssh_port": 22})
         self.assertEqual(self.row("studio")["access"], {"ssh": {"user": "dana", "port": 22, "available": True},
                                                         "screen_sharing": None})
+
+    def test_the_owners_word_on_screen_sharing_stays_until_another_one(self):
+        """A word that the owner gave is stronger than the reading of a Mac that joined, and a call that says nothing
+        of it, here one for the port alone, neither takes it away nor turns it into a no."""
+        for said, shown in ((None, {"available": True}), (False, None), (True, {"available": True})):
+            for port, word in ((22, {} if said is None else {"screen_sharing": said}), (2222, {})):
+                with self.subTest(said=said, port=port):
+                    code, receipt = self.record(ssh_user="dana", ssh_port=port, **word)
+                    self.assertEqual((code, receipt["access"].get("screen_sharing")), (200, said), receipt)
+                    self.assertEqual(self.origin_team()["access"]["mac-studio"], receipt["access"])
+                    hub.TEAM["servers"] = {"mac-studio": {"kind": "mac", "user": "dana"}}
+                    self.assertEqual(self.row("studio")["access"]["screen_sharing"], shown)
 
     def test_a_record_that_changes_nothing_makes_no_commit(self):
         first = self.record(ssh_user="dana", screen_sharing=True)[1]
@@ -135,12 +150,70 @@ class MachineAccess(OwnerAPI):
         body = dict(request_id=str(uuid.uuid4()), db="test-generation", machine="mac-studio",
                     base_sha256=self.team_sha(), ssh_user="dana")
         first = self.request("/ui/team/access", body, source=OWNER)
+        # the receipt has the form that it had before a call could leave Screen Sharing out: a client that asks again
+        # after an update of the hub, because the answer was lost, still gets it
+        self.assertEqual(json.loads(hub.q1("SELECT body FROM ui_controls")["body"]), {
+            "base_sha256": body["base_sha256"], "machine": "mac-studio", "ssh_user": "dana", "ssh_port": 22,
+            "screen_sharing": False})
         second = self.request("/ui/team/access", body, source=OWNER)
         self.assertEqual(first[0], 200, first[1])
         self.assertEqual(second[0], 200, second[1])
         self.assertTrue(second[1]["replayed"])
         self.assertEqual(second[1]["revision"], first[1]["revision"])
         self.assertEqual(len(self.origin_team()["access"]), 2)
+
+    def test_an_older_hubs_receipt_still_answers_the_same_call(self):
+        """An older hub recorded false for a call that does not name Screen Sharing. Its receipt answers that call after
+        the update as it was, and saves nothing again."""
+        body = dict(request_id=str(uuid.uuid4()), db="test-generation", machine="mac-studio",
+                    base_sha256=self.team_sha(), ssh_user="dana")
+        self.assertEqual(self.request("/ui/team/access", body, source=OWNER)[0], 200)
+        old = json.loads(hub.q1("SELECT result FROM ui_controls")["result"])
+        old["access"]["screen_sharing"] = False
+        hub.q("UPDATE ui_controls SET result=?", (json.dumps(old),))
+        before = self.origin_team()
+        for word in ({}, {"screen_sharing": False}):
+            with self.subTest(word=word):
+                code, again = self.request("/ui/team/access", dict(body, **word), source=OWNER)
+                self.assertEqual((code, again["replayed"], again["access"]), (200, True, old["access"]), again)
+        self.assertEqual(self.origin_team(), before)
+
+    def test_a_yes_to_screen_sharing_is_no_repeat_of_a_call_that_does_not_name_it(self):
+        """Their bodies differ, so the hub refuses the yes also where the record says yes already."""
+        for left in (None, True):
+            with self.subTest(left=left):
+                if left:
+                    self.assertEqual(self.record(ssh_user="dana", screen_sharing=True)[0], 200)
+                body = dict(request_id=str(uuid.uuid4()), db="test-generation", machine="mac-studio",
+                            base_sha256=self.team_sha(), ssh_user="dana")
+                self.assertEqual(self.request("/ui/team/access", body, source=OWNER)[0], 200)
+                before = self.origin_team()
+                code, again = self.request("/ui/team/access", dict(body, screen_sharing=True), source=OWNER)
+                self.assertEqual((code, again.get("code")), (409, "command_reused"), again)
+                self.assertEqual(self.origin_team(), before)
+
+    def test_a_no_to_screen_sharing_repeats_only_a_call_that_left_a_no(self):
+        """The receipt of a call that does not name it is that of a no. With no look at what that call left (`still`),
+        the hub would take a no with the same request for its repeat, say 200 and save nothing: the record would keep
+        its yes, or go on without a word. After a call that left the record at no, the no is answered as that call
+        was."""
+        for left in (None, True, False):
+            with self.subTest(left=left):
+                if left is not None:
+                    self.assertEqual(self.record(ssh_user="dana", screen_sharing=left)[0], 200)
+                body = dict(request_id=str(uuid.uuid4()), db="test-generation", machine="mac-studio",
+                            base_sha256=self.team_sha(), ssh_user="dana")
+                code, first = self.request("/ui/team/access", body, source=OWNER)
+                self.assertEqual((code, first["access"].get("screen_sharing")), (200, left), first)
+                code, again = self.request("/ui/team/access", dict(body, screen_sharing=False), source=OWNER)
+                if left is False:
+                    self.assertEqual((code, again["replayed"], again["access"]), (200, True, first["access"]), again)
+                else:
+                    self.assertEqual((code, again.get("code")), (409, "command_reused"), again)
+        body = dict(body, request_id=str(uuid.uuid4()), screen_sharing=False)       # and a no repeats itself
+        for replayed in (False, True):
+            code, answer = self.request("/ui/team/access", body, source=OWNER)
+            self.assertEqual((code, answer["replayed"], answer["access"]["screen_sharing"]), (200, replayed, False))
 
     # ---- the generation and the version of team.json
     def test_a_stale_generation_is_refused(self):
@@ -199,6 +272,16 @@ class MachineAccess(OwnerAPI):
         self.assertIn("no_ssh", self.readiness("mac-studio")["add_agent"]["missing"])
         self.assertIn(f"forgot how the fleet reaches mac-studio in {receipt['revision'][:12]}", self.logged())
         self.assertEqual(self.record(delete=True)[0], 404)      # nothing left to forget
+
+    def test_a_record_taken_out_leaves_the_word_to_the_mac_that_joined(self):
+        """The way back for a Mac whose record says no, also a no that an older hub wrote for a call that named nothing:
+        the owner takes the record out, and the Mac's own reading decides again."""
+        self.assertEqual(self.record(ssh_user="dana", screen_sharing=False)[0], 200)
+        hub.TEAM["servers"] = {"mac-studio": {"kind": "mac", "user": "dana"}}
+        self.assertIsNone(self.row("studio")["access"]["screen_sharing"])
+        self.assertEqual(self.record(delete=True)[0], 200)
+        hub.TEAM["servers"] = {"mac-studio": {"kind": "mac", "user": "dana"}}
+        self.assertEqual(self.row("studio")["access"], {"ssh": None, "screen_sharing": {"available": True}})
 
     def test_the_last_entry_removed_takes_the_map_with_it(self):
         self.assertEqual(self.record(machine="vps", delete=True)[0], 200)
@@ -261,6 +344,54 @@ class MachineAccess(OwnerAPI):
         # and a machine that has one does not
         self.assertNotIn("no_ssh", self.readiness("vps")["add_agent"]["missing"])
         self.assertEqual(self.row("vps")["access"]["ssh"], {"user": "root", "port": 22, "available": True})
+
+    # ---- Screen Sharing of a Mac that joined: its join writes no record of it, and its own reports say it
+    def test_a_mac_that_joined_has_screen_sharing_by_its_own_reading(self):
+        """Each report of a Mac says whether Screen Sharing answers there. The row named it only where the owner's
+        record does, so the page of a Mac that joined had no button. Where the record says true or false, it still
+        decides."""
+        hub.TEAM["servers"] = {"mac-studio": {"kind": "mac", "user": "dana"}}
+        for record, reading, shown in ((None, True, {"available": True}), (None, False, {"available": False}),
+                                       (None, None, None),                      # no report yet
+                                       ({"ssh_user": "dana"}, True, {"available": True}),
+                                       ({"screen_sharing": False}, True, None),
+                                       ({"screen_sharing": True}, None, {"available": None})):
+            with self.subTest(record=record, reading=reading):
+                hub.TEAM["access"] = {"mac-studio": record} if record else {}
+                hub.q("DELETE FROM machine_status WHERE agent='studio'")
+                if reading is not None:
+                    hub.q("INSERT INTO machine_status(agent,data,reported) VALUES('studio',?,?)", (json.dumps(
+                        {"access": {"user": "dana", "ssh": True, "screen_sharing": reading}}), time.time()))
+                self.assertEqual(self.row("studio")["access"]["screen_sharing"], shown)
+
+    def test_each_agent_of_a_mac_has_the_button_by_its_own_report(self):
+        """Two agents share a Mac, and each one's helper reports for itself. A report with no word of the Mac's access
+        gives that agent's line no button, and takes none from the other's."""
+        hub.TEAM["servers"] = {"mac-studio": {"kind": "mac", "user": "dana"}}
+        hub.TEAM["agents"]["second"] = dict(hub.TEAM["agents"]["studio"])
+        for report, shown in (({"access": {"screen_sharing": False}}, {"available": False}),
+                              ({"access": {"user": "dana", "ssh": True}}, None), ({"access": None}, None), ({}, None)):
+            with self.subTest(report=report):
+                hub.q("INSERT OR REPLACE INTO machine_status(agent,data,reported) VALUES('second',?,?)",
+                      (json.dumps(report), time.time()))
+                self.assertEqual(self.row("second")["access"]["screen_sharing"], shown)
+                self.assertEqual(self.row("studio")["access"]["screen_sharing"], {"available": True})
+
+    def test_the_report_of_a_mac_gives_no_server_that_did_not_join_as_one_the_button(self):
+        """The hub keeps one report for each agent, in the agent's own words, and a reload of a team.json that gives the
+        agent another machine leaves the report of the Mac there until the new helper reports. On a Linux server any
+        program can hold the port that the button opens. The old report says macOS too, so it must not decide the kind
+        of a machine from before the join codes either."""
+        hub.TEAM["servers"] = {"mac-studio": {"kind": "mac", "user": "dana"}}
+        hub.q("UPDATE machine_status SET data=? WHERE agent='studio'", (json.dumps(
+            {"os": {"name": "macOS 15.6"}, "access": {"user": "dana", "ssh": True, "screen_sharing": True}}),))
+        self.assertEqual(self.row("studio")["access"]["screen_sharing"], {"available": True})
+        del hub.TEAM["agents"]["vps"]                   # so the old report is the first one of that machine
+        hub.TEAM["agents"]["studio"]["machine"] = "vps"
+        for servers in ({"vps": {"kind": "linux", "user": "fleet"}}, {}):
+            with self.subTest(servers=servers):
+                hub.TEAM["servers"] = servers
+                self.assertIsNone(self.row("studio")["access"]["screen_sharing"])
 
 if __name__ == "__main__":
     unittest.main()
