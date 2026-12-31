@@ -685,8 +685,8 @@ class TaskClones(unittest.TestCase):
         self.assertEqual((runners / "T-4" / "inbox").read_text(), "kept\n")
 
     def test_each_start_fetches_the_shared_clones_that_are_there_in_the_background_and_clones_none(self):
-        """A duty's check reads the shared clones outside any session (a scan of their lockfiles): they stay as fresh as
-        when every start fetched them all, without a start that waits, and a repository that never came stays away."""
+        """A duty's check reads the shared clones outside any session (a scan of their lockfiles): they stay fresh,
+        without a start that waits, and a repository that never came stays away."""
         self.assertIsNone(fleet.refresh_shared({"acme/web": "write"}, self.values))     # no shared clone yet
         self.assertEqual(self.ask("acme/web")[0], 0)
         pushed = self.push_elsewhere()
@@ -694,6 +694,257 @@ class TaskClones(unittest.TestCase):
         thread.join(60)
         self.assertEqual(self.git("rev-parse", "origin/trunk", cwd=self.plain_shared()), pushed)
         self.assertFalse(os.path.exists(self.plain_shared("acme/lib")))
+
+    def mark(self, repo="acme/web"):
+        """The file in a shared clone that a round's good fetch leaves there (refresh_shared)."""
+        return Path(self.plain_shared(repo), ".git", fleet.SHARED_MARK)
+
+    def test_ten_starts_at_once_make_one_round_that_fetches_each_shared_clone_once(self):
+        """Ten sessions of an agent that start together fetch each of its shared clones once, one after the other, and
+        a start right after them fetches none. Bug (31 December 2026): each start fetched them all beside the others,
+        so a server with 2 processors and 179 clones ran ten and more fetches at a time for an hour."""
+        repos = {"acme/lib": "read", "acme/web": "write"}
+        self.remote("acme/lib")
+        self.assertEqual(self.ask(*repos)[0], 0)
+        pushed = {repo: self.push_elsewhere(repo, repo.replace("/", "-")) for repo in repos}
+        fetch, running, seen = fleet.shared_clone, [], []
+        together, rounds = threading.Barrier(10), []
+
+        def watched(repo, *args):
+            running.append(repo)
+            seen.append((repo, len(running)))
+            time.sleep(0.1)             # long enough for a fetch of another start to begin beside this one
+            try:
+                return fetch(repo, *args)
+            finally:
+                running.remove(repo)
+
+        def start():
+            together.wait(30)
+            rounds.append(fleet.refresh_shared(repos, self.values))
+        starts = [threading.Thread(target=start) for _ in range(10)]
+        with patch.object(fleet, "shared_clone", watched):
+            for thread in starts:
+                thread.start()
+            for thread in starts:
+                thread.join(60)
+            for thread in filter(None, rounds):
+                thread.join(60)
+            self.assertIsNone(fleet.refresh_shared(repos, self.values))
+        self.assertEqual(len(rounds), 10)
+        self.assertEqual(sorted(seen), [("acme/lib", 1), ("acme/web", 1)])      # each once, and no two at a time
+        for repo, commit in pushed.items():
+            self.assertEqual(self.git("rev-parse", "origin/trunk", cwd=self.plain_shared(repo)), commit)
+
+    def test_a_start_fetches_each_shared_clone_that_is_ten_minutes_old_so_none_is_older_than_an_hour(self):
+        """A start fetches each shared clone whose last good fetch is ten minutes old or more, and one with no mark (an
+        older helper's) or with the mark of a time to come (the clock was set back). So a duty's check, which reads the
+        clones outside any session, finds none that is older than an hour, and starts within ten minutes share a
+        fetch."""
+        self.assertEqual(self.ask("acme/web")[0], 0)
+        for age, due in ((None, True), (590, False), (610, True), (3590, True), (-3600, True)):
+            with self.subTest(age=age):
+                pushed = self.push_elsewhere(text=f"age{age}")
+                self.mark().unlink(missing_ok=True)
+                if age is not None:
+                    self.mark().touch()
+                    os.utime(self.mark(), (time.time() - age,) * 2)
+                thread = fleet.refresh_shared({"acme/web": "write"}, self.values)
+                self.assertEqual(thread is not None, due)
+                if thread:
+                    thread.join(60)
+                    self.assertEqual(self.git("rev-parse", "origin/trunk", cwd=self.plain_shared()), pushed)
+                self.assertTrue(0 <= time.time() - self.mark().stat().st_mtime < 3600)
+
+    def test_neither_a_start_nor_a_task_waits_for_a_round_and_the_next_round_leaves_out_what_it_fetched(self):
+        """The round of another start runs, and it can take longer than ten minutes (179 clones, a fetch that hangs).
+        A start behind it returns at once, and a task that asks for its repository still gets the newest commit, though
+        the round has just fetched that clone. The ten minutes count back from the start, not from its turn, 20
+        minutes later here. Bug: counted from its turn, a start fetches every clone of the long round again."""
+        self.assertEqual(self.ask("acme/web")[0], 0)
+        now, passed = time.time, [0]
+        with patch.object(fleet, "shared_clone", wraps=fleet.shared_clone) as fetch, \
+                patch.object(fleet.time, "time", lambda: now() + passed[0]):
+            with fleet.repo_lock(".round"):
+                thread = fleet.refresh_shared({"acme/web": "write"}, self.values)
+                self.assertTrue(thread.is_alive())
+                self.mark().touch()
+                pushed = self.push_elsewhere()
+                self.assertEqual(self.ask("acme/web")[0], 0)
+                self.assertEqual(self.git("rev-parse", "origin/trunk", cwd=self.plain_shared()), pushed)
+                passed[0] = 1200
+            thread.join(60)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(fetch.call_args_list), 1)      # the task's own
+
+    def until(self, what):
+        """Wait until `what()` is true, for a minute at most."""
+        end = time.monotonic() + 60
+        while not what():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.02)
+
+    def test_a_clone_that_a_task_works_on_holds_up_no_other_clone_and_no_other_start(self):
+        """A task holds a clone's lock for as long as its first worktree of a big repository takes. The round fetches
+        the clones after that one meanwhile, a later start's round does too, and the clone itself is fetched when the
+        task is done with it. Bug (never released): the round waited for that task, and each later round for it."""
+        repos = {"acme/lib": "read", "acme/web": "write"}
+        self.remote("acme/lib")
+        self.assertEqual(self.ask(*repos)[0], 0)
+        lib = self.push_elsewhere("acme/lib", "lib")
+        with patch.object(fleet, "SHARED_BUSY", 0.02):
+            with fleet.repo_lock("acme/lib"):
+                first = fleet.refresh_shared(repos, self.values)
+                self.until(self.mark().exists)      # the first round did not stop at acme/lib
+                for number in (1, 2):       # a later start, whose ten minutes are over for the other clone
+                    pushed = self.push_elsewhere(text=f"web{number}")
+                    self.mark().unlink()
+                    later = fleet.refresh_shared({"acme/web": "write"}, self.values)
+                    later.join(60)
+                    self.assertFalse(later.is_alive())
+                    self.assertEqual(self.git("rev-parse", "origin/trunk", cwd=self.plain_shared()), pushed)
+                self.assertTrue(first.is_alive())
+                self.assertFalse(self.mark("acme/lib").exists())
+            first.join(60)
+        self.assertEqual(self.git("rev-parse", "origin/trunk", cwd=self.plain_shared("acme/lib")), lib)
+        self.assertTrue(self.mark("acme/lib").exists())
+
+    def test_clones_that_tasks_worked_on_are_fetched_one_at_a_time_as_each_comes_free(self):
+        """Tasks hold two clones as rounds of three starts pass over them. The one that comes free first is fetched
+        while the other is still held, though it stands behind it in the list, and what comes free at once is fetched
+        one after the other. Bug (never released): the rounds waited for the first clone of the list, and then all
+        fetched together."""
+        repos = {"acme/app": "read", "acme/lib": "read", "acme/web": "write"}
+        for repo in ("acme/app", "acme/lib"):
+            self.remote(repo)
+        self.assertEqual(self.ask(*repos, repos="acme/app:read acme/lib:read acme/web:write")[0], 0)
+        lock, fetch, passed, running, seen = fleet.repo_lock, fleet.shared_clone, [], [], []
+
+        @contextlib.contextmanager
+        def watched_lock(repo, *args, **kw):
+            try:
+                with lock(repo, *args, **kw):
+                    yield
+            except BlockingIOError:
+                passed.append(repo)
+                raise
+
+        def watched_fetch(repo, *args):
+            running.append(repo)
+            seen.append((repo, len(running)))
+            time.sleep(0.1)             # long enough for a fetch of another start to begin beside this one
+            try:
+                return fetch(repo, *args)
+            finally:
+                running.remove(repo)
+        with patch.object(fleet, "SHARED_BUSY", 0.02), patch.object(fleet, "repo_lock", watched_lock), \
+                patch.object(fleet, "shared_clone", watched_fetch):
+            with lock("acme/app"), lock("acme/lib"):
+                with lock("acme/web"):
+                    rounds = [fleet.refresh_shared(some, self.values) for some in
+                              (repos, {"acme/app": "read"}, {"acme/lib": "read"})]
+                    self.until(lambda: {"acme/lib", "acme/web"} <= set(passed) and passed.count("acme/app") > 9)
+                    self.assertEqual(seen, [])
+                self.until(self.mark().exists)      # acme/app, before it in the list, is still held
+                self.assertEqual(seen, [("acme/web", 1)])
+            for thread in rounds:
+                thread.join(60)
+        self.assertEqual(sorted(seen), [("acme/app", 1), ("acme/lib", 1), ("acme/web", 1)])
+
+    def test_starts_that_wait_behind_a_fetch_that_hung_do_not_repeat_it_and_a_later_start_does(self):
+        """A clone whose fetch hangs ends after ten minutes without a byte. Bug (never released): each start that had
+        waited behind it hung there again for its own ten minutes, so with a start each minute the clones after it
+        went three hours without a fetch. A start that came before its end leaves that clone out now. Every failure
+        counts as a hang here, with SHARED_SLOW at 0."""
+        repos = {"acme/lib": "read", "acme/web": "write"}
+        self.remote("acme/lib")
+        self.assertEqual(self.ask(*repos)[0], 0)
+        lib, away = self.github / "acme" / "lib.git", self.tmp / "away.git"
+        lib.rename(away)
+        with patch.object(fleet, "SHARED_SLOW", 0), \
+                patch.object(fleet, "shared_clone", wraps=fleet.shared_clone) as fetch:
+            with fleet.repo_lock(".round"):
+                waited = [fleet.refresh_shared(repos, self.values) for _ in range(3)]
+            for thread in waited:
+                thread.join(60)
+            self.assertEqual(sorted(call.args[0] for call in fetch.call_args_list), ["acme/lib", "acme/web"])
+            fleet.refresh_shared(repos, self.values).join(60)
+        self.assertEqual([call.args[0] for call in fetch.call_args_list][2:], ["acme/lib"])
+
+    def test_a_start_that_waits_behind_a_fast_failure_fetches_the_clone_itself(self):
+        """GitHub refuses the token of one start at once (its hour is over, after a long outage): the start behind it
+        has a token of its own. Bug (never released): it left the clone out as one that hung."""
+        self.assertEqual(self.ask("acme/web")[0], 0)
+        pushed, fetch, said = self.push_elsewhere(), fleet.shared_clone, ["Authentication failed", None]
+        with patch.object(fleet, "shared_clone", side_effect=lambda *args: said.pop(0) or fetch(*args)):
+            with fleet.repo_lock(".round"):
+                waited = [fleet.refresh_shared({"acme/web": "write"}, self.values) for _ in range(2)]
+            for thread in waited:
+                thread.join(60)
+        self.assertEqual(said, [])
+        self.assertEqual(self.git("rev-parse", "origin/trunk", cwd=self.plain_shared()), pushed)
+
+    def test_a_round_leaves_a_clone_that_stays_busy_to_a_later_start(self):
+        """A lock that is never freed keeps no thread of each start for ever: SHARED_END after the start it lets go."""
+        self.assertEqual(self.ask("acme/web")[0], 0)
+        with patch.object(fleet, "SHARED_BUSY", 0.02), patch.object(fleet, "SHARED_END", 0.2), \
+                fleet.repo_lock("acme/web"):
+            thread = fleet.refresh_shared({"acme/web": "write"}, self.values)
+            thread.join(60)
+            self.assertFalse(thread.is_alive())
+        self.assertFalse(self.mark().exists())
+
+    def test_a_start_whose_token_has_ended_fetches_nothing_more_and_a_later_start_does(self):
+        """GitHub is away, each start tries every clone, and the starts wait longer and longer behind each other. Bug
+        (never released): each came to its turn with a token that had ended, also when GitHub was back, so no clone got
+        a mark and the queue never ended. A start whose SHARED_END is over leaves at its turn, and in the middle of its
+        round too."""
+        repos = {"acme/lib": "read", "acme/web": "write"}
+        self.remote("acme/lib")
+        self.assertEqual(self.ask(*repos)[0], 0)
+        pushed, now, passed, asked = self.push_elsewhere(), time.time, [0], []
+        lock, waits = fleet.repo_lock, threading.Event()
+
+        def watched_lock(*args, **kw):
+            waits.set()
+            return lock(*args, **kw)
+
+        def refused(repo, *_):
+            asked.append(repo)
+            passed[0] += fleet.SHARED_END
+            return "Authentication failed"
+        with patch.object(fleet.time, "time", lambda: now() + passed[0]):
+            with patch.object(fleet, "shared_clone", refused):
+                with lock(".round"), patch.object(fleet, "repo_lock", watched_lock):
+                    late = fleet.refresh_shared(repos, self.values)
+                    self.assertTrue(waits.wait(60))
+                    passed[0] += fleet.SHARED_END
+                late.join(60)
+                self.assertFalse(late.is_alive())
+                self.assertEqual(asked, [])                 # its turn came too late
+                fleet.refresh_shared(repos, self.values).join(60)
+                self.assertEqual(asked, ["acme/lib"])       # its time ended in its round
+            fleet.refresh_shared(repos, self.values).join(60)
+        self.assertEqual(self.git("rev-parse", "origin/trunk", cwd=self.plain_shared()), pushed)
+
+    def test_a_failed_fetch_leaves_no_mark_and_the_next_start_asks_for_that_clone_again(self):
+        """GitHub does not give one repository: the start goes on, the clones after it are fetched, and the next start
+        asks for that one again and for no other. FETCH_HEAD cannot be the mark: git renews it before it asks GitHub,
+        so a clone whose fetch failed looked fresh."""
+        repos = {"acme/lib": "read", "acme/web": "write"}
+        self.remote("acme/lib")
+        self.assertEqual(self.ask(*repos)[0], 0)
+        lib, away = self.github / "acme" / "lib.git", self.tmp / "away.git"
+        lib.rename(away)
+        pushed = self.push_elsewhere()
+        fleet.refresh_shared(repos, self.values).join(60)
+        self.assertEqual(self.git("rev-parse", "origin/trunk", cwd=self.plain_shared()), pushed)
+        self.assertEqual((self.mark("acme/lib").exists(), self.mark().exists()), (False, True))
+        away.rename(lib)
+        with patch.object(fleet, "shared_clone", wraps=fleet.shared_clone) as fetch:
+            fleet.refresh_shared(repos, self.values).join(60)
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], ["acme/lib"])
+        self.assertTrue(self.mark("acme/lib").exists())
 
     def test_a_first_clone_that_stopped_half_way_leaves_nothing_in_the_way(self):
         """A session's command can run out of time in the middle of a big first clone: the next one starts again."""
@@ -1082,6 +1333,7 @@ class TaskClones(unittest.TestCase):
                 for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "XDG_CONFIG_HOME"):
                     os.environ.pop(name, None)      # the helper's own environment names none of them
                 self.assertEqual(fleet.prepare_repos({"acme/web": "write"}, values, place), {})
+                Path(self.shared(), ".git", fleet.SHARED_MARK).unlink(missing_ok=True)      # each round here fetches
                 thread = fleet.refresh_shared({"acme/web": "write"}, values, place)
                 if thread:
                     thread.join(30)

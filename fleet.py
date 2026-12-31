@@ -2464,15 +2464,16 @@ def open_place_folder(place, names=(), make=False):
 
 
 @contextlib.contextmanager
-def repo_lock(repo, place=None):
+def repo_lock(repo, place=None, wait=True):
     """One git command at a time on the shared clone of a repository: on a Mac each agent's cache has its own lock,
-    and a fetch must not run beside a worktree creation from it or a push to it."""
+    and a fetch must not run beside a worktree creation from it or a push to it. wait=False: BlockingIOError when
+    another holds it."""
     agent = place_parts(place)[0] if PER_AGENT_CACHE and place else None
     parts = ([agent] if agent else []) + repo.split("/")
     path = helper_work(".locks", *parts) + ".lock"
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        fcntl.flock(f, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             yield
         finally:
@@ -3102,6 +3103,12 @@ def renewed_tokens(data, answer, now):
 
 
 GIT_STALLED = 600       # seconds a git transfer may move no data before git ends it (prepare_repos)
+SHARED_FRESH = 600      # seconds before a start in which a good fetch of a shared clone serves it too (refresh_shared)
+SHARED_MARK = "fleet-fetched"   # in its .git, written after a good fetch only: a failed one renews git's FETCH_HEAD too
+SHARED_HUNG = "fleet-hung"      # beside it, written after a round's fetch that failed after SHARED_SLOW seconds or more
+SHARED_SLOW = 60
+SHARED_BUSY = 10        # seconds until a round tries the clones again that a task worked on (refresh_shared) ...
+SHARED_END = 3000       # ... and after a start until it leaves them to a later one: its token lasts an hour
 FEW = 4                 # repositories that a note names before the rest become a count (few)
 
 
@@ -3134,15 +3141,28 @@ def held_repos(repos, place):
 
 def refresh_shared(repos, values, place=None):
     """The shared clones in WORK that are there already, fetched in a thread of its own at each task session's start,
-    so that what reads them outside a session, such as a duty's check that scans their lockfiles, stays as fresh as
-    when every start fetched them all, and no start waits for it. With a place and PER_AGENT_CACHE, the agent's own
-    cache of each repository too (shared_repo_folder), from which its task worktrees come. It clones nothing: a
-    repository comes to this machine when a session asks for it (cmd_repo). The session's own credentials, which last
-    an hour. The thread, or None when no shared clone is there."""
+    so that what reads them outside a session, such as a duty's check that scans their lockfiles, reads none that is
+    older than an hour after a start, and no start waits for it. One round at a time for each OS user, which leaves out
+    each clone that a round fetched well in the ten minutes before this start or since (SHARED_FRESH): until 31 December
+    2026 each start fetched them all beside the other starts, and that held a server with 2 processors and 179 clones at
+    a load of 34 to 38 for an hour. A round passes over a clone that a task works on now and comes back to it
+    (SHARED_BUSY), so no other clone and no other start's round waits for that task; and a fetch that hung, for as long
+    as the ten minutes of GIT_STALLED, is tried again by a later start, not by each start that waited behind it. With a
+    place and PER_AGENT_CACHE, the agent's own cache of each repository too (shared_repo_folder), from which its task
+    worktrees come. It clones nothing: a repository comes to this machine when a session asks for it (cmd_repo). The
+    session's own credentials, which last an hour. The thread, or None when no shared clone needs a fetch."""
+    start = time.time()     # each time here counts from this start: its turn can come after a long round
+
+    def served(folder):
+        for name, since in ((SHARED_MARK, start - SHARED_FRESH), (SHARED_HUNG, start)):
+            with contextlib.suppress(OSError):  # no mark; and a time to come (the clock was set back) counts as none
+                if since <= os.path.getmtime(os.path.join(folder, ".git", name)) <= time.time():
+                    return True
+        return False
     there, folders = [], set()
     for repo in sorted(repos):
         for folder, lock_place in ((os.path.join(WORK, *repo.split("/")), None), (shared_repo_folder(repo, place), place)):
-            if folder not in folders and os.path.isdir(os.path.join(folder, ".git")):
+            if folder not in folders and os.path.isdir(os.path.join(folder, ".git")) and not served(folder):
                 folders.add(folder)
                 there.append((repo, folder, lock_place))
     if not there:
@@ -3150,11 +3170,38 @@ def refresh_shared(repos, values, place=None):
     env = {**os.environ, **values, "GIT_TERMINAL_PROMPT": "0"}
     stalled = ["-c", "http.lowSpeedLimit=1", "-c", f"http.lowSpeedTime={GIT_STALLED}"]
 
+    def fetch_one(repo, folder, lock_place):
+        with repo_lock(repo, lock_place, wait=False):
+            # only a fetch, never a first clone, and not again what the round before this one asked GitHub for
+            if os.path.isdir(os.path.join(folder, ".git")) and not served(folder):
+                began = time.monotonic()
+                failed = shared_clone(repo, folder, stalled, env)
+                if failed and time.monotonic() - began < SHARED_SLOW:
+                    return      # such as a token that ended: the next start's own can be good, and costs a second
+                mark = os.path.join(folder, ".git", SHARED_HUNG if failed else SHARED_MARK)
+                with contextlib.suppress(OSError), open(mark, "w"):
+                    os.utime(mark)
+
+    def over():
+        return time.time() - start >= SHARED_END
+
     def fetch():
-        for repo, folder, lock_place in there:
-            with contextlib.suppress(OSError), repo_lock(repo, lock_place):
-                if os.path.isdir(os.path.join(folder, ".git")):         # only a fetch, never a first clone
-                    shared_clone(repo, folder, stalled, env)
+        left = there
+        while left and not over():
+            busy = []
+            with contextlib.suppress(OSError), repo_lock(".round"):     # no repository's name: the lock of the round
+                for clone in left:
+                    if over():      # it waited long for its turn, or its own round is long
+                        break
+                    try:
+                        fetch_one(*clone)
+                    except BlockingIOError:
+                        busy.append(clone)
+                    except OSError:
+                        continue
+            left = busy
+            if left:
+                time.sleep(SHARED_BUSY)
     thread = threading.Thread(target=fetch, name="shared-clones", daemon=True)
     thread.start()
     return thread
