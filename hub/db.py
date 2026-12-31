@@ -570,6 +570,8 @@ CREATE INDEX IF NOT EXISTS history_agent_at ON history(agent, at);
 CREATE INDEX IF NOT EXISTS history_of_task ON history(task, at) WHERE task IS NOT NULL;
 CREATE INDEX IF NOT EXISTS history_of_person ON history(person, at) WHERE person IS NOT NULL;
 CREATE INDEX IF NOT EXISTS history_of_ref ON history(ref, agent) WHERE kind<>'tool';
+-- the newest rows of every agent (the owner's search with no words), with none of the filters above
+CREATE INDEX IF NOT EXISTS history_at ON history(at);
 -- the ids of the history's rows that the raw sweep took, whose words the index still holds (history_unindex)
 CREATE TABLE IF NOT EXISTS history_unindexed(id INTEGER PRIMARY KEY);
 -- b5-privacy.md, R1: the label of a task's rows for the rules of who reads them, written when the task is born

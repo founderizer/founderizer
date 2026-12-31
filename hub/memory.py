@@ -2499,7 +2499,7 @@ def history_heal(h):
     the floor under the writes that tell the history themselves (person_remove, owner_message_replace): a lane that
     changes a record and does not tell the history never has the old words answered. An event of a moment (`at`)
     stays as it happened, a tool record is read from its record anyway, and a record of history_note has no row to
-    read. True when it changed the history."""
+    read. True when it changed the history, or when another write took the row out since it was read."""
     s = HISTORY_BY_NAME.get(h["src"])
     if not s or h["src_id"] is None:
         return False
@@ -2513,18 +2513,28 @@ def history_heal(h):
     if recs and history_masked(recs[0]["text"]) == h["text"]:
         return False
     with area("quiet"), transaction():
-        history_drop_row(h)
-        if recs:
-            history_insert(h["src"], h["src_id"], recs, {})
+        # As the row stands in this write: a search reads what is committed (db_read), so a write that was open then
+        # can have taken the row out since, and words that leave the contentless index twice damage it.
+        held = DB.execute("SELECT id, agent, text FROM history WHERE id=?", (h["id"],)).fetchone()
+        if held:
+            history_drop_row(held)
+            if recs:
+                history_insert(h["src"], h["src_id"], recs, {})
     return True
 
 
 def history_healed(read):
     """The rows of `read()`, with every row it gives held against its record (history_heal), and read again when one
-    changed: at most three times, so a burst of changed records costs a few reads and never a loop."""
+    changed: at most three times, so a burst of changed records costs a few reads and never a loop. Only rows that
+    still stand after that: a removal of a person that was open while a search read and has ended since (history_heal
+    waits for it) leaves none of theirs in the answer, also none that has no record to be held against."""
     for _ in range(3):
         rows = read()
-        if not [history_heal(h) for h in rows].count(True):
+        changed = [history_heal(h) for h in rows].count(True)
+        stand = {r["id"] for r in db_read(f"SELECT id FROM history WHERE id IN ({','.join('?' * len(rows))})",
+                                          [h["id"] for h in rows])} if rows else set()
+        rows = [h for h in rows if h["id"] in stand]
+        if not changed:
             break
     return rows
 
@@ -3060,7 +3070,9 @@ def history_query(agent, phrases, since, until, people, task, kinds, owner_chats
     the caller knows whether there are more. agent None is every agent's (the owner's search). scope: the session's
     list (session_scope), or OWNER_VIEW for a read of the owner's. apart: history_reader's reader, or None. w1:
     w1_history_reader's reader of a session, or None for the owner's read. exclude: kinds that no row has (the owner's
-    exclude_kind, SPEC-V34 B4.2), in the SQL, so before the ranking and the limit."""
+    exclude_kind, SPEC-V34 B4.2), in the SQL, so before the ranking and the limit. It reads through a read connection
+    (db_read): common words rank for a second, and on 26 December 2026 one program that searched all day held LOCK
+    that long each time, so every agent waited 10 to 20 times longer for the hub."""
     where, args = [], []
     for cond, cond_args in (history_scope_sql(agent, scope), history_label_sql(apart), w1_history_sql(w1),
                             history_marked_sql(scope, apart, w1)):
@@ -3085,8 +3097,8 @@ def history_query(agent, phrases, since, until, people, task, kinds, owner_chats
         where.append(HISTORY_NO_OWNER_CHAT)
     cond = " AND ".join(where) or "1=1"
     if not phrases:
-        return read_rows(f"SELECT h.* FROM history h WHERE {cond} ORDER BY h.at DESC, h.id DESC LIMIT ?",
-                         (*args, limit + 1))
+        return db_read(f"SELECT h.* FROM history h WHERE {cond} ORDER BY h.at DESC, h.id DESC LIMIT ?",
+                       (*args, limit + 1))
     if HISTORY_FTS[0]:
         key = history_key(agent) if agent else None
         if agent and not key:
@@ -3102,9 +3114,9 @@ def history_query(agent, phrases, since, until, people, task, kinds, owner_chats
         # way in 28 s, under LOCK, and every other request of the hub waited. With the index first it took 0.01 s.
         for order in ("bm25(history_fts)", "h.at DESC, h.id DESC"):
             try:
-                return read_rows(f"SELECT h.* FROM history_fts f CROSS JOIN history h ON h.id=f.rowid WHERE "
-                                 f"history_fts MATCH ? AND {cond} ORDER BY {order} LIMIT ?",
-                                 (f"agent : {key} AND ({words})" if key else words, *args, limit + 1))
+                return db_read(f"SELECT h.* FROM history_fts f CROSS JOIN history h ON h.id=f.rowid WHERE "
+                               f"history_fts MATCH ? AND {cond} ORDER BY {order} LIMIT ?",
+                               (f"agent : {key} AND ({words})" if key else words, *args, limit + 1))
             except sqlite3.OperationalError:
                 return []       # a query the index cannot read, which the phrases above are made never to be
             except sqlite3.DatabaseError as e:
@@ -3113,8 +3125,8 @@ def history_query(agent, phrases, since, until, people, task, kinds, owner_chats
     # more of them first. A tool record keeps no words in its row on a machine with the index, so this finds none.
     likes = ["%" + "%".join(HISTORY_TOKEN.findall(p.lower())) + "%" for p in phrases]
     score = " + ".join("(h.text LIKE ?)" for _ in likes)
-    return read_rows(f"SELECT h.* FROM history h WHERE {cond} AND ({score}) > 0 ORDER BY ({score}) DESC, h.at DESC "
-                     f"LIMIT ?", (*args, *likes, *likes, limit + 1))
+    return db_read(f"SELECT h.* FROM history h WHERE {cond} AND ({score}) > 0 ORDER BY ({score}) DESC, h.at DESC "
+                   f"LIMIT ?", (*args, *likes, *likes, limit + 1))
 
 
 def history_words(h):
