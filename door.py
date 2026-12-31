@@ -677,6 +677,7 @@ ERR_TOTAL = 3000            # characters of all the lines of one answer
 ERR_LOG_MOST = 4 * 1024 * 1024  # bytes of a failed job's log that the door reads, from its start
 ERR_LOG_TIMEOUT = 10        # seconds for each request of that read
 ERR_BUDGET = 30             # seconds that a failed call waits for all of those lines, at most
+HELD_LEAST = 4              # characters of a held file's line, or of a part of it, that such a line never says
 CHECKS_FIND = 45            # seconds after a GitOps commit in which its push's runs show up, the late ones too
 CHECKS_WAIT = 20 * 60       # how long the commit's call waits for those runs to end
 
@@ -1183,11 +1184,22 @@ ERR_SECRET = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,
 def log_line(line, known=()):
     """One line of a job's log as the door gives it to the caller: each value of `known` and each token-shaped value
     as ***, a tab and every other space as a space, each control, format, bidi or invisible character as ?, no space
-    at its end, and ERR_LINE characters at most."""
+    at its end, and ERR_LINE characters at most. Both kinds are found on the line as the step printed it, and what
+    overlaps or touches is one ***: ERR_SECRET knows a value by the word before it (Basic, Bearer, ://), so a value of
+    `known` that took that word away first left the other one in clear."""
+    hide = bytearray(len(line))
+    for found in ERR_SECRET.finditer(line):
+        hide[found.start():found.end()] = b"\1" * len(found.group())
     for value in known:
-        if value:
-            line = line.replace(value, "***")
-    line = ERR_SECRET.sub("***", line)
+        at = line.find(value) if value else -1
+        while at >= 0:
+            hide[at:at + len(value)] = b"\1" * len(value)
+            at = line.find(value, at + 1)
+    said, end = [], 0
+    for found in re.finditer(rb"\x01+", hide):
+        said += [line[end:found.start()], "***"]
+        end = found.end()
+    line = "".join(said) + line[end:]
     line = "".join(" " if c == "\t" or unicodedata.category(c) == "Zs" else
                    "?" if unicodedata.category(c)[0] in "CZ" else c for c in line).rstrip()
     return line if len(line) <= ERR_LINE else line[:ERR_LINE] + "..."
@@ -2626,7 +2638,7 @@ class Door:
                 passed, words = hub.wait_checks(hub.commit_sha, hub.commit_branch)
                 if not passed:
                     raise RunFailed(f"{out}, and {words}: fix the commit or revert it",
-                                    log=hub.error_log(hub.checks_failed))
+                                    log=hub.error_log(hub.checks_failed, hub.commit_sha))
                 out = f"{out}; {words}"
             return out
         if "read" in plan:
@@ -4326,7 +4338,8 @@ class GitHub:
                     if ended == "success":
                         return f"{workflow} of {self.repo}: run {run} passed ({url})"
                     raise RunFailed(f"{workflow} of {self.repo}: run {run} ended "
-                                    f"{run_word(ended)}{self.failed_steps(run)} ({url})", log=self.error_log([run]))
+                                    f"{run_word(ended)}{self.failed_steps(run)} ({url})",
+                                    log=self.error_log([run], got.get("head_sha")))
             if late:
                 again = "call it again, and its run says how the node is"      # each file refuses what it cannot do
                 still = f", and it can still run: {again}" if node else ""
@@ -4470,16 +4483,50 @@ class GitHub:
             found.append(" / ".join(run_word(x) for x in [job.get("name")] + steps[:1] if x))
         return (", in " + "; ".join(found[:3])) if found else ""
 
-    def error_log(self, runs):
+    def held_values(self, sha):
+        """What the log lines of a run at this commit must not say, where the repository is a GitOps one: each line of
+        each file that the door holds back (door_targets.held_path, leaving_path), and each part of such a line, of
+        HELD_LEAST characters at least, between its ends or any characters that are no letter and no digit. A password
+        as plain text has no form that log_line knows, and any such character can stand beside it or in it. The values
+        are the parts with HELD_LEAST such characters in them at most: those in a longer part, or in the whole line,
+        overlap and cover it, and log_line makes one *** of them. The files are those of the commit and of its parents:
+        a step can print what the commit took away. Each read that does not give all of this is Stop, and error_log
+        gives no line. Not covered: a step that prints a value in another form (base64, escaped for JSON or for an
+        address) or cut inside a word (one half of it on each of two lines); one that prints the history, from the
+        second commit after the one that took the file away; and a run of another repository that checks this one
+        out."""
+        if not any(isinstance(agent, dict) and door_targets.repo_entry(agent, self.repo, ("gitops",))
+                   for agent in (self.access.get("agents") or {}).values()):
+            return []
+        status, got = self.call("GET", f"/repos/{self.repo}/git/commits/{urllib.parse.quote(str(sha), safe='')}")
+        parents = got.get("parents") if status == 200 and isinstance(got, dict) else None
+        if not isinstance(parents, list):
+            raise door_providers.Stop(f"GitHub gave no commit of {self.repo} ({status})")
+        said = {}                       # the blob's sha -> the file's text: the same file of two commits is read once
+        for at in [sha] + [parent["sha"] for parent in parents]:
+            for path, entry in self.head_entries(at).items():
+                if (door_targets.held_path(path) or door_targets.leaving_path(path)) and entry["sha"] not in said:
+                    data = self.file_at_head(path, at, sure=True)
+                    if data is None:
+                        raise door_providers.Stop(f"GitHub gave no text of a held file of {self.repo}")
+                    said[entry["sha"]] = data.decode("utf-8", "replace")
+        values = set()
+        for line in {line for text in said.values() for line in text.splitlines()}:
+            marks = [-1] + [mark.start() for mark in re.finditer(r"[\W_]", line)] + [len(line)]
+            values.update(line[a + 1:b] for i, a in enumerate(marks) for b in marks[i + 1:i + HELD_LEAST + 2])
+        return sorted(value for value in values if len(value) >= HELD_LEAST and not value.isspace())
+
+    def error_log(self, runs, sha):
         """What the failed steps of these runs printed, for the caller's answer: [{of: "<job> / <step>", lines}],
         for the first ERR_JOBS failed jobs of each of the first ERR_RUNS runs, ERR_TOTAL characters of lines in all
         (error_lines). [] when the door got none. It never raises, and it answers after ERR_BUDGET seconds at the
         latest: a read that still runs then ends by its own timeout, and its lines are not in the answer. On a failure
-        the jobs of a run are read a second time (failed_steps read them first), which keeps failed_steps as it is."""
+        the jobs of a run are read a second time (failed_steps read them first), which keeps failed_steps as it is.
+        `sha`: the commit that the runs ran at; no line says what a held file has there (held_values)."""
         found = []
 
         def read():
-            used = 0
+            used, held = 0, self.held_values(sha)
             for run in list(runs)[:ERR_RUNS]:
                 status, got = self.call("GET", f"/repos/{self.repo}/actions/runs/{run}/jobs?per_page=50")
                 jobs = [j for j in ((got or {}).get("jobs") or [] if status == 200 and isinstance(got, dict) else [])
@@ -4504,7 +4551,7 @@ class GitHub:
                                 time.sleep(LOG_PAUSE)
                     if text is None:
                         continue
-                    lines, kept = error_lines(text, started, [t for t, _ in list(self.TOKENS.values())]), []
+                    lines, kept = error_lines(text, started, [t for t, _ in list(self.TOKENS.values())] + held), []
                     for line in lines:
                         if used + len(line) > ERR_TOTAL:
                             break

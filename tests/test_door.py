@@ -142,6 +142,7 @@ def load_tests(loader, _tests, _pattern):
                                                     WorkKeys, RunFiles,
                                                     Workflows, RunnerNew, Probe, CallerGone, Rendered, RenderPath,
                                                     GeneratedFiles, GeneratedPath, OwnerFiles, OwnerPath,
+                                                    OwnerPathKeptBack,
                                                     SecretReferences, SecretReferencePath, StoreFacts, StoreKeyPass,
                                                     CardKeys, KeyBox, StoreKeyRendered, StoreKeyRecords, RepoReach,
                                                     LongLines,
@@ -3883,7 +3884,9 @@ def github_stubs(self):
         ("GET", f"{api}/repos/one-org/cluster/contents/apps/shop/deployment.yaml?ref=master"):
             (200, {"encoding": "base64", "content": deployment}),
         ("GET", f"{api}/repos/one-org/cluster/git/ref/heads/master"): (200, {"object": {"sha": HEAD_SHA}}),
-        ("GET", f"{api}/repos/one-org/cluster/git/commits/{HEAD_SHA}"): (200, {"tree": {"sha": "t1"}}),
+        ("GET", f"{api}/repos/one-org/cluster/git/commits/{HEAD_SHA}"): (200, {"tree": {"sha": "t1"}, "parents": []}),
+        ("GET", f"{api}/repos/one-org/cluster/git/commits/c2"): (200, {"tree": {"sha": "t2"},
+                                                                       "parents": [{"sha": HEAD_SHA}]}),
         ("POST", f"{api}/repos/one-org/cluster/git/blobs"): (201, {"sha": "b1"}),
         ("POST", f"{api}/repos/one-org/cluster/git/trees"): (201, {"sha": "t2"}),
         ("POST", f"{api}/repos/one-org/cluster/git/commits"): (201, {"sha": "c2"}),
@@ -4084,7 +4087,8 @@ class SyncRuns(DoorCase):
     def test_a_log_that_cannot_be_read_leaves_the_failed_call_as_it_was(self):
         """The log lines only help: a log that GitHub does not give, a read that breaks and a log host that does not
         answer each leave the same failed call, with the same words and no line, and hold it ERR_BUDGET at most."""
-        self.runs = [(200, {"status": "completed", "conclusion": "failure", "html_url": "https://github.com/x/4242"})]
+        self.runs = [(200, {"status": "completed", "conclusion": "failure", "html_url": "https://github.com/x/4242",
+                            "head_sha": HEAD_SHA})]
         self.answers[("GET", self.RUN + "/jobs?per_page=50")] = (200, {"jobs": [
             {"id": 51, "name": "sync-app", "conclusion": "failure", "steps": [
                 {"name": "Verify app status", "conclusion": "failure", "started_at": "2026-11-20T04:07:54Z"}]}]})
@@ -4280,12 +4284,113 @@ class CommitChecks(DoorCase):
             self.answers[("GET", f"{self.API}/repos/one-org/cluster/actions/runs/{run}/jobs?per_page=50")] = \
                 (200, {"jobs": jobs})
         error_log_stubs(self, {30 + i: failed_job_log(f"shard {i} failed with ghs_door") for i in range(3)})
-        got = gitops.error_log([1, 2, 3])
+        got = gitops.error_log([1, 2, 3], "c2")
         self.assertEqual([e["of"] for e in got], ["shard 0 / Test", "shard 1 / Test"] * 2)
         self.assertEqual(got[0]["lines"], ["shard 0 failed with ***", "##[error]Process completed with exit code 1."])
         with patch.object(door, "ERR_TOTAL", 30):           # a line past it goes, with every line and job after it
-            self.assertEqual(gitops.error_log([1, 2, 3]),
+            self.assertEqual(gitops.error_log([1, 2, 3], "c2"),
                              [{"of": "shard 0 / Test", "lines": ["shard 0 failed with ***"]}])
+
+    # ---- the log lines say nothing of a file that the door holds back (B-1129): made-up files, and one failed job
+    HELD, OUT = "live/proxy/password", "one line that says nothing"
+
+    def held_at(self, texts, held=HELD, table="HELD_PATHS"):
+        "A made-up held file at the commits of `texts` ({commit: its text}); c2 is the commit, HEAD_SHA its parent."
+        patcher = patch.object(door_targets, table, frozenset({hashlib.sha256(held.encode()).hexdigest()}))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for sha in ("c2", HEAD_SHA):
+            files = {"apps/shop/deployment.yaml": OLD_DEPLOYMENT, **({held: texts[sha]} if sha in texts else {})}
+            self.answers[("GET", f"{self.API}/repos/one-org/cluster/git/trees/{sha}?recursive=1")] = (
+                200, blob_tree(files))
+            self.answers[("GET", f"{self.API}/repos/one-org/cluster/contents/{held}?ref={sha}")] = (200, {
+                "type": "file", "path": held, "encoding": "base64",
+                "content": base64.b64encode(texts[sha].encode()).decode()}) if sha in texts else (404, {})
+
+    def failed_with(self, *printed, repo="one-org/cluster", sha="c2"):
+        "The lines that the caller gets where the failed step printed these."
+        self.answers[("GET", f"{self.API}/repos/{repo}/actions/runs/1/jobs?per_page=50")] = (200, {"jobs": [
+            {"id": 31, "name": "lint", "conclusion": "failure", "steps": [{"name": "Lint", "conclusion": "failure"}]}]})
+        error_log_stubs(self, {31: failed_job_log("\n".join(printed))})
+        got = door.GitHub(self.door, ACCESS, repo).error_log([1], sha)
+        return [line for job in got for line in job["lines"] if not line.startswith("##[error]")]
+
+    def test_a_log_line_says_no_line_of_a_held_file_and_no_part_of_one(self):
+        """A password as plain text has no form that the door knows, so a step that printed one gave it to the agent.
+        The whole line, each value in it, and a value beside other words are ***; the step's other lines still come."""
+        self.held_at({"c2": "# who may use the proxy\nmade-user:made-word-1\n\n  export PASS='made-word-2'  \nab\n"})
+        self.assertEqual(self.failed_with(
+            self.OUT, "made-user:made-word-1", "login of made-word-1 failed", "+ curl -u x:made-word-2 host",
+            "\x1b[31mmade-\x1b[0mword-1 in colour", "about ab"),
+            [self.OUT, "***", "login of *** failed", "+ curl -u x:*** host", "*** in colour", "about ab"])
+
+    def test_any_character_that_is_no_letter_and_no_digit_ends_a_part_of_a_held_line(self):
+        """A password can stand beside any such character, in an address as well as in a list, and it can hold some
+        itself. One word for each character, so that each is asked alone: the comma and the double quote too."""
+        marks = " \t:=,'\";|[]<>@(){}&?!#%/\\$+*^~`_.-\u00a0"
+        words = [f"sesame{n:02}" for n in range(len(marks))]
+        self.held_at({"c2": "\ufeffsesame99\nhttp://made-user:made-word-1@proxy:8080\nkey:S-e.s+a/m_e~9;x\n" +
+                            "".join(f"x{mark}{word}{mark}x\n" for mark, word in zip(marks, words))})
+        self.assertEqual(self.failed_with(
+            " ".join(["of"] + words), "at the start sesame99", "login of made-word-1 failed", "is S-e.s+a/m_e~9"),
+            [" ".join(["of"] + ["***"] * len(words)), "at the start ***", "login of *** failed", "is ***"])
+
+    def test_a_held_value_beside_another_secret_leaves_that_one_hidden(self):
+        """The door knows another secret by the word before it (ERR_SECRET). The held values were replaced first, and
+        where one was that word, the other secret came out in clear, which the door hid before."""
+        self.held_at({"c2": "Basic\nBearer\nhttp://made-user:made-word-1@proxy:8080\nab-ab\n"})
+        self.assertEqual(self.failed_with(
+            "sent Basic c2VzYW1lLTc3", "sent Bearer sesame-token-9", "to http://made-user:sesame-77@host",
+            "twice in one: ab-ab-ab"),
+            ["sent *** ***", "sent *** ***", "to ***@host", "twice in one: ***"])
+
+    def test_a_log_line_says_nothing_of_the_file_that_may_leave_either(self):
+        """The one file of door_targets.LEAVING_PATHS is held back from every read too, until the commit that deletes
+        it. The space that the file has before the word goes with the word; spaces alone are no value."""
+        self.held_at({HEAD_SHA: "stringData:\n      password: made-word-1\n"}, "live/Secrets/leaves.yaml",
+                     "LEAVING_PATHS")
+        self.assertEqual(self.failed_with(self.OUT, "is      made-word-1"), [self.OUT, "is     ***"])
+
+    def test_a_log_line_says_nothing_of_a_held_file_that_the_commit_took_away_or_changed(self):
+        "A step that prints the commit's own change prints the lines that the parent had."
+        self.held_at({HEAD_SHA: "made-word-old\n"})
+        self.assertEqual(self.failed_with(self.OUT, "-made-word-old"), [self.OUT, "-***"])
+        self.held_at({HEAD_SHA: "made-word-old\n", "c2": "made-word-new\n"})
+        self.assertEqual(self.failed_with("-made-word-old", "+made-word-new"), ["-***", "+***"])
+
+    def test_a_failed_sync_run_says_nothing_of_a_held_file_either(self):
+        "The run names the commit that it ran at. A run that names none gives no line."
+        self.held_at({"c2": "made-word-1\n"})
+        run = ("GET", f"{self.API}/repos/one-org/cluster/actions/runs/1")
+        for sha, want in (("c2", [self.OUT, "is ***"]), (None, [])):
+            self.answers[run] = (200, {"status": "completed", "conclusion": "failure", "head_sha": sha})
+            self.failed_with(self.OUT, "is made-word-1")
+            with self.subTest(sha=sha), self.assertRaises(door.RunFailed) as failed:
+                door.GitHub(self.door, ACCESS, "one-org/cluster").wait_run("sync-app.yml", 1)
+            self.assertEqual([line for job in failed.exception.log for line in job["lines"][:2]], want)
+            self.assertIn("ended failure, in lint / Lint", str(failed.exception))
+
+    def test_a_held_file_that_the_door_cannot_read_leaves_no_log_line_at_all(self):
+        "The commit, a tree or the file that GitHub does not give: the door cannot say what to hide, so it gives nothing."
+        self.held_at({"c2": "made-word-1\n", HEAD_SHA: "made-word-1\n"})
+        self.assertEqual(self.failed_with(self.OUT, "is made-word-1"), [self.OUT, "is ***"])
+        repo = f"{self.API}/repos/one-org/cluster"
+        for url, answer in ((f"{repo}/git/commits/c2", (404, {})), (f"{repo}/git/commits/c2", (200, {"tree": {}})),
+                            (f"{repo}/git/trees/c2?recursive=1", (500, {})),
+                            (f"{repo}/git/trees/{HEAD_SHA}?recursive=1", (200, {"tree": [], "truncated": True})),
+                            (f"{repo}/contents/{self.HELD}?ref=c2", (500, {})),
+                            (f"{repo}/contents/{self.HELD}?ref=c2", (404, {})),
+                            (f"{repo}/contents/{self.HELD}?ref=c2", (200, {"type": "file", "path": self.HELD,
+                                                                          "encoding": "none", "content": ""}))):
+            with self.subTest(url=url, answer=answer), patch.dict(self.answers, {("GET", url): answer}):
+                self.assertEqual(self.failed_with(self.OUT, "is made-word-1"), [])
+
+    def test_a_run_of_another_repository_gives_its_lines_with_no_read_of_its_files(self):
+        "Only a GitOps repository has held files. The App's hourly allowance is shared by all of the owner's agents."
+        self.held_at({"c2": "made-word-1\n"})
+        self.calls.clear()
+        self.assertEqual(self.failed_with(self.OUT, repo="one-org/shop"), [self.OUT])
+        self.assertFalse([url for _m, url, _d in self.calls if "/git/" in url or "/contents/" in url])
 
     def test_a_check_that_failed_before_the_commit_too_is_not_its_doing(self):
         """12 November 2026: a check that a commit of the day before had left red made each later door commit a failed
@@ -12859,6 +12964,21 @@ class GeneratedFiles(RenderCase):
         self.assertIn("gains 45 lines and loses 0", d.why)
         self.assertTrue(d.why.endswith("| and 5 lines more"), d.why[-80:])
 
+    def test_the_card_says_no_new_line_of_a_generated_file_that_a_read_keeps_back(self):
+        """A generator can read a file that no read gives, and the agent that sends the commit gets the card's words:
+        where the filter keeps the written file back, they say how many lines it gains, none of them, and why."""
+        prefix = "made-word-1 -----BEGIN"
+        tree = dict(GEN_TREE, **{"tools/rules.txt": prefix + "\n",
+                                 GEN_PATH: inventory("a.example.com", "b.example.com", prefix=prefix)})
+        d = self.push_gen({"apps/core/app/c.yaml": host_map("c", "c.example.com")}, tree=tree)
+        self.assertEqual(d.kind, "full", d)
+        self.assertTrue(d.why.endswith(
+            f"{GEN_PATH} gains 1 lines and loses 0; this card shows no line of this change, old or new: as the "
+            f"generator writes it, the file holds a Secret, which the filter keeps back"), d.why)
+        self.assertNotIn("made-word", d.why)
+        self.assertEqual(d.plan["files"][-1][1], inventory("a.example.com", "b.example.com", "c.example.com",
+                                                           prefix=prefix).encode())
+
     def test_a_commit_that_leaves_the_file_as_it_is_adds_nothing(self):
         d = self.push_gen({"apps/core/app/web.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: web\n"
                                                       "data:\n  mode: fast\n"})
@@ -13152,6 +13272,9 @@ OWNER_TREE = dict(CLUSTER, **{".founderizer/door.json": json.dumps({"owner": [OW
 CHECK_KEYS = [":ConfigMap:core/exposure-check", "batch:CronJob:core/exposure-check"]
 POLICY_KEYS = ["admissionregistration.k8s.io:ValidatingAdmissionPolicy:/exposure-guard",
                "admissionregistration.k8s.io:ValidatingAdmissionPolicyBinding:/exposure-guard"]
+# A made-up Secret in a file of the owner's: a read keeps such a file back
+MADE_SECRET = ("---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: made-up\nstringData:\n"
+               "  password: made-word-1\n")
 SUSPENDED = CHECK_FILE.replace("  schedule: '7 * * * *'\n", "  schedule: '7 * * * *'\n  suspend: true\n")
 
 
@@ -13302,6 +13425,29 @@ class OwnerFiles(RenderCase):
         d = self.push_owner({"apps/web/zz-script.yaml": script_map(name="other")})   # outside the owner's folder
         self.assertEqual(d.kind, "own", d)
         self.assertNotIn("gives the owner", d.why)
+
+    def test_the_card_says_no_line_of_a_file_that_a_read_keeps_back(self):
+        """The agent that sends the commit gets the card's words at once, before any yes, and the door's record keeps
+        the first 300 characters of them. They gave it the old lines of a file of the owner's that holds a Secret,
+        which no read gives: now the words say how many lines change, that the card shows none of them, and why."""
+        t, held = door_targets, CHECK_FILE + MADE_SECRET
+        self.assertEqual(t.read_text(OWNER_CHECK, held.encode()), (None, "holds a Secret, which the filter keeps back"))
+        tree = dict(OWNER_TREE, **{OWNER_CHECK: held})
+        many = "".join(f"# note {i}\n" for i in range(t.DIFF_LINES + 1))
+        size = len(held.splitlines())
+        for new, count in ((CHECK_FILE, "loses 7 lines and gains 0"),
+                           (SUSPENDED, "loses 7 lines and gains 1"),
+                           (CHECK_FILE + many, f"changes 7 of its {size} lines at HEAD into {t.DIFF_LINES + 1} lines")):
+            with self.subTest(count=count):
+                d = self.push_owner({OWNER_CHECK: new}, tree=tree)
+                self.assertEqual(d.kind, "full", d)
+                self.assertTrue(d.why.endswith(
+                    f"once for each change: {OWNER_CHECK} {count}; this card shows no line of this change, old or new: "
+                    f"at HEAD the file holds a Secret, which the filter keeps back"), d.why)
+                self.assertNotIn("made-word", d.why)
+        # deleted: the count alone, as before
+        d = self.push_owner({OWNER_CHECK: None}, tree=tree)
+        self.assertTrue(d.why.endswith(f"{OWNER_CHECK} is deleted ({size} lines at HEAD)"), d.why)
 
     def test_the_chain_around_the_owner_s_files_is_the_owner_s_card(self):
         """What can stop a control or hide its result without touching its files (the coordinator of the DevOps plan,
@@ -13523,6 +13669,27 @@ class OwnerFiles(RenderCase):
         # a repository with no declaration gives the owner nothing
         report = door_render.answer(dict(header, files=[]), tarball(CLUSTER), [], self.tools, scratch + "/2")
         self.assertEqual(report["owner"], [])
+
+
+class OwnerPathKeptBack(SignedRenderDoor):
+    """A file of the owner's that a read keeps back, on the door's whole path: neither the answer that the agent gets
+    nor the door's record holds a line of it, and the owner's yes lets the exact commit through as before."""
+    tree = dict(OWNER_TREE, **{OWNER_CHECK: MADE_SECRET})
+
+    def test_neither_the_answer_nor_the_record_holds_a_line_of_the_file(self):
+        content = change((OWNER_CHECK, script_map()))
+        got = self.call(ONE, GITOPS, "push", content=content)
+        self.assertEqual((got["ok"], got["kind"], got["route"]), (False, "refused", "yes"), got)
+        kept = self.door.record.after(0)[-1]["why"]
+        for words in (got["why"], kept):
+            self.assertIn(f"{OWNER_CHECK} loses ", words)
+            self.assertNotIn("made-word", words)
+        self.assertIn("shows no line of this change, old or new: at HEAD the file holds a Secret", got["why"])
+        self.yes(got["call"])
+        got = self.call(ONE, GITOPS, "push", content=content)
+        self.assertEqual((got["ok"], got["kind"]), (True, "approved"), got)
+        blobs, paths, _message = self.made()
+        self.assertEqual((blobs, paths), ([script_map().encode()], [OWNER_CHECK]))
 
 
 class OwnerPath(SignedRenderDoor):

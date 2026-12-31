@@ -3763,6 +3763,9 @@ def with_generated(d, report, lookups, files, plan, target, lines=True, rule=git
             said = "; it gains: " + " | ".join(line.strip()[:GEN_LINE] for line in g["added"])
             more = g["gained"] - len(g["added"])
             said += f" | and {more} lines more" if more > 0 else ""
+            # the agent reads these words too, and a generator reads files that no read gives
+            kept = read_text(g["path"], written[-1][1])[1]
+            said = no_lines(f"as the generator writes it, the file {kept}") if kept else said
             changes.append(f"{g['path']} gains {g['gained']} lines and loses {g['removed']}{said if lines else ''}"
                            if g["gained"] else
                            f"{g['path']} loses {g['removed']} lines, and lines of it move")
@@ -3884,7 +3887,12 @@ def list_item(doc, item):
 DIFF_LINES = 2000            # changed lines of a side that change_words compares line by line
 
 
-def change_words(path, old, new):
+def no_lines(why):
+    "What the owner's card says in the place of a change's lines, where a read keeps the file's text back."
+    return f"; this card shows no line of this change, old or new: {why}"
+
+
+def change_words(path, old, new, kept=None):
     """The exact change of one file as the owner's card shows it: the lines that it loses (-) and gains (+), in their
     order, OWNER_SHOWN of them at most, each cut to GEN_LINE characters, with the count of the others. Between the
     lines that the two sides share at their start and their end, difflib compares the rest; with more than DIFF_LINES
@@ -3902,13 +3910,19 @@ def change_words(path, old, new):
 
     def said(line):
         return line.strip()[:GEN_LINE] if line[1:].strip() else line[0]
+    # kept: why a read keeps the file at HEAD back (read_text): the counts, and no line of either side
+    back = no_lines(f"at HEAD the file {kept}")
     if old is not None and max(len(a), len(b)) > DIFF_LINES:
+        if kept:
+            return f"{path} changes {len(a)} of its {size} lines at HEAD into {len(b)} lines{back}"
         shown = " | ".join(said(sign + line) for sign, side in (("-", a), ("+", b)) for line in side[:OWNER_SHOWN])
         more = len(a) + len(b) - min(len(a), OWNER_SHOWN) - min(len(b), OWNER_SHOWN)
         return (f"{path} changes {len(a)} of its {size} lines at HEAD into {len(b)} lines, too many to compare one "
                 f"by one; the first of each side: {shown} | and {more} lines more")
     lines = [line for line in list(difflib.unified_diff(a, b, n=0, lineterm=""))[2:] if not line.startswith("@@")]
     gained = sum(1 for line in lines if line.startswith("+"))
+    if kept:
+        return f"{path} loses {len(lines) - gained} lines and gains {gained}{back}"
     shown = " | ".join(said(line) for line in lines[:OWNER_SHOWN])
     more = len(lines) - OWNER_SHOWN
     return (f"{path} is new ({gained} lines)" if old is None else
@@ -4173,7 +4187,9 @@ def owner_change(report, files):
             continue                # the commit leaves this file as it is at HEAD
         if path in paths or name_variant(path) in variants:
             named = variants.get(name_variant(path), path)
-            out.append(change_words(path, old, data) + ("" if path in paths else f" (a name of {named})"))
+            # the agent reads these words too: no line of a file that a read keeps back
+            kept = None if old is None or data is None else read_text(path, old)[1]
+            out.append(change_words(path, old, data, kept) + ("" if path in paths else f" (a name of {named})"))
             continue
         root = next((r for r in roots if applies(r, path)), None)
         folder = (root["root"] or "the top of the repository") if root else None
