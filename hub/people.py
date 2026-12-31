@@ -2729,7 +2729,7 @@ def call_record_args(name, args):
     if name == "repo_pull_request":
         return json.dumps(dict(args, body=f"[{len(str(args.get('body') or ''))} characters]"))
     if name == "review_verdict":        # review plan R1: a pair's verdicts stay hidden until both are in
-        return json.dumps(dict(args, verdict="[kept apart]",
+        return json.dumps(dict(args, verdict="[kept apart]", **({"kind": "[kept apart]"} if args.get("kind") else {}),
                                findings=f"[{len(args.get('findings') or [])} findings, kept apart]"))
     if name == "remove_outputs":        # B-538: how many files, and no name of one, which can hold a customer's
         # nor the reason: task_output_removals is the one place that keeps it, and a person's removal clears it there

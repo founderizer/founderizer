@@ -346,9 +346,10 @@ TOOLS = [
        ["task_id", "note"])),
     ("worker", "review_verdict", t_review_verdict,
      "Your verdict on this task's PR head: agree, or changes with findings (where: file:line). Omitting class makes "
-     "the finding blocking.",
+     "the finding blocking. kind: sensitive when the change needs two reads.",
      S({"task_id": TASK_ID, "pr": {"type": "integer"}, "head_sha": STR,
         "verdict": {"type": "string", "enum": ["agree", "changes"]},
+        "kind": {"type": "string", "enum": ["routine", "sensitive"]},
         "findings": {"type": "array", "items": {"type": "object", "properties": {
             "where": STR, "what": STR,
             "class": {"type": "string", "enum": ["blocking", "before_activation", "small"]}}}}},

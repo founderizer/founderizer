@@ -837,11 +837,16 @@ def migrate(schema_stepped=False):
         # the floors of an artifact and of its versions in its keeper's counts (PAGE_FLOOR_BYTES, PAGE_VERSION_FLOOR)
         "page_usage": {"floor_bytes": "INTEGER NOT NULL DEFAULT 0"},
         # the maker of the reviewer's runtime when it gave the verdict (hub/tasks.py review_maker); NULL for a verdict
-        # of before it, which is no second model family
-        "review_verdicts": {"maker": "TEXT"},
+        # of before it, which is no second model family; and what the reader calls the change, routine or sensitive
+        "review_verdicts": {"maker": "TEXT", "kind": "TEXT"},
         # the author evidence of a review task's head (hub/tasks.py review_evidence): the commits of the range and who
-        # pushed, as JSON; NULL for a row of before it or with none handed over, which gives no pass
-        "review_tasks": {"commits": "TEXT", "pushers": "TEXT"},
+        # pushed, as JSON, the base of the range and the commits below it that a merge follows (older); NULL for a row
+        # of before it or with none handed over, which gives no pass. changes, owners and said: what the rule by_kind
+        # reads (review_two_why); NULL needs two reads
+        "review_tasks": {"commits": "TEXT", "pushers": "TEXT", "base": "TEXT", "older": "TEXT", "changes": "TEXT",
+                         "owners": "TEXT", "said": "TEXT"},
+        # what the rule by_kind would give; NULL for a head of before it
+        "review_trial": {"by_kind": "TEXT"},
         # where the store of a key is, beside its place (hub/doors.py store_key_target); NULL for a row of before it,
         # which no app opened
         "store_keys": {"target": "TEXT"},

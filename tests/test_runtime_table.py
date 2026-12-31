@@ -260,6 +260,20 @@ class TheFacts(unittest.TestCase):
             for fact in false_facts:
                 self.assertIs(entry[fact], False, f"{name}: {fact}")
 
+    def test_the_line_that_a_program_writes_under_its_commits_is_in_its_entry_alone(self):
+        """The review check tells by it that a program helped, and not who (hub/tasks.py): with a wrong mail here a
+        change of an agent would wait for good, or an agent that helped would read its own work."""
+        self.assertEqual({name: entry["coauthor"] for name, entry in lifecycle.RUNTIMES.items()}, {
+            "codex": {"mail": "codex@users.noreply.github.com", "name": "codex"},
+            "claude": {"mail": "noreply@anthropic.com", "name": "claude"}, "grok": None, "opencode": None})
+        self.assertEqual({mail: name for mail, (name, _) in hub.REVIEW_RUNTIME_LINES.items()},
+                         {"codex@users.noreply.github.com": "codex", "noreply@anthropic.com": "claude"})
+        for mail, good, bad in (("noreply@anthropic.com", ("Claude", "claude Opus 5.5"), ("Claudette", "My Claude")),
+                                ("codex@users.noreply.github.com", ("Codex", "codex cli"), ("Codexes", "Claude"))):
+            for said in good + bad:
+                with self.subTest(mail=mail, name=said):
+                    self.assertEqual(bool(hub.REVIEW_RUNTIME_LINES[mail][1].fullmatch(said)), said in good)
+
     def test_a_pinned_program_has_its_pin_and_no_vendor_installer(self):
         """A runtime with `pinned` comes from the fleet's own download (fleet.install_pinned), so its pin has a file
         for both Linux processors, and no installer of its vendor is written for it (onboard.RUNTIME_PINS)."""

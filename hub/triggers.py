@@ -2,7 +2,7 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds prompt-task
 # triggers; agent setup; runtime switch; timers.
 
-import datetime, functools, hashlib, json, lifecycle, math, re, sqlite3, subprocess, time, uuid, wakeups
+import datetime, functools, hashlib, json, lifecycle, math, re, sqlite3, subprocess, threading, time, uuid, wakeups
 
 
 # ---------------------------------------------------------------- prompt-task triggers (owner API 1.7)
@@ -2594,10 +2594,451 @@ def w1_stray(t, t0):
     return True
 
 
+# ---------------------------------------------------------------- the opener of the reviews
+#
+# It opens the review tasks of each open pull request into main by itself, and only then can the check pass it
+# (review_passes, hub/tasks.py). Every REVIEW_ROTA_SECONDS one thread reads the open pull requests of REVIEW_REPO with a
+# ReviewReader (hub/github.py) and judges each in one transaction (review_rota_judge). It has no rule of its own of who
+# wrote a change, of how many must read it or of who may: it hands the check's own functions what the check will read
+# later, before it asks anybody, and holds what the check would refuse. A hold is one line that says what is missing and
+# who can give it (review_hold_key), a held head has no pass, and the next pass looks again.
+#
+# Who could have pushed is everyone who ever held write on the repository (repo_writers), read after the list, so that
+# whoever pushed a listed head is among them; nobody records who did. A name that is no agent of the team of today is
+# left out, as the check cannot know it, and with nobody left the change is held.
+#
+# It asks for a read only when the change is ready for one: without the label REVIEW_ROTA_LABEL, with a reader who has
+# room (open_each), and with its checks on GitHub completed and none failed. Until then the change is held with a line
+# as every other hold. All three are asked only when a read would be opened now, so what comes after a finished read
+# (the label, a check that starts again) leaves it as it is. A draft is read like every other change.
+#
+# A verdict belongs to one head and one base. A push, a rebase, a move of the base and a changed text are all seen by
+# the next pass, at most REVIEW_ROTA_SECONDS and the read itself later: until then an earlier pass stands, but the
+# poster asks for its own base (review_verdict_answer), so a change on another base passes at no time. When a reader
+# calls a change sensitive, the next tick starts a pass.
+#
+# Its switch is the setting reviews.opener of team.json (review_opener, hub/tasks.py), read at each tick and again
+# before each change. Without it, with no reader in it and with a value that the check refuses the opener is off: it
+# reads nothing and opens nothing, and its holds stop nothing (review_outcome).
+REVIEW_ROTA_SECONDS = 300       # from the start of one pass to the next one
+REVIEW_ROTA_LONGEST = 600       # seconds after which a pass asks GitHub nothing more: what it read stays for the next
+REVIEW_ROTA_CHAIN = 64          # links from one task to another that review_rota_above follows
+REVIEW_ROTA_STATE = {"at": None, "busy": False, "soon": False, "kept": {}, "said": None}
+REVIEW_SUPERSEDED = "Superseded: "      # begins the words of a review task that the opener took back
+REVIEW_ROTA_WHY = "Founderizer opens the reviews of each pull request by itself."   # and marks the ones that it opened
+REVIEW_ROTA_LABEL = "hold"
+REVIEW_ROTA_AGAIN = f"Nobody needs to act: the hub looks again within {REVIEW_ROTA_SECONDS // 60} minutes."
+REVIEW_ROTA_FAULT = (f"the hub could not judge it: a fault of the hub, which its log shows. It tries again within "
+                     f"{REVIEW_ROTA_SECONDS // 60} minutes. The manager has it looked at when this line stays.")
+REVIEW_ROTA_CHECKS = {          # why each word of review_read_checks waits; None: the change is ready
+    "completed": None,
+    "running": f"its checks on GitHub still run. {REVIEW_ROTA_AGAIN}",
+    "none": "no check of its newest commit has started on GitHub. The builder looks why when none starts within a few "
+            "minutes: GitHub starts none for a change that is in conflict with main.",
+    "failed": "a check of its newest commit failed or was cancelled. The builder pushes a fix, or starts that check "
+              "again on GitHub.",
+    "person": "a check of its newest commit waits for a person's approval on GitHub. The manager says who gives it."}
+
+
+def review_rota_due(t0):
+    """In the tick, under LOCK: start the pass that is due in a thread of its own, one at a time. The thread or None."""
+    state = REVIEW_ROTA_STATE
+    if state["busy"]:
+        return None
+    opener, refused = review_opener()
+    if opener is None:
+        review_rota_say(refused and f"the opener of the reviews is off: the setting reviews.opener {refused}")
+        return None
+    if not state["soon"] and state["at"] is not None and 0 <= t0 - state["at"] < REVIEW_ROTA_SECONDS:
+        return None
+    thread = threading.Thread(target=review_rota_run, args=(opener["readers"],), name="review-rota", daemon=True)
+    state.update(at=t0, busy=True, soon=False)
+    try:
+        thread.start()
+    except Exception:
+        state["busy"] = False
+        raise
+    return thread
+
+
+def review_rota_say(said):
+    """Log the line about the opener as a whole, once until it changes; None when there is nothing to say."""
+    if said and said != REVIEW_ROTA_STATE["said"]:
+        log("hub", said)
+    REVIEW_ROTA_STATE["said"] = said
+
+
+def review_rota_run(readers):
+    """The thread of one pass, with the read token of the first of `readers` that holds read. It raises nothing, and the
+    next pass is free to start however it ends."""
+    GITHUB_UNTIL.at = time.monotonic() + REVIEW_ROTA_LONGEST
+    said = None
+    try:
+        agent = next((who for who in readers if review_rota_reads(who, REVIEW_REPO)), None)
+        if agent is None:
+            said = (f"the opener of the reviews opened nothing: none of its readers ({', '.join(readers)}) holds read, "
+                    f"and nothing more, on {REVIEW_REPO}")
+        else:
+            review_rota_pass(ReviewReader(REVIEW_REPO, agent))
+    except ReviewUnread as e:
+        said = f"the opener of the reviews opened nothing: GitHub did not give {e}"
+    except Exception:
+        print_fault()
+    finally:
+        REVIEW_ROTA_STATE["busy"] = False
+    review_rota_say(said)
+
+
+def review_rota_reads(who, repo):
+    """True when agent `who` holds read on `repo`, and nothing more."""
+    return ((agents().get(who) or {}).get("repos") or {}).get(repo) == "read"
+
+
+def review_rota_pass(client):
+    """Read the open pull requests of `client`'s repository, from the first one that the setting names, and judge each.
+    One that it cannot read stops no other. When the opener is switched off meanwhile, the pass ends there."""
+    repo, before, kept = client.repo, REVIEW_ROTA_STATE["kept"], {}
+    main, pulls = review_read_open(client)
+    writers = repo_writers(repo)            # after the list, and outside LOCK: it asks git
+    for pull in pulls:
+        opener = review_opener()[0]
+        if opener is None:
+            return
+        if pull["pr"] < opener["from"]:
+            continue
+        mine = kept[pull["pr"]] = before.get(pull["pr"], {})
+        try:
+            read, unread = review_read_pull(client, main, pull, mine), None
+        except ReviewUnread as e:
+            read, unread = None, str(e)
+        try:
+            if review_rota_judge(repo, pull, read, writers, unread) is None:
+                try:
+                    checks = review_read_checks(client, pull["head"])       # outside LOCK, and only for a read to open
+                except ReviewUnread as e:
+                    checks, unread = None, str(e)
+                review_rota_judge(repo, pull, read, writers, unread, checks)
+        except Exception:
+            print_fault()                   # one broken change must not stop the others
+            review_rota_fault(repo, pull)
+    REVIEW_ROTA_STATE["kept"] = kept
+    review_rota_closed(client, {pull["pr"] for pull in pulls})
+
+
+def review_rota_fault(repo, pull):
+    """After a fault in review_rota_judge, which took its own transaction back: hold the change with a line, in another
+    one. A fault here stops nothing either."""
+    try:
+        with transaction():
+            if review_opener()[0] is not None:
+                review_rota_hold(repo, pull["pr"], pull["head"], REVIEW_ROTA_FAULT)
+    except Exception:
+        print_fault()
+
+
+def review_rota_closed(client, listed):
+    """Take back the reads that the opener opened for a pull request that is closed or no longer goes into main. One
+    that is not in `listed`, the numbers of GitHub's list, is asked for by itself, outside LOCK: the list can miss an
+    open one while its pages move. Without an answer its reads stay until the next pass, and so they do when the opener
+    was switched off meanwhile. Its hold stays: when it is opened again at the same head, that holds it until the next
+    pass has judged it."""
+    def reads():
+        return read_rows(f"SELECT t.*, rt.pr number FROM review_tasks rt JOIN tasks t ON t.id=rt.task WHERE rt.repo=? "
+                         f"AND t.why=? AND t.state NOT IN ({','.join('?' * len(TERMINAL))}) AND NOT EXISTS (SELECT 1 "
+                         f"FROM review_verdicts v WHERE v.task=rt.task) ORDER BY t.id",
+                         (client.repo, REVIEW_ROTA_WHY, *TERMINAL))
+
+    for pr in sorted({t["number"] for t in reads()} - listed):
+        try:
+            gone = review_read_gone(client, pr)
+            with transaction():
+                if review_opener()[0] is None:
+                    return                      # switched off while GitHub was read
+                for t in reads() if gone else ():
+                    if t["number"] == pr:
+                        review_rota_take_back(t, f"PR #{pr} is closed, or it no longer goes into main")
+        except ReviewUnread:
+            continue
+        except Exception:
+            print_fault()                   # one broken change must not stop the others
+
+
+def review_rota_judge(repo, pull, read, writers, unread=None, checks=None):
+    """One open pull request, in one transaction: take back the reads of another head or base, then open the reads that
+    it lacks, or hold it. `read` is review_read_pull's answer; without one nothing is taken back, because the list alone
+    can name an old head. `unread` is the piece that GitHub did not give, if one is missing. `writers` is repo_writers'
+    answer, and `checks` is review_read_checks'. The ids of the review tasks that it opened, or None when it would open
+    one now and has neither `checks` nor `unread`: only then does the pass read the checks."""
+    pr, head = pull["pr"], pull["head"]
+    with transaction():
+        opener = review_opener()[0]
+        if opener is None:
+            return []                       # switched off while GitHub was read
+        if read is None:
+            # it says nothing about the change, so what an earlier pass found of this head stands, its hold too
+            if review_head(repo, pr, head) is None and kv_get(review_hold_key(repo, pr, head)) is None:
+                review_rota_hold(repo, pr, head, f"GitHub did not give {unread}. {REVIEW_ROTA_AGAIN}")
+            return []
+        for row in read_rows("SELECT k FROM kv WHERE k>=? AND k<?", kv_range(f"review_rota_hold:{repo}#{pr}@")):
+            if row["k"] != review_hold_key(repo, pr, head):
+                kv_set_rows(row["k"], None)
+        review_rota_supersede(repo, pr, head, read["base"])
+        fields, why = review_rota_fields(repo, pull, read, writers)
+        seats, why = review_rota_seats(repo, pull, fields, opener) if why is None else ([], why)
+        if seats and REVIEW_ROTA_LABEL in pull["labels"]:
+            seats, why = [], (f'it has the label "{REVIEW_ROTA_LABEL}" on GitHub. Nobody needs to act: its reviews are '
+                              f'asked once that label is taken off.')
+        elif seats and checks is None and unread is None:
+            return None
+        elif seats and checks is None:      # a reader is missing, so an earlier pass of this head ends
+            seats, why = [], f"GitHub did not give {unread}. {REVIEW_ROTA_AGAIN}"
+        elif seats and REVIEW_ROTA_CHECKS[checks]:
+            seats, why = [], REVIEW_ROTA_CHECKS[checks]
+        review_rota_hold(repo, pr, head, why)
+        return [review_rota_open(who, fields, pull["text"]) for who in seats]
+
+
+def review_rota_fields(repo, pull, read, writers):
+    """(fields, None): what review_task_fields takes of this change; or (None, why): what is missing and who can give
+    it."""
+    pr, head, branch = pull["pr"], pull["head"], pull["branch"]
+    if pull["fork"]:
+        return None, (f"its branch is in another repository, where the hub cannot tell who could have pushed. Its "
+                      f"builder pushes it to a branch of {repo} and opens the pull request from there.")
+    if read["commits"] is None:
+        return None, (f"its commits could not be read whole: GitHub's list of them has a gap, or it holds more than "
+                      f"{REVIEW_COMMITS_MAX}, one without an author's mail or one with a message of more than "
+                      f"{REVIEW_MESSAGE_CHARS} characters. The builder writes them again and pushes.")
+    if read["base"] is None:
+        return None, ("main and the change meet at more than one commit, so there is no one base to read it against. "
+                      "The builder rebases it onto main and pushes.")
+    broken = review_commits_whole(read["commits"], head, read["base"], read["older"])
+    if broken:
+        return None, f"{broken}. The builder rebases it onto main and pushes."
+    build, why = review_rota_build(repo, pr, head, branch, {c["sha"] for c in read["commits"]})
+    if build is None and not review_all_outside(read["commits"], review_outsiders()):
+        return None, why
+    if writers is None:
+        return None, ("the hub cannot tell who could have pushed to its branch: its record of who ever held write on "
+                      "the repository is not whole. The manager gives it: the hub's log says what is missing.")
+    pushers = [w for w in writers if review_agent_of(w) is not None]
+    if not pushers:
+        return None, ("nobody who could have pushed to its branch is an agent of the team today. The manager says who "
+                      "holds write on the repository.")
+    changes, owners = read["changes"], read["owners"]
+    fields = {"pr": pr, "head": head, "branch": branch, "lines": read["lines"], "files": read["files"],
+              # a list that was not read whole can hide any path, so it counts as protected
+              "protected": changes is None or owners is None or any(review_codeowned(p, owners) for p in read["files"]),
+              "build_task": build, "repo": repo, "commits": read["commits"], "pushers": pushers, "base": read["base"],
+              "older": read["older"], "changes": changes, "owners": owners, "text": pull["text"]}
+    doubt = review_evidence(repo, pr, head, review_task_fields(**fields))["doubt"]
+    if doubt:
+        return None, (f"the hub cannot tell who wrote it: {doubt}. The builder writes that commit again under an "
+                      f"agent's name and pushes, or the manager adds the mail of a person or a session outside the "
+                      f"team to the setting reviews.authors.")
+    return fields, None
+
+
+def review_rota_build(repo, pr, head, branch, shas):
+    """(build task, None) of a pull request whose range holds the commits `shas`, or (None, why). It is known before the
+    task ends: a task of the branch's agent that lives and waited for the CI of a commit of the range (set_reminder with
+    ci) counts as one that delivered such a commit on the branch, and so does the build task of a review of this head.
+    Review tasks are none. One of them must stand for `head` itself: a stacked change, or a second task on one branch,
+    holds the commits of the task before it, which alone would say nothing of who built the rest. Tasks that follow the
+    first or sit under it are part of it; two that no link joins, or a first one whose owner is not an agent that the
+    branch names, tell nobody who built it."""
+    names, repo_low = review_branch_agents(branch), repo.lower()
+    known = [(r["task"], str(r["sha"]).lower()) for r in read_rows(
+        "SELECT task, sha FROM task_repo_refs WHERE repo=? AND branch=? AND direction='out'", (repo_low, branch))]
+    for r in read_rows(f"SELECT r.task, r.ci, t.owner FROM reminders r JOIN tasks t ON t.id=r.task WHERE r.ci IS NOT "
+                       f"NULL AND t.state NOT IN ({','.join('?' * len(TERMINAL))})", tuple(TERMINAL)):
+        wait = ci_of(r)
+        if r["owner"] in names and wait and wait["repo"].lower() == repo_low:
+            known.append((r["task"], wait["commit"]))
+    known += [(r["build_task"], head) for r in read_rows(
+        "SELECT build_task FROM review_tasks WHERE repo=? AND pr=? AND head=? AND build_task IS NOT NULL",
+        (repo, pr, head))]
+    known = [(t, sha) for t, sha in known if sha in shas and review_task_row(t) is None]
+    found = {t for t, _ in known}
+    ask = (f"Its task gives it: it calls set_reminder with the commit {head[:12]} and waits for its checks, or it "
+           f"delivers.")
+    if not names:
+        return None, ("its branch names no agent of the team, so its build task is not known. The builder pushes it to "
+                      "a branch with an agent's name; when a person wrote it, the manager adds the person's mail to "
+                      "the setting reviews.authors.")
+    if not any(sha == head for _, sha in known):
+        return None, (f"its build task is not known: no task of {' or '.join(sorted(names))} waits for the checks of "
+                      f"its newest commit or delivered it. {ask}")
+    above = {t: review_rota_above(t) & found for t in found}
+    first = [t for t in sorted(found) if not above[t]]
+    if len(first) != 1 or any(first[0] not in above[t] for t in found if t != first[0]):
+        return None, (f"its build task is not known: {', '.join(tref(t) for t in sorted(found))} have a commit of it "
+                      f"and no link between them. The manager gives one of them again as a follow-up of the other, and "
+                      f"that task writes its commits again and pushes.")
+    owner = read_row("SELECT owner FROM tasks WHERE id=?", (first[0],))["owner"]
+    if owner not in names:
+        return None, (f"its build task is not known: {tref(first[0])} delivered a commit of it and is {owner}'s, whom "
+                      f"its branch does not name. {ask}")
+    return first[0], None
+
+
+def review_rota_above(tid):
+    """The tasks that task `tid` follows or sits under, up the chain, at most REVIEW_ROTA_CHAIN of them."""
+    out, todo = set(), [tid]
+    while todo and len(out) < REVIEW_ROTA_CHAIN:
+        row = read_row("SELECT follows, parent FROM tasks WHERE id=?", (todo.pop(),))
+        for up in (row["follows"], row["parent"]) if row else ():
+            if up is not None and up not in out and up != tid:
+                out.add(up)
+                todo.append(up)
+    return out
+
+
+def review_rota_seats(repo, pull, fields, opener):
+    """(the agents to ask now, None), or ([], why) when a seat has nobody. The rule in force (reviews.required) says how
+    many seats there are and of which model family: by_kind has one for a routine change and else one of each family. A
+    seat is filled by a review task that is open or by a verdict that has a vote (review_votes), both on the base of
+    now. Whoever is asked is the first of the readers of `opener` (review_opener) whose agree would count: with read and
+    nothing more on the repository, in the list counting, independent of the change (review_dependent), and not asked
+    before about this head on this base. A reader with open_each open reads of the opener is passed over, but not one
+    whose changes will hold on this base: only its own new read ends that. A seat of one family is never given to the
+    other."""
+    pr, head, base = fields["pr"], fields["head"], fields["base"]
+    conf, new = reviews_setting(), review_task_fields(**fields)
+    found, whole = review_evidence(repo, pr, head, new), review_head(repo, pr, head, new)
+    two = review_two_why(conf, whole) if conf["rule"] == "by_kind" else None
+    need, second = review_needed(conf, conf["rule"], whole["lines"], whole["files"], whole["protected"], two is None)
+    if whole["changes"] is None and any(g != REVIEW_TWO_READ for g in conf["second_family"]):
+        second = True           # a path that was not read could be one that second_family names
+    seats = ["other" if second else None] + [None] * (need - 1)
+    if conf["rule"] == "by_kind" and need == 2:
+        seats = ["Anthropic", "other"]
+
+    def counts(who):
+        return review_rota_reads(who, repo) and agent_active(who) and \
+            (conf["counting"] is None or who in conf["counting"]) and review_dependent(who, found) is None
+
+    def fits(seat, maker):
+        return seat is None or (review_other_family(maker) if seat == "other" else maker == seat)
+
+    asked = read_rows("SELECT t.owner, t.state, t.what, v.id verdict FROM review_tasks rt JOIN tasks t ON t.id=rt.task "
+                      "LEFT JOIN review_verdicts v ON v.task=rt.task WHERE rt.repo=? AND rt.pr=? AND rt.head=? AND "
+                      "rt.base=?", (repo, pr, head, base))
+    kept = review_votes(conf, repo, pr, head, found)        # as they will count with `base` in force
+    votes = [v for v in kept if v["vote"]]
+    if review_evidence(repo, pr, head)["base"] not in (None, base):
+        asked, votes = [], []           # only a new read puts this base in force, also one that was read before
+    filled = [v["maker"] for v in votes] + [review_maker(r["owner"]) for r in asked if r["verdict"] is None and
+                                            r["state"] not in TERMINAL and counts(r["owner"])]
+    for seat in list(seats):
+        got = next((i for i, maker in enumerate(filled) if fits(seat, maker)), None)
+        if got is not None:
+            seats.remove(seat)
+            filled.pop(got)
+    before = {r["owner"] for r in asked if not str(r["what"] or "").startswith(REVIEW_SUPERSEDED)}
+    # whose changes stand comes first, from another base or from this one when it came back
+    first = {v["agent"] for v in kept if v["stands"] and v["verdict"] == "changes"}
+    free = [who for who in sorted(opener["readers"], key=lambda who: who not in first)
+            if who not in before and counts(who)]
+    full = {who for who in free if review_rota_open_reads(who) >= opener["open_each"]}
+    out = []
+    for seat in seats:
+        fit = [w for w in free if w not in out and fits(seat, review_maker(w))]
+        if not fit:
+            family = {None: "any model", "Anthropic": "Claude", "other": "a second model family (not Claude)"}[seat]
+            return [], (f"it needs a reader on {family}, and none is free: each one of the hub's readers wrote it or "
+                        f"could have pushed to it, was asked already, or does not count. The manager gives one: an "
+                        f"agent on {family} that never held more than read on {repo}, in the lists readers of the "
+                        f"setting reviews.opener and counting of reviews.required.")
+        who = next((w for w in fit if w in first or w not in full), None)
+        if who is None or who in full:
+            return [], (f"the readers that it waits for have as many open reviews as open_each of the setting "
+                        f"reviews.opener allows ({opener['open_each']}). {REVIEW_ROTA_AGAIN}")
+        problem = repo_ref_problem({"repo": repo, "branch": fields["branch"], "sha": head}, who)
+        if problem:
+            return [], (f"its branch cannot be handed to a reader: {problem} The builder pushes it to a branch with "
+                        f"another name.")
+        out.append(who)
+    return out, None
+
+
+def review_rota_open_reads(who):
+    """How many review tasks that the opener opened agent `who` has open."""
+    return read_row(f"SELECT COUNT(*) n FROM review_tasks rt JOIN tasks t ON t.id=rt.task WHERE t.owner=? AND t.why=? "
+                    f"AND t.state NOT IN ({','.join('?' * len(TERMINAL))})", (who, REVIEW_ROTA_WHY, *TERMINAL))["n"]
+
+
+def review_rota_open(who, fields, text):
+    """Inside the caller's transaction: the review task of agent `who`. Its id."""
+    in_transaction("review_rota_open")
+    repo, pr, head, branch = fields["repo"], fields["pr"], fields["head"], fields["branch"]
+    tid = admit_task(task_giver(who) or manager_name(), {
+        "owner": who, "needs": "none", "goal": None, "goal_id": None, "parent": None, "follows": None, "case_id": None,
+        "repo_refs": [held_repo_ref({"repo": repo, "branch": branch, "sha": head}, who)],
+        "title": f"Review pull request {pr}", "why": REVIEW_ROTA_WHY,
+        "details": f"Review PR #{pr} of {repo} at head {head}, branch {branch}. Bring the repository to your own clone "
+                   f"with its repo command: it fetches the branch {branch}. Then run git checkout --detach {head} and "
+                   f"check that git rev-parse HEAD prints {head}; if that commit is not there, say so with "
+                   f"review_verdict's findings and do not read another head. Read the change against its base, commit "
+                   f"{fields['base']}. Post nothing to GitHub: no comment, review or check.",
+        "done_when": f"review_verdict holds your verdict on PR #{pr} at head {head[:12]}."})
+    review_task_open(tid, **fields)
+    # admit_task wrote the start before the review was marked: write it again, with the review's own lines
+    DB.execute("UPDATE events SET text=? WHERE task=? AND kind='task' AND agent=?",
+               (start_text(who, tid, opening=stable_opening(who, "none")), tid, who))
+    log("hub", f"opened {tref(tid)}: {who} reads PR #{pr} at {head[:12]}")
+    return tid
+
+
+def review_rota_hold(repo, pr, head, why):
+    """Inside the caller's transaction: hold PR `pr` at `head` with the line `why`, or end its hold with None. The log
+    says a line once."""
+    in_transaction("review_rota_hold")
+    key = review_hold_key(repo, pr, head)
+    if kv_get(key) == why:
+        return
+    kv_set_rows(key, why)
+    review_trial_update(pr, head, repo)
+    log("hub", f"PR #{pr} at {head[:12]} waits, with no review opened: {why}" if why else
+        f"PR #{pr} at {head[:12]} waits no more: its reviews go on")
+
+
+def review_rota_supersede(repo, pr, head, base):
+    """Inside the caller's transaction: cancel the open review tasks of PR `pr` that have no verdict and read another
+    head than `head`, or another base than `base` when that is known, with their subtasks: no verdict of them could
+    count. Their readers are free to be asked again."""
+    in_transaction("review_rota_supersede")
+    for t in read_rows(f"SELECT t.*, rt.head was FROM review_tasks rt JOIN tasks t ON t.id=rt.task WHERE rt.repo=? AND "
+                       f"rt.pr=? AND (rt.head<>? OR rt.base<>?) AND t.state NOT IN ({','.join('?' * len(TERMINAL))}) "
+                       f"AND NOT EXISTS (SELECT 1 FROM review_verdicts v WHERE v.task=rt.task) ORDER BY t.id",
+                       (repo, pr, head, base, *TERMINAL)):
+        why = f"PR #{pr} has a new head {head[:12]}" if t["was"] != head else f"PR #{pr} has a new base {base[:12]}"
+        review_rota_take_back(t, f"{why}, and a verdict binds to one head on one base")
+
+
+def review_rota_take_back(t, why):
+    """Inside the caller's transaction: cancel the open review task `t`, which has no verdict, with its subtasks."""
+    in_transaction("review_rota_take_back")
+    stop_for_cancel(t)
+    DB.execute("UPDATE tasks SET state='canceled', outcome='canceled', what=?, delivered=?, waiting_on=NULL WHERE id=?",
+               (f"{REVIEW_SUPERSEDED}{why}.", now(), t["id"]))
+    chat_result(t["id"], finishing=True)
+    unfile_notices(t["id"])
+    end_waits(t["id"], chat_recorded=True)
+    emit(t["owner"], "say", f"[hub] {tref(t['id'])} was canceled: {why}. Stop working on it now.", task=t["id"])
+    cancel_subtasks(t["id"], why)           # as t_cancel_task does
+
+
 def trigger_sweep(t0):
     """Due triggers, in the hub tick: one run for the latest due time, then the next due time in the future. Missed
     times make no backlog, and the run says how late it is. Check runs go to their helper, or wait for the one thing
-    they wait for (owner API 1.8, plan C12). Only database work happens here, while the tick holds the lock."""
+    they wait for (owner API 1.8, plan C12). Only database work happens here, while the tick holds the lock: the opener
+    of the reviews reads GitHub in a thread of its own."""
+    try:
+        review_rota_due(t0)
+    except Exception:
+        print_fault()                   # a fault of the opener stops no trigger
+
     def each(rows, act):
         for row in rows:
             try:

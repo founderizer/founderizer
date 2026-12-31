@@ -2,7 +2,8 @@
 # namespace of `hub`, so a name of any part is hub.<name> (`import hub`, never this file). It holds tasks: holds,
 # outcomes and usage limits.
 
-import contextlib, datetime, fnmatch, json, lifecycle, os, pwd, re, socketserver, stat, threading, time, wakeups
+import contextlib, datetime, fnmatch, functools, itertools, json, lifecycle, math, os, pwd, re, socketserver, stat
+import threading, time, wakeups
 
 
 # ---------------------------------------------------------------- holds, outcomes and usage limits
@@ -3509,43 +3510,69 @@ def describe_task(t, details=None):
 # each agent of a head. A verdict counts only from an agent that holds no write or deploy on the PR's repository: the
 # hub cannot see who pushed a commit, since all agents push as one App, so a write holder's verdict is kept as
 # advisory. The builder (the build task's owner, who wrote the change), the agent that the branch names, and the lead
-# who gave the build task are refused, and so is every verdict on a branch outside feat|fix|chore/<agent>-<slug>. A
-# pair stays hidden from each reviewer until both are in: in the tool's answer, in the calls record, and in read_output
-# of the other review task's files (review_files_hidden). The setting reviews.required (team.json settings, read at
-# each decision; not in SETTINGS, so no owner route shows it until the owner chooses) says how many counting verdicts a
-# PR needs; a value that its check refuses, an empty one included, reads as two on every PR, each with a second model
-# family, and says why in its reason, and validate_team refuses it where it is written (reviews_check); no value at all
-# is the default. Each point of a verdict is kept with its class (REVIEW_POINT_CLASSES), and an agree of a counting
-# reader that carries an open before_activation point is held, never a pass, under any rule (review_held).
+# who gave the build task are refused. A pair stays hidden from each reviewer until both are in: in the tool's answer,
+# in the calls record, and in read_output of the other review task's files (review_files_hidden). The setting
+# reviews.required (team.json settings, read at each decision; not in SETTINGS, so no owner route shows it until the
+# owner chooses) says how many counting verdicts a PR needs; a value that its check refuses, an empty one included,
+# reads as two on every PR, each with a second model family, and says why in its reason, and validate_team refuses it
+# where it is written (reviews_check); no value at all is the default. Each point of a verdict is kept with its class
+# (REVIEW_POINT_CLASSES), and an agree of a counting reader that carries an open before_activation point is held, never
+# a pass, under any rule (review_held).
+# by_kind is the rule by what the change is, and its size plays no part: one agree of either model family when every
+# changed path stands in the list routine of the setting (review_two_why has the whole test), and else two, one of
+# each family. It fails to two: a word of the PR or of a reader, a list or a CODEOWNERS that was not read and a file
+# that holds this rule (REVIEW_RULE_FILES) raise it, and nothing lowers it.
 # second_family names the PRs that need an agree from an agent whose runtime has a known maker other than Anthropic,
 # as the verdict kept it when it was given
 # (review_verdicts.maker): path globs, and "@two_read" for every PR that needs two reads; it has no wait cap and no
-# fallback. counting, when set, narrows who counts to the agents that it lists now (and that held no write), for the
-# verdicts already given too. Each review task of a head adds its files and lines (review_head). The excluded agents
-# come from the task record (review_excluded), and a review task with no build task that the hub holds takes no
-# verdict. The trial (review_trial) keeps, for each PR and head, what each rule would give, with each review's minutes
-# and tokens. review_ok is the poster's one read (True only on a pass); review_passes gives the same outcome with its
-# reason.
+# fallback. counting, when set, narrows whose agree counts to the agents that it lists now (and that held no write),
+# for the verdicts already given too; what a reader found before it left the list still holds the head. Each review task
+# of a head adds its files and lines (review_head). The excluded agents
+# come from the task record (review_excluded), and a review task with no build task that the hub holds takes no verdict,
+# unless every author of it stands in the setting reviews.authors. The trial (review_trial) keeps, for each PR and head,
+# what each rule would give, with each review's minutes and tokens. review_ok is the poster's one read (True only on a
+# pass); review_passes gives the same outcome with its reason.
 #
-# Independence: a verdict is taken, and counts at each read of the pass, only from a reader who is independent
-# of the change, and the branch name alone never says who wrote it. Each review task carries the author evidence of
-# its head (review_task_open: the commits of the range and who pushed to the branch), and review_evidence reads the
-# evidence of every review task of the head together. Not independent: an author or a Co-authored-by of any commit,
-# an agent that pushed, the agent that the branch names, and everyone that the task record refuses (review_excluded).
-# Missing or uncertain evidence (none handed over, an email or a pusher that is no agent of the team now, a branch
-# that names nobody, a review task with no build task) gives no verdict and no pass. A verdict whose review task was
-# canceled, failed or rejected is withdrawn: its agree counts no more (review_votes), and the changes and the points
-# that it asked still hold the head. All of it is read again at each count (review_outcome), so evidence that comes
-# after a verdict takes its pass away.
+# Independence: a verdict is taken, and counts at each read of the pass, only from a reader who is independent of the
+# change, and the branch name alone never says who wrote it. Each review task carries the author evidence of its head
+# (review_task_open: the base, the commits of the range and who could have pushed to the branch), and review_evidence
+# reads the evidence of every review task of the head together. Not independent: an author, a committer or a
+# Co-authored-by of any commit, an agent that could have pushed, each agent that the branch names, and everyone that the
+# task record refuses (review_excluded). Missing or uncertain evidence (none handed over, commits that do not lead from
+# the head to the base, an email or a pusher that is no agent of the team now, a review task with no build task) gives
+# no verdict and no pass. The setting reviews.authors lists the mails of people and sessions outside the team, which
+# write and never read: a commit of theirs is no doubt and bars nobody. A verdict belongs to the base that its review
+# task read: after another base of the same head its agree counts no more, and its reader may read again. What a reader
+# found is not lost with the base (review_votes): a point to fix before activation holds the head on every base, also
+# when its reader agrees again without it, so only a new head ends it; changes hold until their reader reads the base in
+# force; and a base that comes back brings back what each reader said of it, until that reader reads it again. A verdict
+# whose review task was canceled, failed or rejected is withdrawn: its agree counts no more and answers no changes of
+# its reader (review_votes), and the changes and the points that it asked still hold the head. All of it is read again
+# at each count (review_outcome), so evidence that comes after a verdict takes its pass away.
+#
+# The opener (review_rota_pass, hub/triggers.py) opens the review tasks by itself. It asks these same functions, so
+# there is one rule of who wrote a change and not two: what it hands over goes through review_task_fields, and
+# review_evidence and review_head take that row beside the kept ones, before anybody is asked to read. What it cannot
+# open it holds, with one line that says why (review_hold_key), and while the opener is on a held head has no pass
+# (review_outcome). The setting reviews.opener switches it on and names its readers (review_opener_check).
 
-REVIEW_RULES = ("one_small_two_rest", "two_all")
+REVIEW_RULES = ("one_small_two_rest", "two_all", "by_kind")
 REVIEWS_DEFAULT = {"rule": "one_small_two_rest", "small_lines": 150,
                    "boundary": ["fleet.py", "owner_mcp.py", "hub/*", "api/owner_*"], "second_family": [],
-                   "counting": None}
+                   "counting": None, "routine": []}
+# The files that hold this rule: they always take two reads, whatever the setting says, and no entry of routine may
+# cover one. hub/triggers.py starts the opener of the reviews, and review_poster.py posts what review_ok says.
+REVIEW_RULE_FILES = ("hub/tasks.py", "hub/db.py", "hub/settings.py", "hub/github.py", "hub/triggers.py",
+                     "review_poster.py")
+REVIEW_OPENER_DEFAULT = {"readers": [], "from": 1, "open_each": 2}
+REVIEW_KINDS = ("routine", "sensitive")
+REVIEW_KIND_LINE = re.compile(r"\bkind\b[^:\n]*:([^\n]*)", re.I)       # "Kind: sensitive" in a PR's text
+REVIEW_PLAIN = (".md", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf")    # every other file counts as a program file
+REVIEW_TEST_FILE = "test_*.py"
+REVIEW_OWNER_PATTERN = re.compile(r"(?:\\.|[^\s\\])+")     # of a line of CODEOWNERS; "\ " is a space of the path
 REVIEW_TWO_READ = "@two_read"       # second_family's word for every PR that needs two reads
 REVIEW_REPO = "founderizer-gate/founderizer-source"
 REVIEW_HEAD = re.compile(r"[0-9a-f]{40}")
-REVIEW_BRANCH = re.compile(r"(?:feat|fix|chore)/([a-z0-9-]+)")
 REVIEW_FINDINGS_MAX = 50
 # The class of each point that a reader gives: blocking (the PR may not merge),
 # before_activation (it may merge only once this is fixed, so an agree that carries one is held, never a pass) and
@@ -3554,12 +3581,16 @@ REVIEW_FINDINGS_MAX = 50
 REVIEW_POINT_CLASSES = ("blocking", "before_activation", "small")
 REVIEW_FINDING_CHARS = 4000
 REVIEW_AGENT_MAIL = "@fleet.invalid"        # the helper writes a commit of an agent as <agent>@fleet.invalid
-# A runtime's own Co-Authored-By line names the model: it is no author and no doubt, unless an agent has that name.
-REVIEW_RUNTIME_MAILS = frozenset({"noreply@anthropic.com"})
+# A runtime's own Co-Authored-By line, by its mail: the runtime, and the names that the line gives the model
+# (lifecycle.RUNTIMES, "coauthor"). It is no author and no doubt, unless an agent has that name; review_runtime_agents
+# says whom it bars.
+REVIEW_RUNTIME_LINES = {line["mail"]: (name, re.compile(rf"{re.escape(line['name'])}(\s.*)?", re.I))
+                        for name, line in ((n, e.get("coauthor")) for n, e in RUNTIMES.items()) if line}
+REVIEW_WEB_MAIL = "noreply@github.com"      # GitHub's own committer of a commit made on its website: nobody, no doubt
+REVIEW_MAIL = re.compile(r"[^@\s<>]+@[^@\s<>]+")
 REVIEW_COAUTHOR = re.compile(r"co-authored-by\s*:", re.I)
 REVIEW_COAUTHOR_LINE = re.compile(r"co-authored-by\s*:[^<>]*<([^<>\s]+)>", re.I)
 REVIEW_COAUTHOR_NAME = re.compile(r"co-authored-by\s*:\s*([^<>]*?)\s*<", re.I)
-REVIEW_RUNTIME_NAME = re.compile(r"claude(\s.*)?", re.I)   # the name of the runtime's own co-author line
 REVIEW_WITHDRAWN = ("canceled", "failed", "rejected")       # a review task in one of these: its agree counts no more
 REVIEW_COMMITS_MAX = 2000
 REVIEW_MESSAGE_CHARS = 20000
@@ -3587,22 +3618,28 @@ def reviews_check(value):
     lines = out["small_lines"]
     if isinstance(lines, bool) or not isinstance(lines, int) or lines < 0:
         raise ValueError("small_lines must be a whole number from 0")
-    for key in ("boundary", "second_family"):
+    for key in ("boundary", "second_family", "routine"):
+        words = key == "second_family"
         if not isinstance(out[key], list) or not all(isinstance(g, str) and g for g in out[key]):
             raise ValueError(f"{key} must be a list of path globs" +
-                             (f", or {REVIEW_TWO_READ} for every PR that needs two reads" if key != "boundary" else ""))
+                             (f", or {REVIEW_TWO_READ} for every PR that needs two reads" if words else ""))
         for g in out[key]:          # a glob that matches no path that git lists would switch the rule off in silence
             if g != g.strip() or g.startswith(("/", "./")) or g.endswith("/") or \
-                    (g.startswith("@") and (key == "boundary" or g != REVIEW_TWO_READ)):
+                    (g.startswith("@") and not (words and g == REVIEW_TWO_READ)):
                 raise ValueError(f"{key} has {g[:60]!r}, which can match no changed file: a glob is a path from the "
                                  f"top folder of the code as git lists it, with no outer spaces, no leading / or ./ and "
                                  f"no trailing /" + (f"; {REVIEW_TWO_READ} is the one word that starts with @"
-                                                     if key != "boundary" else "; it has no word that starts with @"))
+                                                     if words else "; it has no word that starts with @"))
+    for g in out["routine"]:
+        held = next((f for f in REVIEW_RULE_FILES if fnmatch.fnmatchcase(f, g)), None)
+        if held:
+            raise ValueError(f"routine has {g[:60]!r}, which covers {held}: a file that holds the review rule itself "
+                             f"always takes two reads")
     if out["counting"] is not None and (not isinstance(out["counting"], list) or
                                         not all(isinstance(a, str) and a for a in out["counting"])):
         raise ValueError("counting must be a list of the names of reviewer agents")
     return dict(out, boundary=list(out["boundary"]), second_family=list(out["second_family"]),
-                counting=None if out["counting"] is None else list(out["counting"]))
+                routine=list(out["routine"]), counting=None if out["counting"] is None else list(out["counting"]))
 
 
 def reviews_setting():
@@ -3621,6 +3658,147 @@ def reviews_setting():
     except ValueError as e:
         return dict(json.loads(json.dumps(REVIEWS_DEFAULT)), rule="two_all", second_family=[REVIEW_TWO_READ],
                     refused=True, problem=str(e))
+
+
+def review_authors_check(value, names):
+    """A value of reviews.authors, the mails of people and sessions outside the team that write commits and never give
+    a review, as a set in small letters, or ValueError that names the entry by its number (a mail is personal data). No
+    entry may stand for a reader: none that names an agent of `names`, a runtime that writes a co-author line of its
+    own (REVIEW_RUNTIME_LINES), an app's bot (every agent pushes as one), or that is a noreply mail or the helper's own
+    form."""
+    if not isinstance(value, list) or not all(isinstance(m, str) and REVIEW_MAIL.fullmatch(m) for m in value):
+        raise ValueError("must be a list of the mails of people and sessions outside the team")
+    for n, mail in enumerate(value, 1):
+        local = mail.lower().rpartition("@")[0]
+        named = next((w for w in review_mail_names(mail) if w in names), None)
+        words = set(re.split(r"[^a-z0-9]+", local))
+        runtime = next((r for r, _ in REVIEW_RUNTIME_LINES.values() if r in words), None)
+        why = f"names the agent {named}" if named else f"names the runtime {runtime}" if runtime else \
+            "is the mail of an app" if local.endswith("[bot]") else \
+            "is a noreply mail" if {"noreply", "no-reply"} & set(review_mail_names(mail)) else \
+            "is of the form in which the fleet writes its agents" if mail.lower().endswith(REVIEW_AGENT_MAIL) else None
+        if why:
+            raise ValueError(f"entry {n} {why}: only a mail of one person or one session outside the team may stand "
+                             f"there, because its commits bar no reader")
+    return frozenset(m.lower() for m in value)
+
+
+def review_opener_check(value):
+    """A value of reviews.opener, the switch of the opener of the reviews (review_rota_pass, hub/triggers.py), over
+    REVIEW_OPENER_DEFAULT, or ValueError that names what is wrong. readers: the agents that it asks to read, in that
+    order; an empty list is off. from: the first pull request number that it looks at. open_each: as many open review
+    tasks as it gives one reader. A name that is no agent of the team is only never asked, as in counting, so that a
+    rename or a removal of an agent is never refused for it."""
+    if not isinstance(value, dict):
+        raise ValueError(f"must be an object of {', '.join(REVIEW_OPENER_DEFAULT)}")
+    unknown = sorted(str(k) for k in set(value) - set(REVIEW_OPENER_DEFAULT))
+    if unknown:
+        raise ValueError(f"has the unknown key {', '.join(repr(k[:40]) for k in unknown)}; its keys are "
+                         f"{', '.join(REVIEW_OPENER_DEFAULT)}")
+    out = dict(REVIEW_OPENER_DEFAULT, **value)
+    if not isinstance(out["readers"], list) or not all(isinstance(a, str) and a for a in out["readers"]):
+        raise ValueError("readers must be a list of the names of reviewer agents")
+    if type(out["from"]) is not int or out["from"] < 1:
+        raise ValueError("from must be the number of a pull request")
+    if type(out["open_each"]) is not int or not 1 <= out["open_each"] <= 10:
+        raise ValueError("open_each must be a whole number from 1 to 10")
+    return dict(out, readers=list(out["readers"]))
+
+
+def review_routine_check(routine):
+    """ValueError for an entry of `routine` that the running team does not have yet and that shares a path with
+    CODEOWNERS, or that cannot be told, because the hub was handed no CODEOWNERS yet (the newest of
+    review_tasks.owners). A pattern of CODEOWNERS that fits at any depth (AGENTS.md) shares one with nearly every
+    folder: it refuses only the entry that it covers whole. And an entry that the team has already is not refused, so
+    that a later CODEOWNERS never stops the owner's other changes. In both cases review_two_why still asks two reads
+    for each path that CODEOWNERS covers."""
+    if DB is None:
+        return              # no hub runs here (verify.py reads a file's rules only)
+    stored = (team_read().get("settings") or {}).get("reviews.required")
+    had = stored.get("routine") if isinstance(stored, dict) else None
+    new = [g for g in routine if not isinstance(had, list) or g not in had]
+    if not new:
+        return
+    row = read_row("SELECT owners FROM review_tasks WHERE repo=? AND owners IS NOT NULL "
+                   "ORDER BY created DESC, task DESC LIMIT 1", (REVIEW_REPO,))
+    if row is None:
+        raise ValueError("routine cannot be checked yet: Founderizer reads CODEOWNERS with a pull request's first "
+                         "review")
+    owned = next((g for g in new for o in review_owned_globs(row["owners"])
+                  if (fnmatch.fnmatchcase(g, o) if o.startswith("*") else review_globs_meet(g, o))), None)
+    if owned:
+        raise ValueError(f"routine has {owned[:60]!r}, and CODEOWNERS covers a path of it too: such a place always "
+                         f"takes two reads")
+
+
+@functools.lru_cache(maxsize=64)
+def review_owned_globs(text):
+    """The patterns of the CODEOWNERS `text` as fnmatch globs, wider than GitHub where unsure: an entry with no owner
+    counts too, and * also crosses a slash. A leading or inner slash anchors at the top folder, a pattern with none
+    fits at any depth, a folder holds all that is in it, and `**/` fits no folder too. One with more than five `**/`
+    covers all that is under its beginning, the text before the first of them."""
+    out = {}
+    for line in text.splitlines():
+        m = REVIEW_OWNER_PATTERN.match(line.strip())
+        if m is None or m.group(0).startswith("#"):
+            continue
+        raw = re.sub(r"\\(.)", r"\1", m.group(0))
+        cut = raw.strip("/").replace("[", "[[]").split("**/")      # a [ is itself there, and a class in an fnmatch glob
+        if cut == [""]:
+            continue
+        if len(cut) > 6:            # too many ways to write it out
+            out[cut[0] + "*"] = None
+            continue
+        for keep in itertools.product(("**/", ""), repeat=len(cut) - 1):        # each `**/` kept, or gone
+            glob = "".join(x + y for x, y in zip(cut, (*keep, "")))
+            for start in ("",) if "/" in raw.rstrip("/") else ("", "*/"):
+                out.update(dict.fromkeys((start + glob + "/*",) if raw.endswith("/") else
+                                         (start + glob, start + glob + "/*")))
+    return tuple(out)
+
+
+def review_codeowned(path, text):
+    """True when an entry of the CODEOWNERS `text` covers `path`."""
+    return any(fnmatch.fnmatchcase(path, g) for g in review_owned_globs(text))
+
+
+def review_glob_marks(glob):
+    """An fnmatch glob as its marks: "*" (any run), None (any one character; a [class] counts as that) and
+    characters."""
+    out, i = [], 0
+    while i < len(glob):
+        c, i = glob[i], i + 1
+        if c == "[":
+            end = glob.find("]", i + (2 if glob[i:i + 1] == "!" else 1))
+            if end > 0:
+                inner, i = glob[i:end], end + 1
+                out.append(("c", inner) if len(inner) == 1 else ("any",))
+                continue
+        out.append(("run",) if c == "*" else ("any",) if c == "?" else ("c", c))
+    return out
+
+
+def review_globs_meet(one, two):
+    """True when some path could match both fnmatch globs."""
+    a, b = review_glob_marks(one), review_glob_marks(two)
+    for x, y in zip(a, b):          # most pairs part before the first wildcard
+        if x[0] != "c" or y[0] != "c":
+            break
+        if x != y:
+            return False
+    row = [False] * (len(b) + 1)    # row[j]: what is left of `one` and b[j:] can match one text
+    for i in range(len(a), -1, -1):
+        old, row = row, [False] * (len(b) + 1)
+        for j in range(len(b), -1, -1):
+            if i == len(a) and j == len(b):
+                row[j] = True
+            elif i < len(a) and a[i] == ("run",):
+                row[j] = old[j] or j < len(b) and row[j + 1]
+            elif j < len(b) and b[j] == ("run",):
+                row[j] = row[j + 1] or i < len(a) and old[j]
+            elif i < len(a) and j < len(b):
+                row[j] = (("any",) in (a[i], b[j]) or a[i] == b[j]) and old[j + 1]
+    return row[0]
 
 
 def review_maker(agent):
@@ -3682,16 +3860,6 @@ def review_excluded(task):
     return out
 
 
-def review_branch_agent(branch):
-    """The agent that a PR's branch names (feat|fix|chore/<agent>-<slug>), the longest name of the team that fits, or
-    None."""
-    m = REVIEW_BRANCH.fullmatch(str(branch or ""))
-    if not m:
-        return None
-    named = [a for a in agents() if m.group(1) == a or m.group(1).startswith(a + "-")]
-    return max(named, key=len) if named else None
-
-
 def review_agent_of(word):
     """The agent of the team now that `word` names, or None: an agent's name, or the email that the helper writes its
     commits with (<agent>@fleet.invalid), in any case of letters."""
@@ -3699,6 +3867,67 @@ def review_agent_of(word):
     if word.endswith(REVIEW_AGENT_MAIL):
         word = word[:-len(REVIEW_AGENT_MAIL)]
     return word if word and word in agents() else None
+
+
+def review_mail_names(mail):
+    """The words of `mail` that can name an agent: the part before the @, and each +-part of it, in small letters."""
+    local = str(mail or "").strip().lower().rsplit("@", 1)[0]
+    return tuple(w for w in dict.fromkeys((local, *local.split("+"))) if w)
+
+
+def review_authors_of(mail):
+    """Every agent of the team now that a commit's `mail` names: by the helper's own form, and by the part before the @
+    and each +-part of that at any domain. It only ever bars readers more."""
+    team = agents()
+    return {w for w in (review_agent_of(mail), *review_mail_names(mail)) if w in team}
+
+
+def review_mail_known(mail):
+    """True when `mail` is of a domain that nobody can own: the helper's own, or another of the reserved names (RFC
+    2606)."""
+    domain = str(mail or "").strip().lower().rpartition("@")[2]
+    return domain.endswith((".invalid", ".test", ".example")) or domain in ("example.com", "example.net", "example.org")
+
+
+def review_branch_agents(branch):
+    """Every agent of the team whose name begins a part of the branch's name, whatever the prefix: ci/<agent>-<slug>,
+    feat/<agent>/<slug>. A name goes to its end: "adam" in a branch does not name "ada"."""
+    return {a for a in agents() for part in str(branch or "").lower().split("/")
+            if part.startswith(a) and not part[len(a):len(a) + 1].isalnum()}
+
+
+def review_runtime_agents(mail, authors):
+    """The agents that a runtime's own co-author line can stand for, when one of the commit's `authors` (the agents that
+    its author's mail names) is an agent of another runtime: every agent of the line's runtime, because one of them may
+    have written it. On a commit of agents of the same runtime, or of a listed outside author, it is the author's own
+    line."""
+    runtime, team = REVIEW_RUNTIME_LINES[mail][0], agents()
+    if all((team.get(a) or {}).get("runtime") == runtime for a in authors):
+        return set()
+    return {a for a, x in team.items() if x.get("runtime") == runtime}
+
+
+def review_outsiders():
+    """The mails of the setting reviews.authors now (review_authors_check). A value that the check refuses is as none:
+    then their commits are a doubt again."""
+    stored = team_read().get("settings")
+    try:
+        return review_authors_check(stored["reviews.authors"], agents())
+    except (KeyError, TypeError, ValueError):
+        return frozenset()
+
+
+def review_opener():
+    """(the setting reviews.opener now, None) while the opener of the reviews is on, else (None, why it is off): None
+    without the setting or with no reader in it, and the check's words when review_opener_check refuses the value."""
+    stored = team_read().get("settings")
+    if not isinstance(stored, dict) or "reviews.opener" not in stored:
+        return None, None
+    try:
+        found = review_opener_check(stored["reviews.opener"])
+    except ValueError as e:
+        return None, str(e)
+    return (found if found["readers"] else None), None
 
 
 def review_agents_in(name):
@@ -3709,110 +3938,175 @@ def review_agents_in(name):
     return {a for a in agents() if f"-{a}-" in words}
 
 
+def review_coauthors(message):
+    """(name, mail in small letters) of every Co-authored-by line of a commit's `message`; "" for a part that cannot be
+    read."""
+    out = []
+    for line in map(str.strip, message.splitlines()):
+        if REVIEW_COAUTHOR.match(line):
+            mail, name = REVIEW_COAUTHOR_LINE.fullmatch(line), REVIEW_COAUTHOR_NAME.match(line)
+            out.append((name.group(1) if name else "", mail.group(1).lower() if mail else ""))
+    return out
+
+
 def review_evidence_check(commits, pushers):
     """ValueError when the author evidence handed to review_task_open has the wrong shape. None is "not handed over",
-    which is kept and gives no pass. commits: a list of {"sha": 40 hex, "author": the author's email, "message": the
-    whole commit message}, those three keys and no other; pushers: a list of names or emails."""
+    which is kept and gives no pass. commits: a list of {"sha": 40 hex, "author" and "committer": their emails,
+    "message": the whole commit message, "parents": the SHAs of its parents}, those five keys and no other; pushers: a
+    list of names or emails."""
     if commits is not None:
         if not isinstance(commits, list) or len(commits) > REVIEW_COMMITS_MAX or not all(
-                isinstance(c, dict) and set(c) == {"sha", "author", "message"} and isinstance(c["sha"], str) and
-                REVIEW_HEAD.fullmatch(c["sha"]) and isinstance(c["author"], str) and isinstance(c["message"], str) and
-                len(c["message"]) <= REVIEW_MESSAGE_CHARS for c in commits):
+                isinstance(c, dict) and set(c) == {"sha", "author", "committer", "message", "parents"} and
+                all(isinstance(c[k], str) for k in ("sha", "author", "committer", "message")) and
+                REVIEW_HEAD.fullmatch(c["sha"]) and len(c["message"]) <= REVIEW_MESSAGE_CHARS and
+                review_shas(c["parents"]) for c in commits):
             raise ValueError("commits is a list of the commits of the PR's range, each {sha (40 characters), author "
-                             "(the author's email), message} and nothing else")
+                             "and committer (their emails), message, parents (the 40-character SHAs)} and nothing else")
     if pushers is not None:
         if not isinstance(pushers, list) or not all(isinstance(p, str) for p in pushers):
             raise ValueError("pushers is a list of the names or emails of those that pushed to the PR's branch")
 
 
-def review_commits_whole(shas, head):
-    """Why the commits of a range, by their full SHAs `shas`, are no whole evidence of `head`, or None when they are:
-    each SHA a 40-character id, no SHA twice, and `head` among them. The one check of a range for the store
-    (review_evidence, on every row as stored) and for the rota before it opens a review task."""
-    shas = list(shas or ())
-    head = str(head or "").lower()
-    if not all(isinstance(s, str) and REVIEW_HEAD.fullmatch(s) for s in shas):
-        return "a commit of it has no full SHA"
-    if len(set(shas)) != len(shas):
+def review_shas(value):
+    """True when `value` is a list of full commit SHAs."""
+    return isinstance(value, list) and all(isinstance(s, str) and REVIEW_HEAD.fullmatch(s) for s in value)
+
+
+def review_commits_whole(commits, head, base, older=()):
+    """Why `commits` (review_evidence_check has their shape) are no whole evidence of `head` over `base`, or None when
+    they are: no commit twice, `head` among them, and git's own chain with no gap: each parent of each commit is in the
+    list, or is `base`, or is one of `older` (commits below the base that a merge of the base branch left as parents),
+    and from the head the parents lead to every commit of the list and to the base. The one check of a range, for the
+    store (review_evidence, on every row as stored) and for the opener before it opens a review task."""
+    head, base = str(head or "").lower(), str(base or "")
+    if not REVIEW_HEAD.fullmatch(base):
+        return "the base that it was read against was not handed over"
+    held = {c["sha"]: c["parents"] for c in commits or ()}
+    if len(held) != len(commits or ()):
         return "a commit of it is handed over twice"
-    if head not in shas:
+    if head not in held:
         return f"the commits handed over do not hold its head {head[:12]}"
+    edge = {base, *older}
+    if edge & set(held):
+        return "a commit of it is its own base"
+    for sha, parents in held.items():
+        gap = next((p for p in parents if p not in held and p not in edge), None)
+        if not parents:
+            return f"commit {sha[:12]} follows no commit"
+        if gap:
+            return f"commit {sha[:12]} follows {gap[:12]}, which was not handed over: the list has a gap"
+    seen, todo = set(), [head]
+    while todo:
+        sha = todo.pop()
+        if sha not in seen:
+            seen.add(sha)
+            todo.extend(held.get(sha, ()))
+    if set(held) - seen:
+        return "the list holds a commit that does not lead to its head"
+    if base not in seen:
+        return f"the commits handed over do not lead to its base {base[:12]}"
     return None
 
 
-def review_evidence(repo, pr, head):
-    """Who wrote PR `pr` of `repo` at `head`, from the evidence of every review task of that head together, read now:
-    {"doubt": why the hub cannot tell who wrote the change, or None; "authors", "coauthors", "pushers", "named": sets
-    of agents; "excluded": the agents that the task record refuses}. A doubt is: a branch that names nobody of the
-    team, a review task with no build task that the hub holds, no commits or no pushers handed over (None or empty),
-    commits that do not hold `head`, or hold one commit twice (review_commits_whole), and an author, a Co-authored-by
-    or a pusher that is no agent of the team now, or a Co-authored-by whose name and email are two different agents
-    of the team. The name of every Co-authored-by line is read, and each agent among its words (review_agents_in) is
-    excluded whatever the mail. A runtime's own co-author line (REVIEW_RUNTIME_MAILS under a Claude model's name) names
-    nobody only when no agent is among its words; another name in that mail must hold a name of the team. A canceled
-    review task's evidence stays: evidence is never withdrawn."""
-    out = {"doubt": None, "authors": set(), "coauthors": set(), "pushers": set(), "named": set(), "excluded": set()}
+def review_all_outside(commits, outside):
+    """True when everyone who wrote `commits` stands in reviews.authors: each author, each committer but GitHub's own,
+    and no co-author who is an agent. Such a change has no build task."""
+    return bool(commits) and all(
+        c["author"].strip().lower() in outside and c["committer"].strip().lower() in outside | {REVIEW_WEB_MAIL} and
+        not any(review_agents_in(name) or review_authors_of(mail) for name, mail in review_coauthors(c["message"]))
+        for c in commits)
+
+
+def review_rows(repo, pr, head, new=None):
+    """The review tasks of PR `pr` of `repo` at `head`, the oldest first, and last `new` (review_task_fields), the row
+    of one that is not open yet."""
+    return read_rows("SELECT * FROM review_tasks WHERE repo=? AND pr=? AND head=? ORDER BY task", (repo, pr, head)) + \
+        ([] if new is None else [dict(new, task=math.inf)])
+
+
+def review_evidence(repo, pr, head, new=None):
+    """Who wrote PR `pr` of `repo` at `head`, from the evidence of every review task of that head together, and of `new`
+    (review_rows) when the opener asks before it opens one, read now:
+    {"doubt": why the hub cannot tell who wrote the change, or None; "authors" (committers among them), "coauthors",
+    "pushers", "named": sets of agents; "excluded": the agents that the task record refuses; "base": the base of the
+    newest review task, which is the one in force}. A doubt is: a review task with no build task that the hub holds,
+    unless every author is a listed outside author; no commits or no pushers handed over (None or empty); commits that
+    are not whole over their base (review_commits_whole); an author, a committer or a Co-authored-by that is neither an
+    agent of the team now nor in reviews.authors, or that has an agent's name at a domain that a stranger can own; a
+    pusher that is no agent of the team now, also one whose mail stands in reviews.authors; and a Co-authored-by whose
+    name and email are two different agents. A mail that names two agents excludes both (review_authors_of). A branch
+    that names nobody is none: its commits say who wrote them. The name of every Co-authored-by line is read, and each
+    agent among its words (review_agents_in) is excluded whatever the mail. A runtime's own co-author line
+    (REVIEW_RUNTIME_LINES) that names no agent bars every agent of that runtime when the commit's author is an agent of
+    another one (review_runtime_agents), and any other name in that mail must hold a name of the team. A canceled review
+    task's evidence stays: evidence is never withdrawn."""
+    out = {"doubt": None, "authors": set(), "coauthors": set(), "pushers": set(), "named": set(), "excluded": set(),
+           "base": None}
     doubts = []
-    rows = read_rows("SELECT * FROM review_tasks WHERE repo=? AND pr=? AND head=? ORDER BY task", (repo, pr, head))
+    rows = review_rows(repo, pr, head, new)
+    outside = review_outsiders()
+
+    def wrote(kind, sha, mail, what):
+        """The agents that `mail` names, put into out[kind]; what cannot be told is a doubt."""
+        who = review_authors_of(mail)
+        out[kind] |= who
+        if not who and mail.strip().lower() not in outside:
+            doubts.append(f"commit {sha[:12]} has {what} that is no agent of the team")
+        elif who and not review_mail_known(mail):
+            doubts.append(f"commit {sha[:12]} has {what} with an agent's name at a domain that a stranger can own")
+        return who
+
     for task in rows:
-        named = review_branch_agent(task["branch"])
-        if named is None:
-            doubts.insert(0, f"the branch {task['branch'] or '(none)'} names no builder of the team")
-        else:
-            out["named"].add(named)
-        if task["build_task"] is None or not read_row("SELECT 1 FROM tasks WHERE id=?", (task["build_task"],)):
-            doubts.append("a review task of it names no build task that the hub holds")
+        out["named"] |= review_branch_agents(task["branch"])
         out["excluded"] |= review_excluded(task)
         try:
             commits = json.loads(task["commits"]) if task["commits"] is not None else None
             pushers = json.loads(task["pushers"]) if task["pushers"] is not None else None
+            older = json.loads(task["older"]) if task["older"] is not None else []
+            if not review_shas(older):
+                raise ValueError("older")
             review_evidence_check(commits, pushers)
         except ValueError:
             doubts.append("its author evidence cannot be read")
             continue
-        if not commits:
-            doubts.append("no commits of it were handed over")
-        else:
-            whole = review_commits_whole([c["sha"] for c in commits], head)
-            if whole:
-                doubts.append(whole)
+        if (task["build_task"] is None or not read_row("SELECT 1 FROM tasks WHERE id=?", (task["build_task"],))) and \
+                not review_all_outside(commits, outside):
+            doubts.append("a review task of it names no build task that the hub holds")
+        whole = review_commits_whole(commits, head, task["base"], older) if commits else \
+            "no commits of it were handed over"
+        if whole:
+            doubts.append(whole)
         if not pushers:
-            doubts.append("nobody is named as having pushed it")
+            doubts.append("nobody is named who could have pushed it")
         for c in commits or []:
-            who = review_agent_of(c["author"]) if c["author"].strip().lower().endswith(REVIEW_AGENT_MAIL) else None
-            if who is None:
-                doubts.append(f"commit {c['sha'][:12]} has an author that is no agent of the team")
-            else:
-                out["authors"].add(who)
-            for line in c["message"].splitlines():
-                if not REVIEW_COAUTHOR.match(line.strip()):
-                    continue
-                found = REVIEW_COAUTHOR_LINE.fullmatch(line.strip())
-                mail = found.group(1).lower() if found else ""
-                name = REVIEW_COAUTHOR_NAME.match(line.strip())
-                name = name.group(1) if name else ""
+            sha, who = c["sha"], wrote("authors", c["sha"], c["author"], "an author")
+            if c["committer"].strip().lower() != REVIEW_WEB_MAIL:
+                wrote("authors", sha, c["committer"], "a committer")
+            for name, mail in review_coauthors(c["message"]):
                 # the team first: every agent among the words of the name is excluded, whatever the mail, also one that
-                # is named like the runtime. A mail of the team that is another agent than one of them holds; an unknown
-                # mail holds; the runtime's mail holds unless its name holds an agent or is a Claude model's.
+                # is named like the runtime
                 by_name = review_agents_in(name)
-                by_mail = review_agent_of(mail) if mail.endswith(REVIEW_AGENT_MAIL) else None
-                out["coauthors"] |= by_name | ({by_mail} - {None})
-                if mail in REVIEW_RUNTIME_MAILS:
-                    if not by_name and not REVIEW_RUNTIME_NAME.fullmatch(name):
-                        doubts.append(f"commit {c['sha'][:12]} has a Co-authored-by that is no agent of the team")
-                elif by_mail is None:
-                    doubts.append(f"commit {c['sha'][:12]} has a Co-authored-by that is no agent of the team")
-                elif by_name - {by_mail}:
-                    doubts.append(f"commit {c['sha'][:12]} has a Co-authored-by whose name and email are two "
-                                  f"different agents of the team")
+                out["coauthors"] |= by_name
+                if mail in REVIEW_RUNTIME_LINES:
+                    if not by_name:
+                        out["coauthors"] |= review_runtime_agents(mail, who)
+                        if not REVIEW_RUNTIME_LINES[mail][1].fullmatch(name):
+                            doubts.append(f"commit {sha[:12]} has a Co-authored-by that is no agent of the team")
+                    continue
+                by_mail = wrote("coauthors", sha, mail, "a Co-authored-by")
+                if by_mail and by_name - by_mail:
+                    doubts.append(f"commit {sha[:12]} has a Co-authored-by whose name and email are two different "
+                                  f"agents of the team")
         for p in pushers or []:
             who = review_agent_of(p)
             if who is None:
-                doubts.append("a pusher of it is no agent of the team")
+                doubts.append("a name that could have pushed it is no agent of the team")
             else:
                 out["pushers"].add(who)
     if not rows:
         doubts.append("it has no review task")
+    else:
+        out["base"] = max(rows, key=lambda r: (r["created"], r["task"]))["base"]
     out["doubt"] = doubts[0] if doubts else None
     return out
 
@@ -3821,11 +4115,11 @@ def review_dependent(agent, found):
     """Why `agent` is not independent of the change that `found` (review_evidence) describes, in words that go on
     after "you" or a name, or None when the evidence shows no part of the agent's in it."""
     if agent in found["authors"]:
-        return "wrote a commit of this PR"
+        return "wrote or committed a commit of this PR"
     if agent in found["coauthors"]:
-        return "are named in a Co-authored-by line of a commit of this PR"
+        return "are named in a Co-authored-by line of a commit of this PR, or run the program that one names"
     if agent in found["pushers"]:
-        return "pushed to the branch of this PR"
+        return "could have pushed to the branch of this PR"
     if agent in found["named"]:
         return "are named by the branch of this PR as its builder"
     if agent in found["excluded"]:
@@ -3833,15 +4127,45 @@ def review_dependent(agent, found):
     return None
 
 
-def review_task_open(tid, pr, head, branch, lines, files, protected=False, build_task=None, lead=None,
-                     repo=REVIEW_REPO, commits=None, pushers=None):
-    """Mark task `tid` as the review of PR `pr` of `repo` at `head`: its branch, its changed lines and files, whether it
-    touches a CODEOWNERS path (`protected`, which the opener reads), and the build task, whose owner (the builder) and
-    requester (the lead, or `lead`) may not give its verdict. Then the trial row of that head. `files` is what the
-    globs of reviews.required are matched with, and nothing else: a renamed file goes in it with its old path and its
-    new one, so that a move out of hub/ still needs what hub/* asks. `commits` and `pushers` are the author evidence
-    of the head (review_evidence_check has their shape), which the opener reads from git and GitHub: without them the
-    head takes no verdict and has no pass."""
+def review_changes_check(changes):
+    """ValueError when the changed paths handed to review_task_open have the wrong shape: a list of what `git diff
+    --raw` says of each, {"path", "old": the path before a rename or a copy, else None, "status": A, M, D, R, C or T,
+    "modes": [before, after], six digits each, 000000 where there is no file}."""
+    if not isinstance(changes, list) or not all(
+            isinstance(c, dict) and set(c) == {"path", "old", "status", "modes"} and
+            isinstance(c["path"], str) and c["path"] and c["status"] in tuple("AMDRCT") and
+            (isinstance(c["old"], str) and bool(c["old"]) if c["status"] in ("R", "C") else c["old"] is None) and
+            isinstance(c["modes"], list) and len(c["modes"]) == 2 and
+            all(isinstance(m, str) and re.fullmatch(r"[0-7]{6}", m) for m in c["modes"]) and
+            (c["modes"][0] == "000000") is (c["status"] == "A") and (c["modes"][1] == "000000") is (c["status"] == "D")
+            for c in changes):
+        raise ValueError("changes is a list of the changed paths as git diff --raw gives them, each {path, old, "
+                         "status, modes} and nothing else")
+
+
+def review_said_kind(text):
+    """What a PR's `text` says of its kind: "sensitive" when a line "Kind: ..." holds that word, "routine" when one
+    holds that and none the other, "" when it says neither, and None when no text was read."""
+    if text is None:
+        return None
+    said = {w for m in REVIEW_KIND_LINE.finditer(text) for w in re.findall(r"[a-z]+", m.group(1).lower())}
+    return next((k for k in ("sensitive", "routine") if k in said), "")
+
+
+def review_task_fields(pr, head, branch, lines, files, protected=False, build_task=None, lead=None, repo=REVIEW_REPO,
+                       commits=None, pushers=None, base=None, older=None, changes=None, owners=None, text=None):
+    """The row of review_tasks, but its task, for a review of PR `pr` of `repo` at `head`; ValueError for what has the
+    wrong shape. It holds the PR's branch, its changed lines and files, whether it touches a CODEOWNERS path
+    (`protected`, which the opener reads), and the build task, whose owner (the builder) and requester (the lead, or
+    `lead`) may not give its verdict. `files` is what the globs of reviews.required are matched with, and nothing else:
+    a renamed file goes in it with its old path and its new one, so that a move out of hub/ still needs what hub/* asks.
+    `commits` and `pushers` are the author evidence of the head (review_evidence_check has their shape): `pushers` is
+    everyone who could have pushed to the branch, not who did, which nobody records. `base` is the commit of the base
+    branch that the range starts from (git merge-base), and `older` the commits below that base which a commit of the
+    range has as a parent (git rev-list --boundary), where the base branch was merged into the PR: without them the head
+    takes no verdict and has no pass. The rule by_kind also reads `changes`, every changed path (review_changes_check;
+    None unless all of them were read), `owners`, the whole CODEOWNERS of the base, and `text`, the PR's title and
+    description: without one of them the change needs two reads."""
     head = str(head or "").lower()
     if isinstance(pr, bool) or not isinstance(pr, int) or pr < 1 or not REVIEW_HEAD.fullmatch(head) or \
             isinstance(lines, bool) or not isinstance(lines, int) or lines < 0 or \
@@ -3850,15 +4174,35 @@ def review_task_open(tid, pr, head, branch, lines, files, protected=False, build
         raise ValueError("a review task needs a repository, a PR number, a 40-character head, its changed lines and "
                          "its files")
     review_evidence_check(commits, pushers)
-    row = q1("SELECT owner, requester FROM tasks WHERE id=?", (build_task,)) if build_task is not None else None
-    builder = row["owner"] if row else None
-    lead = lead if lead is not None else (row["requester"] if row else None)
+    if base is not None and not review_shas([base]) or older is not None and not review_shas(older):
+        raise ValueError("base is the 40-character SHA that the PR's range starts from, and older a list of such SHAs")
+    if changes is not None:
+        review_changes_check(changes)
+    if not all(t is None or isinstance(t, str) for t in (owners, text)):
+        raise ValueError("owners is the text of CODEOWNERS and text the title and description of the PR")
+    row = read_row("SELECT owner, requester FROM tasks WHERE id=?", (build_task,)) if build_task is not None else None
+
+    def kept(value):
+        return None if value is None else json.dumps(value)
+
+    return {"repo": repo, "pr": pr, "head": head, "branch": str(branch or ""), "lines": lines,
+            "files": json.dumps(files), "protected": 1 if protected else 0, "build_task": build_task,
+            "lead": lead if lead is not None else (row["requester"] if row else None),
+            "builder": row["owner"] if row else None, "created": now(), "commits": kept(commits),
+            "pushers": kept(pushers), "base": base, "older": kept(older), "changes": kept(changes), "owners": owners,
+            "said": review_said_kind(text)}
+
+
+def review_task_open(tid, *args, **fields):
+    """Mark task `tid` as the review of the PR and head that `args` and `fields` give, as review_task_fields takes them,
+    and bring the trial row and the round of that head up to date."""
+    row = review_task_fields(*args, **fields)
+    repo, pr, head = row["repo"], row["pr"], row["head"]
     with transaction():
         q("INSERT INTO review_tasks(task, repo, pr, head, branch, lines, files, protected, build_task, lead, builder, "
-          "created, commits, pushers) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-          (tid, repo, pr, head, str(branch or ""), lines, json.dumps(files), 1 if protected else 0, build_task, lead,
-           builder, now(), None if commits is None else json.dumps(commits),
-           None if pushers is None else json.dumps(pushers)))
+          "created, commits, pushers, base, older, changes, owners, said) VALUES(:task, :repo, :pr, :head, :branch, "
+          ":lines, :files, :protected, :build_task, :lead, :builder, :created, :commits, :pushers, :base, :older, "
+          ":changes, :owners, :said)", dict(row, task=tid))
         review_trial_update(pr, head, repo)
         review_round_note(repo, pr, head, "new_head")
 
@@ -3867,58 +4211,156 @@ def review_task_row(tid):
     return read_row("SELECT * FROM review_tasks WHERE task=?", (tid,)) if tid else None
 
 
-def review_head(repo, pr, head):
-    """What the review tasks of PR `pr` of `repo` at `head` say of it together, or None before the first: the union of
-    their files, the largest count of lines, and protected when any of them is, so that no one task's narrower list
-    decides the rule."""
-    rows = read_rows("SELECT lines, files, protected FROM review_tasks WHERE repo=? AND pr=? AND head=? ORDER BY task",
-                     (repo, pr, head))
+def review_head(repo, pr, head, new=None):
+    """What the review tasks of PR `pr` of `repo` at `head`, and `new` (review_rows), say of it together, or None before
+    the first: the union of their files, the largest count of lines, and protected when any of them is, so that no one
+    task's narrower list decides the rule. For by_kind also: the union of their changes, each CODEOWNERS that one was
+    judged with, and what the PR's text says of its kind, each None when one task lacks it; and the readers that called
+    it sensitive, on any base."""
+    rows = review_rows(repo, pr, head, new)
     if not rows:
         return None
     files = []
     for r in rows:
         files += [f for f in json.loads(r["files"]) if f not in files]
-    return {"lines": max(r["lines"] for r in rows), "files": files, "protected": any(r["protected"] for r in rows)}
+    said = {r["said"] for r in rows}
+    return {"lines": max(r["lines"] for r in rows), "files": files, "protected": any(r["protected"] for r in rows),
+            "changes": None if any(r["changes"] is None for r in rows) else
+            [c for r in rows for c in json.loads(r["changes"])],
+            "owners": None if any(not review_owned_globs(r["owners"] or "") for r in rows) else
+            sorted({r["owners"] for r in rows}),
+            "said": None if None in said else next((k for k in ("sensitive", "routine") if k in said), ""),
+            "sensitive": [r["agent"] for r in read_rows(
+                "SELECT DISTINCT v.agent FROM review_verdicts v JOIN review_tasks rt ON rt.task=v.task WHERE rt.repo=? "
+                "AND rt.pr=? AND rt.head=? AND v.kind='sensitive' ORDER BY v.agent", (repo, pr, head))]}
 
 
-def review_needed(conf, rule, lines, files, protected):
+def review_two_why(conf, what):
+    """Why the change `what` (review_head) needs two reads under by_kind, or None when it is routine and one is enough:
+    every changed path, old and new, stands in conf's routine, none in its boundary, in CODEOWNERS or in
+    REVIEW_RULE_FILES, no program file is new, renamed, copied or gone, no file changed its mode, and neither the PR's
+    text nor a reader calls it sensitive. What was not read counts as a yes to each."""
+    if what["sensitive"]:
+        return f"{', '.join(what['sensitive'])} called it sensitive"
+    if what["said"] is None:
+        return "its text was not read"
+    if what["said"] == "sensitive":
+        return 'its text says "Kind: sensitive"'
+    if what["owners"] is None:
+        return "CODEOWNERS was not read"
+    changes = what["changes"]
+    paths = {p for c in changes or () for p in (c["path"], c["old"]) if p}
+    if not paths or set(what["files"]) - paths:
+        return "the list of its changed files was not read whole"
+    routine = conf["routine"]
+
+    def fits(path, globs):
+        return any(fnmatch.fnmatchcase(path, g) for g in globs)
+
+    for p in sorted(paths):
+        if p in REVIEW_RULE_FILES:
+            return f"{p} holds the review rule itself"
+        if not fits(p, routine):
+            return f"{p} is in no routine place"
+        if fits(p, conf["boundary"]):
+            return f"{p} is in a place of boundary"
+        if any(review_codeowned(p, text) for text in what["owners"]):
+            return f"CODEOWNERS covers {p}"
+    if what["protected"]:
+        return "CODEOWNERS covers a file of it"
+    for c in changes:
+        path, (before, after) = c["path"], c["modes"]
+        if c["status"] == "T" or "000000" not in (before, after) and before != after:
+            return f"the mode of {path} changed"
+        if {before, after} - {"000000", "100644", "100755"}:
+            return f"{path} is no plain file"
+        if c["status"] == "M" or all(p.lower().endswith(REVIEW_PLAIN) for p in (path, c["old"] or path)) and \
+                after != "100755":
+            continue
+        # a glob of routine is one for test files when it says so itself, by the name that it asks
+        if c["status"] == "A" and fits(path.rsplit("/", 1)[-1], [REVIEW_TEST_FILE]) and \
+                fits(path, [g for g in routine if g.rsplit("/", 1)[-1].startswith("test_")]):
+            continue
+        return f"{path} is a program file that is new, renamed, copied or gone"
+    return None
+
+
+def review_needed(conf, rule, lines, files, protected, routine=False):
     """(count, second) for a PR of these lines and files under `rule`: count is how many counting verdicts it needs
-    (two_all two; one_small_two_rest one under conf's small_lines with no boundary file and no CODEOWNERS path, else
-    two), and second whether one of its counting agrees must come from a second model family (conf's second_family:
-    a file that one of its globs names, or "@two_read" and a count of two)."""
+    (two_all two; one_small_two_rest one under conf's small_lines with no boundary file, no CODEOWNERS path and no file
+    of the rule itself, REVIEW_RULE_FILES, else two; by_kind one when the change is `routine`, which is
+    review_two_why's None, else two), and second whether one of its counting agrees must come from a second model family
+    (conf's second_family: a file that one of its globs names, or "@two_read" and a count of two; and by_kind with a
+    count of two, where review_outcome asks one of each family)."""
     if rule == "two_all":
         need = 2
+    elif rule == "by_kind":
+        need = 1 if routine is True else 2
     else:
-        small = lines < conf["small_lines"] and not protected and \
+        small = lines < conf["small_lines"] and not protected and not set(files) & set(REVIEW_RULE_FILES) and \
             not any(fnmatch.fnmatchcase(f, g) for f in files for g in conf["boundary"])
         need = 1 if small else 2
     globs = conf.get("second_family") or []
-    second = need >= 2 and REVIEW_TWO_READ in globs or \
+    second = need >= 2 and (REVIEW_TWO_READ in globs or rule == "by_kind") or \
         any(fnmatch.fnmatchcase(f, g) for f in files for g in globs if g != REVIEW_TWO_READ)
     return need, second
 
 
 def review_votes(conf, repo, pr, head, found):
-    """The kept verdicts of PR `pr` of `repo` at `head` that counted when given and whose readers are in conf's
-    counting list now, each a dict of task, agent, verdict, maker, findings and vote. vote is True while its agree may
-    count towards a pass: its review task is not withdrawn (REVIEW_WITHDRAWN), the evidence `found` (review_evidence)
-    leaves no doubt who wrote the change, and it shows no part of the reader's in it. The one rule of who votes now,
-    for the pass (review_outcome) and for the trial's report (review_trial)."""
-    return [dict(v, vote=v["state"] is not None and v["state"] not in REVIEW_WITHDRAWN and not found["doubt"] and
-                 review_dependent(v["agent"], found) is None)
-            for v in read_rows("SELECT v.task, v.agent, v.verdict, v.maker, v.findings, t.state FROM review_verdicts v "
-                               "LEFT JOIN tasks t ON t.id=v.task WHERE v.repo=? AND v.pr=? AND v.head=? AND "
-                               "v.counts=1 ORDER BY v.id", (repo, pr, head))
-            if conf["counting"] is None or v["agent"] in conf["counting"]]     # the list now, also for verdicts given
+    """Every kept verdict of PR `pr` of `repo` at `head`, on any base, that counted when given, the oldest first, each
+    a dict of id, task, agent, verdict, maker, findings, base, stands and vote. A reader's newer verdict on one base
+    takes the place of its older one there. stands is True for one verdict of each reader, what it says of the change
+    now: its newest of those on the base in force (the base of `found`, review_evidence) and those that ask for changes
+    on another, and without one its newest. A withdrawn agree, whose review task was taken back (REVIEW_WITHDRAWN),
+    answers nothing: it stands only for a reader that said nothing else. vote is True while that verdict stands and its
+    agree may count towards a pass: its reader is in conf's counting list now, its review task is not withdrawn and read
+    the base in force, `found` leaves no doubt who wrote the change, and it shows no part of the reader's in it. The one
+    rule of who votes now, for the pass (review_outcome), for whom the opener asks (review_rota_seats) and for the
+    trial's report (review_trial)."""
+    # by the head of the review task: a verdict's own `head` is another word once its reader gave a newer one
+    kept = read_rows("SELECT v.id, v.task, v.agent, v.verdict, v.maker, v.findings, t.state, rt.base FROM review_tasks "
+                     "rt JOIN review_verdicts v ON v.task=rt.task LEFT JOIN tasks t ON t.id=v.task WHERE rt.repo=? AND "
+                     "rt.pr=? AND rt.head=? AND v.counts=1 ORDER BY v.id", (repo, pr, head))
+
+    def listed(v):                              # by the list of now, also for a verdict that is given already
+        return conf["counting"] is None or v["agent"] in conf["counting"]
+
+    def withdrawn(v):
+        return v["state"] is None or v["state"] in REVIEW_WITHDRAWN
+
+    def in_force(v):
+        return v["base"] is not None and v["base"] == found["base"]
+
+    said = {v["id"] for v in kept if v["verdict"] == "changes" or not withdrawn(v)}
+    newest = {(v["agent"], v["base"]): v["id"] for v in kept if v["id"] in said}    # of each agent on each base
+
+    def weight(v):
+        return (v["id"] in said,
+                in_force(v) or v["verdict"] == "changes" and v["id"] == newest[v["agent"], v["base"]], v["id"])
+
+    stands = {v["agent"]: v["id"] for v in sorted(kept, key=weight)}            # and of each agent
+    return [dict(v, stands=v["id"] == stands[v["agent"]],
+                 vote=v["id"] == stands[v["agent"]] and listed(v) and in_force(v) and not withdrawn(v) and
+                 not found["doubt"] and review_dependent(v["agent"], found) is None) for v in kept]
+
+
+def review_hold_key(repo, pr, head):
+    """The kv name of the opener's hold of PR `pr` of `repo` at `head`: one line, which says what is missing and who can
+    give it (review_rota_hold). There is none when the opener has nothing to hold."""
+    return f"review_rota_hold:{repo}#{pr}@{head}"
 
 
 def review_outcome(pr, head, rule, conf=None, repo=REVIEW_REPO):
-    """(passes, reason) of PR `pr` of `repo` at `head` under `rule`: no counting 'changes', and counting agrees from as
-    many different agents as the rule needs. An agree counts only while its reader has a vote now (review_votes). A
-    changes, and a point to fix before activation, hold the head also after their reader lost its vote: what ends a
-    vote never answers what the reader found. A head whose author evidence is missing or uncertain has no pass at
-    all."""
+    """(passes, reason) of PR `pr` of `repo` at `head` under `rule`: no hold of the opener (review_hold_key), no
+    counting 'changes', and counting agrees from as many different agents as the rule needs. A hold counts only while
+    the opener is on and looks at this PR: once it does not, nobody would ever end it. An agree counts only while
+    its reader has a vote now (review_votes). A changes that stands, and a point to fix before activation of any agree,
+    hold the head also after their reader lost its vote: what ends a vote never answers what the reader found. A head
+    whose author evidence is missing or uncertain has no pass at all."""
     conf = conf or reviews_setting()
+    hold, opener = kv_get(review_hold_key(repo, pr, head)), review_opener()[0]
+    if hold is not None and opener and pr >= opener["from"]:
+        return False, f"PR {pr} at {head[:12]}: held: {hold}"
     task = review_head(repo, pr, head)
     if task is None:
         return False, f"PR {pr} has no review task at head {head[:12]}."
@@ -3926,12 +4368,13 @@ def review_outcome(pr, head, rule, conf=None, repo=REVIEW_REPO):
     if found["doubt"]:
         return False, (f"PR {pr} at {head[:12]}: the hub cannot tell who wrote the change ({found['doubt']}), so it "
                        f"has no pass.")
-    need, second = review_needed(conf, rule, task["lines"], task["files"], task["protected"])
+    two = review_two_why(conf, task) if rule == "by_kind" else None
+    need, second = review_needed(conf, rule, task["lines"], task["files"], task["protected"], two is None)
     counting = review_votes(conf, repo, pr, head, found)
-    asked = sorted({v["agent"] for v in counting if v["verdict"] == "changes"})
+    asked = sorted({v["agent"] for v in counting if v["stands"] and v["verdict"] == "changes"})
     if asked:
         return False, f"PR {pr} at {head[:12]}: changes asked by {', '.join(asked)}."
-    held = review_held(counting)
+    held = review_held(counting)            # of every agree, not only of the one that stands
     if held:
         return False, (f"PR {pr} at {head[:12]}: held: {len(held)} point{'s' if len(held) != 1 else ''} to fix "
                        f"before activation {'are' if len(held) != 1 else 'is'} open, so an agree does not pass it, "
@@ -3939,8 +4382,15 @@ def review_outcome(pr, head, rule, conf=None, repo=REVIEW_REPO):
     agreed = {v["agent"]: v["maker"] for v in counting if v["verdict"] == "agree" and v["vote"]}
     agree = len(agreed)
     said = f"PR {pr} at {head[:12]}: {min(agree, need)} of {need} counting verdicts agree ({rule})."
+    if two:
+        said += f" It needs one of each model family: {two}." + \
+            (' Its text says "Kind: routine", which lowers nothing.' if task["said"] == "routine" else "")
+    if any(v["stands"] and v["verdict"] == "agree" and v["base"] != found["base"] for v in counting):
+        said += " An agree of another base counts no more: the change needs a new read on its base of now."
     if second and not any(review_other_family(m) for m in agreed.values()):
         return False, said + " It waits for a counting agree from a second model family (not Claude)."
+    if two and "Anthropic" not in agreed.values():
+        return False, said + " It waits for a counting agree from a reader on Claude."
     return agree >= need, said
 
 
@@ -3959,19 +4409,16 @@ def review_points(findings):
 def review_held(verdicts):
     """The open points of `verdicts` (rows with agent, verdict, findings) that hold a PR, each as one line that names
     its reader, place, class and words: every point of an agree whose class is not small, a point of no known class
-    included."""
+    included. A point that one reader wrote twice, in the same words, is there once."""
     out = []
     for v in verdicts:
-        if v["verdict"] != "agree":
-            continue
-        for p in review_points(v["findings"]):
+        for p in review_points(v["findings"]) if v["verdict"] == "agree" else ():
             cls = p.get("class")
-            if cls == "small":
-                continue
-            kind = cls if cls in REVIEW_POINT_CLASSES else "of no known class"
-            out.append(f"{len(out) + 1}. {v['agent']}, {kind}, at {str(p.get('where') or '-')[:200]}: "
-                       f"{str(p.get('what') or '')[:300]}")
-    return out
+            point = (v["agent"], cls if cls in REVIEW_POINT_CLASSES else "of no known class",
+                     str(p.get("where") or "-"), str(p.get("what") or ""))
+            if cls != "small" and point not in out:
+                out.append(point)
+    return [f"{n}. {who}, {kind}, at {where[:200]}: {what[:300]}" for n, (who, kind, where, what) in enumerate(out, 1)]
 
 
 def review_passes(pr, head, repo=REVIEW_REPO):
@@ -3984,11 +4431,12 @@ def review_passes(pr, head, repo=REVIEW_REPO):
     return passed, said
 
 
-def review_ok(pr, head, repo=REVIEW_REPO):
+def review_ok(pr, head, base=None, repo=REVIEW_REPO):
     """The poster's verdict source (R4): True only when PR `pr` of `repo` passes at `head` now, and False otherwise,
-    never anything else. review_passes gives the reason."""
+    never anything else. The poster names the `base` too, and then no other base than the one in force passes.
+    review_passes gives the reason."""
     try:
-        return review_passes(pr, head, repo)[0] is True
+        return review_passes(pr, head, repo)[0] is True and base in (None, review_evidence(repo, pr, head)["base"])
     except Exception:
         return False
 
@@ -3999,10 +4447,13 @@ def review_ok(pr, head, repo=REVIEW_REPO):
 # write it). The socket opens only when that user and that folder are there, so a hub without them opens nothing and
 # says nothing. Each connection: the peer's uid first (SO_PEERCRED), before a byte of it is read: only REVIEW_USER's
 # uid, looked up at each connection, gets an answer, and every other caller (an agent's user, the hub's own, root)
-# gets {"refused"}. Then one line, {"pr": N, "head": "<40 hex>"} and nothing else, and one line back:
-# {"pr", "head", "pass"} with pass True only when review_passes says so for exactly that head, or {"error"} when the
-# records could not be read, which the poster reads as no answer. It reads in a moment of the records (state_moment,
-# through a query_only reader where the records have one) and writes nothing.
+# gets {"refused"}. Then one line, {"pr": N, "head": "<40 hex>", "base": "<40 hex>"} and nothing else, and one line
+# back: {"pr", "head", "base", "pass"} with pass True only when review_passes says so for exactly that head and the base
+# is the one in force (review_evidence), or {"error"} when the records could not be read, which the poster reads as no
+# answer. The base is the one commit that main and the head share in the poster's own clone at that moment: a change
+# that was read on another branch and is then pointed at main, with the same head, has commits that nobody read. It
+# reads in a moment of the records (state_moment, through a query_only reader where the records have one) and writes
+# nothing.
 REVIEW_USER = "founderizer-review"
 REVIEW_SOCKET_DIR = "/var/lib/founderizer-review-verdicts"
 REVIEW_SOCKET_NAME = "hub.sock"
@@ -4026,18 +4477,18 @@ def review_verdict_answer(uid, line):
     try:
         asked = json.loads(line.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        return {"refused": "send one line of JSON: {\"pr\": N, \"head\": \"<40 hex>\"}"}
-    if not isinstance(asked, dict) or set(asked) != {"pr", "head"}:
-        return {"refused": "send exactly the keys pr and head"}
-    pr, head = asked["pr"], asked["head"]
-    if type(pr) is not int or not 0 < pr < 10 ** 10 or not isinstance(head, str) or not REVIEW_HEAD.fullmatch(head):
-        return {"refused": "pr is a PR number and head a full commit id in lower case"}
+        return {"refused": "send one line of JSON: {\"pr\": N, \"head\": \"<40 hex>\", \"base\": \"<40 hex>\"}"}
+    if not isinstance(asked, dict) or set(asked) != {"pr", "head", "base"}:
+        return {"refused": "send exactly the keys pr, head and base"}
+    pr, head, base = asked["pr"], asked["head"], asked["base"]
+    if type(pr) is not int or not 0 < pr < 10 ** 10 or not review_shas([head, base]):
+        return {"refused": "pr is a PR number, and head and base are full commit ids in lower case"}
     try:
         with state_moment(quiet=True):                   # a reader that does not start writes no log line either
-            passed = review_passes(pr, head)[0] is True
+            passed = review_passes(pr, head)[0] is True and review_evidence(REVIEW_REPO, pr, head)["base"] == base
     except Exception as e:
         return {"error": f"the verdicts could not be read: {type(e).__name__}"}
-    return {"pr": pr, "head": head, "pass": passed}
+    return {"pr": pr, "head": head, "base": base, "pass": passed}
 
 
 class ReviewVerdictHandler(socketserver.StreamRequestHandler):
@@ -4114,12 +4565,12 @@ def review_trial_update(pr, head, repo=REVIEW_REPO):
     if task is None:
         return
     small = review_needed(conf, "one_small_two_rest", task["lines"], task["files"], task["protected"])[0] == 1
-    one, two = ("pass" if review_outcome(pr, head, rule, conf, repo)[0] else "wait" for rule in REVIEW_RULES)
-    q("INSERT INTO review_trial(repo, pr, head, rule, one_small_two_rest, two_all, lines, small, updated) "
-      "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(repo, pr, head) DO UPDATE SET rule=excluded.rule, "
-      "one_small_two_rest=excluded.one_small_two_rest, two_all=excluded.two_all, lines=excluded.lines, "
-      "small=excluded.small, updated=excluded.updated",
-      (repo, pr, head, conf["rule"], one, two, task["lines"], 1 if small else 0, now()))
+    given = ("pass" if review_outcome(pr, head, rule, conf, repo)[0] else "wait" for rule in REVIEW_RULES)
+    q("INSERT INTO review_trial(repo, pr, head, rule, one_small_two_rest, two_all, by_kind, lines, small, updated) "
+      "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(repo, pr, head) DO UPDATE SET rule=excluded.rule, "
+      "one_small_two_rest=excluded.one_small_two_rest, two_all=excluded.two_all, by_kind=excluded.by_kind, "
+      "lines=excluded.lines, small=excluded.small, updated=excluded.updated",
+      (repo, pr, head, conf["rule"], *given, task["lines"], 1 if small else 0, now()))
 
 
 def review_task_ended(tid):
@@ -4228,19 +4679,12 @@ def t_review_verdict(agent, a):
                         f"another PR or head is refused. A new head needs a new review task.")
     if verdict not in ("agree", "changes"):
         raise ToolError("verdict is agree or changes.")
-    named = review_branch_agent(task["branch"])
-    if named is None:
-        raise ToolError(f"The branch {task['branch'] or '(none)'} names no builder of the team as "
-                        f"feat|fix|chore/<agent>-<slug>, so no verdict on it is taken.")
-    if agent == named:
-        raise ToolError(f"The branch {task['branch']} names you as its builder, so your verdict on it is refused.")
+    if a.get("kind") not in (None, *REVIEW_KINDS):
+        raise ToolError(f"kind is {' or '.join(REVIEW_KINDS)}, or left out: nothing is kept.")
     if task["builder"] and agent == task["builder"]:
         raise ToolError("You hold the build task of this PR: you wrote the change, so your verdict on it is refused.")
     if task["lead"] and agent == task["lead"]:
         raise ToolError("You gave the build task of this PR, so your verdict on it is refused.")
-    if task["build_task"] is None or not read_row("SELECT 1 FROM tasks WHERE id=?", (task["build_task"],)):
-        raise ToolError("This review task names no build task that the hub holds, so the hub cannot tell who wrote "
-                        "the change, and no verdict on it is taken.")
     if agent in review_excluded(task):
         raise ToolError("You hold or gave a part of the build task of this PR (a subtask or a follow-up of it), so "
                         "your verdict on it is refused.")
@@ -4250,10 +4694,19 @@ def t_review_verdict(agent, a):
     part = review_dependent(agent, found)
     if part:
         raise ToolError(f"You {part}, so you are not independent of it and your verdict on it is refused.")
+    if task["base"] != found["base"]:
+        raise ToolError(f"{tref(tid)} reads this head on the base {task['base'][:12]}, and its base is "
+                        f"{found['base'][:12]} now: that needs a new review task.")
     if read_row("SELECT 1 FROM review_verdicts WHERE task=?", (tid,)):
         raise ToolError(f"{tref(tid)} has its verdict already: one verdict for each review task.")
-    if read_row("SELECT 1 FROM review_verdicts WHERE repo=? AND pr=? AND head=? AND agent=?", (repo, pr, head, agent)):
-        raise ToolError(f"You gave a verdict on PR {pr} at {head[:12]} already: one verdict for each agent of a head.")
+    last = read_row("SELECT v.at FROM review_verdicts v JOIN review_tasks rt ON rt.task=v.task WHERE rt.repo=? AND "
+                    "rt.pr=? AND rt.head=? AND rt.base=? AND v.agent=? ORDER BY v.id DESC LIMIT 1",
+                    (repo, pr, head, task["base"], agent))
+    # a review of another base since then: that base was in force, and this one came back, so it is read again
+    if last and not read_row("SELECT 1 FROM review_tasks WHERE repo=? AND pr=? AND head=? AND base<>? AND created>?",
+                             (repo, pr, head, task["base"], last["at"])):
+        raise ToolError(f"You gave a verdict on PR {pr} at {head[:12]} already: one verdict for each agent of a head "
+                        f"on one base.")
     findings = review_findings(a.get("findings"), verdict)
     # The session's start is when the hub made its attempt (attempts.created), before the session runs: its first call
     # (attempts.started) can come after a switch that did not wait for it while it sat idle. No time: maker unknown.
@@ -4268,19 +4721,26 @@ def t_review_verdict(agent, a):
     counts = level not in ("write", "deploy") and listed
     why = "counts" if counts else (f"advisory: {agent} holds {level} on {repo}" if listed else
                                    f"advisory: {agent} is not in the counting list of reviews.required")
+    old = read_row("SELECT id, task FROM review_verdicts WHERE repo=? AND pr=? AND head=? AND agent=?",
+                   (repo, pr, head, agent))
     with transaction():
+        if old:         # the table holds one verdict of an agent under `head`: its older one stays, and still tells
+            q("UPDATE review_verdicts SET head=? WHERE id=?", (f"{head}@{old['task']}", old["id"]))
         q("INSERT INTO review_verdicts(task, repo, pr, head, agent, verdict, findings, counts, why, started, at, "
-          "tokens, maker) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "tokens, maker, kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
           (tid, repo, pr, head, agent, verdict, json.dumps(findings), 1 if counts else 0, why,
-           t["started"] or t["created"], now(), review_tokens(tid, agent), maker))
+           t["started"] or t["created"], now(), review_tokens(tid, agent), maker, a.get("kind")))
         review_trial_update(pr, head, repo)
         if verdict == "changes":
             review_round_note(repo, pr, head, "changes", key=f"changes@{head}:{agent}")
+    if a.get("kind") == "sensitive":
+        REVIEW_ROTA_STATE["soon"] = True        # the opener looks at once: the change may need a second reader now
     said = f"Your verdict on PR {pr} at {head[:12]} is kept: {verdict}" + \
         ("." if counts else f". It is advisory and does not count: you hold {level} on {repo}." if listed else
          ". It is advisory and does not count: you are not in the counting list of the setting reviews.required.")
     whole = review_head(repo, pr, head)
-    if counts and review_needed(conf, conf["rule"], whole["lines"], whole["files"], whole["protected"])[1] \
+    routine = conf["rule"] == "by_kind" and review_two_why(conf, whole) is None
+    if counts and review_needed(conf, conf["rule"], whole["lines"], whole["files"], whole["protected"], routine)[1] \
             and not review_other_family(maker):
         runtime = (agents().get(agent) or {}).get("runtime") or "none"
         said += (f" This PR needs an agree from a second model family, and this session began before your switch to "

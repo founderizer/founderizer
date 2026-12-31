@@ -734,6 +734,7 @@ class Columns(unittest.TestCase):
                         "(hub.limit_freed)",
         "lost:": "a task", "mcp_renew:": "an MCP server: the manager's notice that its access ended or ends soon",
         "name_told:": "a machine", "owner_pin:": "a machine", "park_ended:": "a reminder",
+        "review_rota_hold:": "a pull request and its head: why the opener of the reviews holds it",
         "row_floor:": "a table", "screen_frozen:": "a task", "screen_limit:": "a task", "screen_question:": "a task",
         "question_record:": "a task",
         "removal_kept:": "a task: open work of a removed person, whose result goes to the owner (hub.chat_result)",

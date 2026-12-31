@@ -566,6 +566,227 @@ def github_tokens(repos, agent=None):
     return tokens, errors
 
 
+# ---------------------------------------------------------------- what the opener of the reviews reads
+#
+# The opener (review_rota_pass, hub/triggers.py) reads one repository: its open pull requests into main and, for each,
+# what review_task_fields (hub/tasks.py) takes of the change. ReviewReader is its client, with a token for that one
+# repository and for reading alone, so that it can write nothing there. Every read is a GET. What GitHub does not give
+# whole is None, never an empty or a cut value: the check then asks two readers, or holds. What it does not answer at
+# all is ReviewUnread, which names the piece, and the opener then opens nothing for that change.
+REVIEW_READ_PAGES = 30          # pages of 100: GitHub lists at most 3,000 files of a pull request
+REVIEW_NO_FILE = "000000"       # the mode of a path where git has no file, as git diff --raw writes it
+
+
+class ReviewUnread(Exception):
+    """A piece of a pull request that GitHub did not give. The message names it and is safe to show."""
+
+
+class ReviewReader:
+    """GitHub's REST API for one repository, by GET alone, with the read token of `agent`, one of the readers: the one
+    that its own CI waits use (ci_token, hub/sweeps.py), so a hub whose door holds the App's key has it too."""
+
+    def __init__(self, repo, agent):
+        self.repo, self.agent = repo, agent
+
+    def get(self, path):
+        for again in (True, False):
+            try:
+                return github_call("GET", f"/repos/{self.repo}{path}", self.token())
+            except GitHubError as e:
+                if e.status != 401 or not again:
+                    raise
+                with CI_TOKENS_LOCK:    # GitHub took the token back before its hour ended: one new one
+                    CI_TOKENS.pop((self.agent, self.repo), None)
+
+    def runs(self, commit):
+        """The GitHub Actions runs of `commit`, as a CI wait reads them (ci_runs_read, hub/sweeps.py)."""
+        kind, runs, _, words = ci_runs_read(self.repo, commit, self.token())
+        if kind != "read":
+            raise GitHubError(words)
+        return runs
+
+    def token(self):
+        # github_call looks at this limit itself; the door and the read of the runs do not
+        if time.monotonic() >= getattr(GITHUB_UNTIL, "at", float("inf")):
+            raise GitHubError("no time left to ask GitHub")
+        return ci_token(self.agent, self.repo)
+
+
+@contextlib.contextmanager
+def review_piece(what):
+    """Around the read of one piece: a call that failed, or an answer of another shape, is a ReviewUnread of it."""
+    try:
+        yield
+    except GitHubError as e:
+        raise ReviewUnread(f"{what} ({e})") from None
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+        raise ReviewUnread(f"{what} (its answer has another shape)") from None
+
+
+def review_read_sha(value):
+    """`value` when it is a full commit SHA, else ValueError."""
+    if not isinstance(value, str) or not REVIEW_HEAD.fullmatch(value):
+        raise ValueError("no commit")
+    return value
+
+
+def review_read_open(client):
+    """(main's commit, the open pull requests into main, the oldest first), each {"pr", "head", "branch", "fork": its
+    branch is in another repository, "text": its title and description, "labels": their names in small letters}."""
+    with review_piece("the commit of main"):
+        main = review_read_sha(client.get("/git/ref/heads/main")["object"]["sha"])
+    found = {}
+    with review_piece("the list of the open pull requests"):
+        for page in range(1, REVIEW_READ_PAGES + 1):
+            rows = client.get(f"/pulls?state=open&base=main&sort=created&direction=asc&per_page=100&page={page}")
+            for r in rows:
+                head = r["head"]
+                found[int(r["number"])] = {
+                    "pr": int(r["number"]), "head": review_read_sha(head["sha"]), "branch": str(head["ref"]),
+                    "fork": (head["repo"] or {"full_name": ""})["full_name"].lower() != client.repo.lower(),
+                    "text": f"{r['title']}\n\n{r['body'] or ''}",
+                    "labels": [label["name"].lower() for label in r["labels"]]}
+            if len(rows) < 100:
+                return main, list(found.values())
+    raise ReviewUnread("the list of the open pull requests (it is longer than the hub reads)")
+
+
+def review_read_gone(client, pr):
+    """True when GitHub says that pull request `pr` is closed or goes into another branch than main."""
+    with review_piece("its state"):
+        got = client.get(f"/pulls/{pr}")
+        return got["state"] == "closed" or got["base"]["ref"] != "main"
+
+
+def review_read_pull(client, main, pull, kept):
+    """What the open pull request `pull` (review_read_open) changes on `main`: review_read_range's {"commits", "base",
+    "older"} and, once it has a base, review_read_files' {"lines", "files", "changes", "owners"}. A commit never
+    changes, so `kept`, the dict of this pull request from one pass to the next, holds the last answer of each with
+    the two commits that it is of. A range whose commits GitHub did not give whole is asked for again at each pass."""
+    def once(kind, start, read):
+        if kept.get(kind, (None,))[0] != (start, pull["head"]):
+            kept[kind] = ((start, pull["head"]), read())
+        return kept[kind][1]
+
+    if "range" in kept and kept["range"][1]["commits"] is None:
+        del kept["range"]
+    span = once("range", main, lambda: review_read_range(client, main, pull["head"]))
+    if span["base"] is None or span["commits"] is None:
+        return dict(span)
+    return dict(span, **once("files", span["base"],
+                             lambda: review_read_files(client, pull["pr"], span["base"], pull["head"])))
+
+
+def review_read_checks(client, head):
+    """How the GitHub Actions runs of commit `head` stand, a key of REVIEW_ROTA_CHECKS (hub/triggers.py): ci_end's word
+    ("completed": each one ended, and none without success), "running" before that, and "none" when it has no run."""
+    with review_piece("its checks"):
+        runs = client.runs(head)
+    return ci_end(runs) or ("running" if runs else "none")
+
+
+def review_read_range(client, main, head):
+    """The commits of `head` that `main` lacks, as review_evidence_check takes them ("commits", None when GitHub gave
+    not each of them whole), the one commit where the two meet ("base", as git merge-base --all gives it; None when
+    they meet at more than one) and "older", the commits below that base which a commit of the range follows (git
+    rev-list --boundary)."""
+    commits, base, total, page = [], None, None, 0
+    with review_piece("its commits"):
+        while total is None or len(commits) < total <= REVIEW_COMMITS_MAX:
+            page += 1
+            got = client.get(f"/compare/{main}...{head}?per_page=100&page={page}")
+            total, base = int(got["total_commits"]), review_read_sha(got["merge_base_commit"]["sha"])
+            if not got["commits"]:
+                break
+            commits += [{"sha": c["sha"], "author": (c["commit"]["author"] or {}).get("email"),
+                         "committer": (c["commit"]["committer"] or {}).get("email"),
+                         "message": c["commit"]["message"], "parents": [p["sha"] for p in c["parents"]]}
+                        for c in got["commits"]]
+        held = {c["sha"] for c in commits}
+        try:
+            review_evidence_check(commits, None)
+            whole = len(commits) == len(held) == total
+        except ValueError:
+            whole = False
+        if not whole:
+            return {"commits": None, "base": base, "older": None}
+        older = sorted({p for c in commits for p in c["parents"]} - held - {base})
+        for p in older:
+            if client.get(f"/compare/{base}...{p}?per_page=1")["ahead_by"] != 0:
+                # A parent that leads out of the range and not below the base. When main has it, main and head meet
+                # there too, and which of the two the change is read against would be a guess. When main lacks it, it
+                # is a commit of the change that GitHub's list leaves out.
+                if client.get(f"/compare/{main}...{p}?per_page=1")["ahead_by"] != 0:
+                    return {"commits": None, "base": base, "older": None}
+                return {"commits": commits, "base": None, "older": None}
+    return {"commits": commits, "base": base, "older": older}
+
+
+def review_read_files(client, pr, base, head):
+    """What pull request `pr` changes between `base` and `head`: "lines" (added and deleted), "files" (every changed
+    path, the old one of a rename too), "changes" (as git diff --raw gives them: review_changes_check has their shape)
+    and "owners", the whole CODEOWNERS of the base. The paths and modes come from git's own trees of the two commits,
+    and which of them is a rename from GitHub's list of the files. "changes" is None unless the trees, that list and
+    GitHub's count of the files say the same: a list that was cut looks whole by itself."""
+    with review_piece("its size"):
+        got = client.get(f"/pulls/{pr}")
+        if got["head"]["sha"] != head:
+            raise ReviewUnread("its files (it has a new head since the list was read)")
+        lines, count = int(got["additions"]) + int(got["deletions"]), int(got["changed_files"])
+    listed = []
+    with review_piece("the list of its files"):
+        for page in range(1, REVIEW_READ_PAGES + 1):
+            rows = client.get(f"/pulls/{pr}/files?per_page=100&page={page}")
+            for r in rows:
+                old = str(r["previous_filename"]) if r["status"] in ("renamed", "copied") else None
+                listed.append((str(r["filename"]), old, r["status"]))
+            if len(rows) < 100:
+                break
+    before, after = (review_read_tree(client, sha) for sha in (base, head))
+    paths = {p for path, old, _ in listed for p in (path, old) if p}
+    if before is None or after is None:
+        return {"lines": lines, "files": sorted(paths), "changes": None, "owners": None}
+    moved = {p for p in {*before, *after} if before.get(p) != after.get(p)}
+    changes = []
+    for path, old, status in listed:
+        was, is_now = before.get(old or path, (REVIEW_NO_FILE,))[0], after.get(path, (REVIEW_NO_FILE,))[0]
+        letter = {"renamed": "R", "copied": "C"}.get(status) or (
+            "A" if was == REVIEW_NO_FILE else "D" if is_now == REVIEW_NO_FILE else
+            "T" if was[:3] != is_now[:3] else "M")
+        changes.append({"path": path, "old": old, "status": letter, "modes": [was, is_now]})
+    same = len(listed) == count == len({path for path, _, _ in listed}) and \
+        {path for path, _, _ in listed} | {old for _, old, status in listed if status == "renamed"} == moved
+    try:
+        review_changes_check(changes)
+    except ValueError:
+        same = False
+    return {"lines": lines, "files": sorted(paths | moved), "changes": changes if same else None,
+            "owners": review_read_owners(client, before)}
+
+
+def review_read_tree(client, sha):
+    """{path: (mode, object)} of every file of commit `sha`, or None when GitHub cuts the tree."""
+    with review_piece(f"the files of commit {sha[:12]}"):
+        got = client.get(f"/git/trees/{sha}?recursive=1")
+        if got["truncated"] is not False:
+            return None
+        return {str(e["path"]): (str(e["mode"]), str(e["sha"])) for e in got["tree"] if e["type"] != "tree"}
+
+
+def review_read_owners(client, tree):
+    """The text of the CODEOWNERS that GitHub reads in `tree` (review_read_tree): the first of its three places. Empty
+    when there is none, and None when it is no text."""
+    at = next((tree[p] for p in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS") if p in tree), None)
+    if at is None:
+        return ""
+    with review_piece("CODEOWNERS"):
+        data = base64.b64decode(client.get(f"/git/blobs/{at[1]}")["content"])
+    try:
+        return data.decode()
+    except UnicodeDecodeError:
+        return None
+
+
 # What the hub's GitHub App reaches (owner feature integrations): the repositories of each of its installations, read
 # with that installation's own token. A repository grant outside them is marked in GET /ui/team, GET /ui/resources and
 # the receipt of POST /ui/team/repos, with the GitHub page where the owner adds it. An App cannot add a repository to

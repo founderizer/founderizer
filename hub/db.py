@@ -1204,15 +1204,16 @@ CREATE TABLE IF NOT EXISTS readiness_agent_reads(project TEXT NOT NULL, environm
 -- reviews.required would give now, which the owner's cards read.
 CREATE TABLE IF NOT EXISTS review_tasks(task INTEGER PRIMARY KEY, repo TEXT NOT NULL, pr INTEGER NOT NULL,
   head TEXT NOT NULL, branch TEXT NOT NULL, lines INTEGER NOT NULL, files TEXT NOT NULL, protected INTEGER NOT NULL,
-  build_task INTEGER, lead TEXT, builder TEXT, created REAL NOT NULL, commits TEXT, pushers TEXT);
+  build_task INTEGER, lead TEXT, builder TEXT, created REAL NOT NULL, commits TEXT, pushers TEXT, base TEXT,
+  older TEXT, changes TEXT, owners TEXT, said TEXT);
 CREATE INDEX IF NOT EXISTS review_task_head ON review_tasks(repo, pr, head);
 CREATE TABLE IF NOT EXISTS review_verdicts(id INTEGER PRIMARY KEY, task INTEGER NOT NULL UNIQUE, repo TEXT NOT NULL,
   pr INTEGER NOT NULL, head TEXT NOT NULL, agent TEXT NOT NULL, verdict TEXT NOT NULL, findings TEXT NOT NULL,
-  counts INTEGER NOT NULL, why TEXT NOT NULL, started REAL, at REAL NOT NULL, tokens INTEGER, maker TEXT,
+  counts INTEGER NOT NULL, why TEXT NOT NULL, started REAL, at REAL NOT NULL, tokens INTEGER, maker TEXT, kind TEXT,
   UNIQUE(repo, pr, head, agent));
 CREATE TABLE IF NOT EXISTS review_trial(repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL,
   rule TEXT NOT NULL, one_small_two_rest TEXT NOT NULL, two_all TEXT NOT NULL, lines INTEGER NOT NULL,
-  small INTEGER NOT NULL, updated REAL NOT NULL, PRIMARY KEY(repo, pr, head));
+  small INTEGER NOT NULL, updated REAL NOT NULL, by_kind TEXT, PRIMARY KEY(repo, pr, head));
 -- Review rounds (kit item W1-6, hub/tasks.py "review rounds"): for each PR, its newest head, the head that a 'changes'
 -- verdict or a CI failure sent back, and two counters; each event once, by its key.
 CREATE TABLE IF NOT EXISTS review_rounds(repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL,

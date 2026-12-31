@@ -1045,6 +1045,10 @@ def web_hosts(value):
 #   reviewer          an agent of it can be a marked reviewer of release_server/reviewers/DUTY.md (the root command
 #                     reviewer-setup refuses another): the duty is written for one program (its sessions' settings,
 #                     and the sign-in and the transcripts that the review host's read-back reads)
+#   coauthor          the Co-authored-by line that the program writes by itself under a commit that it makes: its mail,
+#                     and the word that its name begins with (the model may follow). The review check reads by it that
+#                     a program helped and not who (hub/tasks.py, REVIEW_RUNTIME_LINES). None where the fleet knows no
+#                     such line: there it is a stranger's, and a change with it waits
 #   acp_adapter       the name of its adapter in acp_programs.py, which holds what the program does in its own way:
 #                     the session's folder and files, the road of the system text, the sign that its tools are there,
 #                     the tokens of a turn, its limit and its failures, and a tool call's own name. No other file
@@ -1137,6 +1141,7 @@ RUNTIMES = {
         "acp_auth": None, "acp_quiet": None, "acp_models": None, "acp_allowance": None, "key_env": None,
         "own_env": None, "pinned": False, "continues": True, "acp_adapter": None, "chat_versions": None,
         "reviewer": False,
+        "coauthor": {"mail": "codex@users.noreply.github.com", "name": "codex"},
     },
     "claude": {
         "label": "Claude Code",
@@ -1266,6 +1271,7 @@ RUNTIMES = {
         "acp_auth": None, "acp_quiet": None, "acp_models": None, "acp_allowance": None, "key_env": None,
         "own_env": None, "pinned": False, "continues": True, "acp_adapter": None, "chat_versions": None,
         "reviewer": True,
+        "coauthor": {"mail": "noreply@anthropic.com", "name": "claude"},
     },
     # Grok Build, for SpaceXAI, through ACP. Each fact of it and of OpenCode below was read from the program at its
     # pin, against a stand-in model with no account (step 0 of the AI providers build spec, 12 November 2026).
@@ -1344,6 +1350,7 @@ RUNTIMES = {
         "acp_adapter": "grok",
         "chat_versions": ("1.0.77",),   # the live test of 30 November 2026 (Door's read of piece 1, MUST 2)
         "reviewer": False,
+        "coauthor": None,
     },
     # OpenCode, for each other API key and for the owner's own model server, through ACP.
     "opencode": {
@@ -1406,6 +1413,7 @@ RUNTIMES = {
         "acp_adapter": "opencode",
         "chat_versions": (),
         "reviewer": False,
+        "coauthor": None,
     },
 }
 # Claude's extension in the Chrome Web Store, the browser of a runtime with browser_tabs (offer_extension).
@@ -1426,7 +1434,7 @@ RUNTIME_FACTS = ("label", "maker", "driver", "acp_command", "can", "full_access"
                  "conversation_denied", "manager_denied", "task_opening", "starts_idle", "token_weights", "memory_off",
                  "acp_auth", "acp_quiet", "acp_models", "acp_allowance", "key_env", "own_env", "pinned", "continues",
                  "acp_adapter", "own_hosts", "tool_pictures", "plan_lines", "account_refusals",
-                 "names_own_records", "keychain_sign_in", "chat_versions", "reviewer")
+                 "names_own_records", "keychain_sign_in", "chat_versions", "reviewer", "coauthor")
 
 
 # The session reuse rule (AUTONOMY.md P9.10) and its setting (section 4), one object in team.json "settings":

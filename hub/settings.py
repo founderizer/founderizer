@@ -1198,6 +1198,7 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
     shared_ok: the breaches of one OS user for each agent that may stay (os_user_rule), by default those of the
     reference team; browser_ok the same for a Browser box on Linux with the Shell box off (browser_rule)."""
     import ipaddress
+    change = kept is None and browser_ok is None    # an edit of the running team, and no start, restore or rename
     if not isinstance(team, dict) or not isinstance(team.get("agents"), dict) or not team["agents"]:
         raise ValueError("team.json needs agents")
     addresses, hub_conf = team.get("addresses"), team.get("hub")
@@ -1328,13 +1329,26 @@ def validate_team(team, kept=None, shared_ok=None, browser_ok=None):
                 raise ValueError(f"Settings for {key}: {e}") from None
     if "reviews.required" in settings:          # not in SETTINGS, so no owner route shows it (hub/tasks.py, T-12930)
         try:
-            reviews_check(settings["reviews.required"])
+            required = reviews_check(settings["reviews.required"])
+            if change:
+                review_routine_check(required["routine"])
         except ValueError as e:
             raise ValueError(f"settings reviews.required {e}") from None
+    if "reviews.authors" in settings:           # likewise
+        try:
+            review_authors_check(settings["reviews.authors"], team.get("agents") or {})
+        except ValueError as e:
+            raise ValueError(f"settings reviews.authors {e}") from None
+    if "reviews.opener" in settings:            # likewise
+        try:
+            review_opener_check(settings["reviews.opener"])
+        except ValueError as e:
+            raise ValueError(f"settings reviews.opener {e}") from None
     for key in settings:                        # a misspelt name would leave the check at its default in silence
-        if key not in SETTINGS and key != "reviews.required" and \
+        if key not in SETTINGS and key not in ("reviews.required", "reviews.authors", "reviews.opener") and \
                 str(key).lower().replace("_", ".").replace("-", ".").startswith("review"):
-            raise ValueError(f"settings has {str(key)[:40]!r}, which is no setting: did you mean reviews.required?")
+            raise ValueError(f"settings has {str(key)[:40]!r}, which is no setting: did you mean reviews.required, "
+                             f"reviews.authors or reviews.opener?")
     facts = team.get("runtime_facts", {})       # AUTONOMY.md P10: only the runtimes and facts this code knows
     if not isinstance(facts, dict):
         raise ValueError("runtime_facts must map runtimes to the facts the owner set for them")
