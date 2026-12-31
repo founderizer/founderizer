@@ -131,6 +131,7 @@ says that the manager holds no credential of ours.
 """
 import argparse
 import base64
+import collections
 import contextlib
 import datetime
 import errno
@@ -1188,6 +1189,144 @@ def firewall_script(kept=()):
             'echo "kept=$kept"\n')
 
 
+UFW_READ = "LC_ALL=C.UTF-8 ufw status verbose 2>/dev/null"      # the rules of an active firewall and its defaults
+UFW_CONF = "/etc/ufw/ufw.conf"          # which says whether the firewall is on
+# One rule on incoming traffic in that answer: where to, what the rule does, where from. Rules on outgoing and routed
+# traffic (OUT, FWD) let nothing in to this machine.
+UFW_RULE = re.compile(r"(\S.*?)\s+(ALLOW|LIMIT|DENY|REJECT) IN\s+(\S.*?)\s*$")
+UFW_PORTS = re.compile(r"([0-9]+(?::[0-9]+)?(?:,[0-9]+(?::[0-9]+)?)*)(?:/([a-z]+))?$")
+# The name of an application profile in brackets, which may hold any word, "DENY IN" too. ufw's own marks are no name.
+UFW_NAME = re.compile(r" \((?!v6\)|log\)|log-all\))[^()]*(\(v6\))?\)")
+UFW_ADDRESS = re.compile(r"(.+?)(?:/([a-z][a-z0-9]*))?$")      # with a protocol behind it when no side names a port
+# A source of so many public addresses that it is the internet: 2000::/3, any address with /0, a mask with holes.
+UFW_WIDE = re.compile(r"[^f].*/0*[1-7]$|.*/(?:0+|[0-9]+\..*)$")
+# Sources that no caller from the internet has: private networks, Tailscale's addresses, loopback and link-local.
+UFW_PRIVATE = [ipaddress.ip_network(one) for one in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "fc00::/7",
+    "fe80::/10", "::1/128")]
+# What ufw's rules let in from the internet. `ssh`: True, False, or None when it cannot be told. `ports`: the other
+# ports, in words. `kept`: the ports with this installer's own comment. `more`: a rule can let in more than these.
+# `some`: a rule lets in public addresses that it names, which are not the whole internet.
+Openings = collections.namedtuple("Openings", "ssh ports kept more some")
+
+
+def ufw_side(text):
+    """One side of a rule of `ufw status verbose`, such as "22/tcp (OpenSSH)", "Anywhere (v6) on eth0" or "10.0.0.2
+    443/tcp": (address or None for anywhere, ports as (first, last) or None for every port, protocol or "", network
+    card or "")."""
+    where, _on, card = re.sub(r" \(.*\)", "", text).partition(" on ")
+    address, ports, proto = None, None, ""
+    for word in where.split():
+        found = UFW_PORTS.match(word)
+        if found:
+            ports = [tuple(int(n) for n in (part.split(":") * 2)[:2]) for part in found.group(1).split(",")]
+            proto = found.group(2) or ""
+        else:
+            address, proto = UFW_ADDRESS.match(word).groups("")
+    return None if address == "Anywhere" else address, ports, proto, card.strip()
+
+
+def ufw_private(source):
+    """Whether a rule's source address or range holds no public address."""
+    try:
+        net = ipaddress.ip_network(source, strict=False)
+    except ValueError:
+        return False
+    return any(net.version == one.version and net.subnet_of(one) for one in UFW_PRIVATE)
+
+
+def ufw_openings(run, ssh_ports=("22",)):
+    """What the rules of an active firewall let in from the internet, by UFW_READ, as Openings; None when that gives no
+    such answer. A read that fails stops no step: the rules stand already, and only the words need it. The first rule
+    that matches decides, as in ufw, for IPv4 and IPv6 apart, and a default that allows is a last rule that lets
+    everything in. With no `ssh_ports`, nobody could read SSH's port, so each TCP port that a rule lets in can be SSH.
+
+    A rule for one source address or range is not the internet (a range as wide as UFW_WIDE is) but `some` of it, unless
+    the addresses are private. A rule on Tailscale's card or loopback is neither. A rule that lets in from some source
+    ports alone lets everybody in, because a client chooses its own port, and for the same reason a rule that closes for
+    some source ports closes nothing. A rule for another network card, or to one address of this machine, can be either:
+    `more`, and `ssh` None when it lets SSH in.
+
+    Not seen: rules that are not ufw's, Docker's too; rules in ufw's own before.rules and after.rules, which `ufw status
+    verbose` does not print; and a comment with a line end in it whose second line has the form of a rule, which only
+    root can write."""
+    try:
+        code, text, _err = run(UFW_READ)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    if code != 0:
+        return None
+    default = re.search(r"(?m)^Default: (allow|deny|reject) \(incoming\)", text)
+    if not default or not re.search(r"(?m)^Status: active$", text):
+        return None
+    lines = text.splitlines()
+    if default.group(1) == "allow":
+        lines += ["Anywhere  ALLOW IN  Anywhere"] + ["Anywhere (v6)  ALLOW IN  Anywhere (v6)"] * ("(v6)" in text)
+    ssh, shut, spans, kept, more, some = False, [], {}, [], False, False
+
+    def closed(six, proto, first, last):
+        return any((six, proto) == rule[:2] and rule[2] <= first and last <= rule[3] for rule in shut)
+
+    for line in lines:
+        rule, _hash, comment = line.partition(" # ")
+        found = UFW_RULE.match(UFW_NAME.sub(r" \1", rule))
+        if not found:
+            continue
+        to, does, source = found.groups()
+        address, ports, proto, card = ufw_side(to)
+        client, client_ports, client_proto, _ = ufw_side(source)
+        allows, unsure, proto = does in ("ALLOW", "LIMIT"), bool(card or address), proto or client_proto
+        part = client and not UFW_WIDE.match(client)
+        if card == "lo" or card.startswith("tailscale") or (part and ufw_private(client)) or (
+                (client or client_ports) and not allows):
+            continue
+        # ufw marks both sides of an IPv6 rule that names no address; one mark alone is a profile with the name "v6"
+        six = ":" in (client or "") + (address or "") or ("(v6)" in to and "(v6)" in source)
+        for first, last in ports or [(1, 65535)]:
+            for one in (proto,) if proto else ("tcp", "udp"):
+                if one not in ("tcp", "udp") or closed(six, one, first, last) or (unsure and not allows):
+                    continue
+                if not allows:
+                    shut.append((six, one, first, last))
+                    continue
+                if part:
+                    some = True
+                    continue
+                if one == "tcp" and not ssh_ports:
+                    ssh = None
+                if one == "tcp" and any(first <= int(port) <= last and not closed(six, one, int(port), int(port))
+                                        for port in ssh_ports):
+                    ssh = ssh or (None if unsure else True)
+                if unsure:
+                    more = True
+                elif comment.strip() == "fleet kept":
+                    kept += [f"{first}/{one}"] * (f"{first}/{one}" not in kept)
+                elif not (one == "tcp" and first == last and str(first) in ssh_ports):
+                    spans.setdefault((first, last), set()).add(one)
+    named = []
+    for (first, last), protos in spans.items():
+        udp = "tcp" not in protos
+        if ssh and udp and first == last and str(first) in ssh_ports:
+            continue        # the UDP half of a rule such as `allow 22`, which SSH does not use
+        named.append(f"every {'UDP ' * udp}port that no rule closes" if (first, last) == (1, 65535) else
+                     (str(first) if first == last else f"{first} to {last}") + "/udp" * udp)
+    return Openings(ssh, named, kept, more, some)
+
+
+def own_rules(found):
+    """The installer's words for what a firewall that was on already lets in from the internet by its own rules, from
+    ufw_openings, or "" when those rules let nothing in from there."""
+    unsure = not found or found.more or found.ssh is None
+    if found and (found.ssh or found.ports):
+        maybe = "maybe SSH or more" if found.ssh is None else "maybe more"
+        return ("and they let in from the internet: " + ", ".join(["SSH"] * bool(found.ssh) + found.ports)
+                + (f", and {maybe}. `ufw status verbose` lists them" if unsure else ""))
+    if unsure:
+        return ("but this step cannot tell whether they let in SSH or another port from the internet. `ufw status "
+                "verbose` lists them")
+    return "and they let some internet addresses in. `ufw status verbose` lists them" if found.some else ""
+
+
 # sshd's privilege separation folder on Debian and Ubuntu. While it is missing, sshd's own checks (`sshd -t`, `sshd -T`)
 # stop with "Missing privilege separation directory: /run/sshd" before they say anything of sshd's files. On Ubuntu
 # 24.04 and 26.04 SSH starts from ssh.socket, and the folder is ssh.service's own (RuntimeDirectory): systemd removes it
@@ -1200,6 +1339,23 @@ SSHD_RUN = "/run/sshd"
 # its file as not taken. A port is never a setting of a Match block, so the connection changes no port that the read
 # names. hub.sh and join.sh read SSH's port with the same words.
 SSHD_READ = "sshd -T -C user=root,host=localhost,addr=127.0.0.1"
+
+
+def sshd_ports(run):
+    """SSH's ports by SSHD_READ: (those that sshd answers on, those of its `port` lines); none when sshd says none. A
+    `port` line is only the default for an address without a port: with `ListenAddress 0.0.0.0:2222` and no Port, sshd
+    prints "port 22" and "listenaddress 0.0.0.0:2222", and answers on 2222 alone (OpenSSH 9.6, 30 December 2026).
+
+    The words use the first. The firewall step closes port 22 and the second alone, because the port of a
+    `listenaddress` line is SSH's on that address only: a website can hold the same port on another one, and a socket of
+    systemd can stand on another address than sshd's files say. So SSH on such a port stays open to the internet while
+    systemd alone holds it, and the words say so. (What sshd's own process holds, public_listeners leaves out itself.)
+
+    Not seen: a port that only a hand-made ssh.socket names (its ListenStream)."""
+    read = f"{SSHD_READ} 2>/dev/null | sed -n 's/^port //p; s/^listenaddress \\([^ ]*\\).*/\\1/p'"
+    said = (run(read)[1] or "").split()
+    ports = [one for one in said if ":" not in one]
+    return [one.rpartition(":")[2] for one in said if ":" in one] or ports, ports
 
 
 def sshd_folder(root=""):
@@ -1239,6 +1395,8 @@ def firewall(check=False, run=None, cloud_hub=None, cloud_worker=None, private_i
     the owner's Mac reaches SSH on that address.
     A machine whose firewall was off keeps open the ports that answered from the internet before
     (`public_listeners`): a VPS that a customer already uses keeps its website.
+    The machine's own rules stay, also those that a firewall that was off had stored: they count again once it is on.
+    The last line names what they let in from the internet (`ufw_openings`), or says that it cannot tell.
     Safe to run again. Returns "set" or "would set"."""
     if cloud_hub is not None or cloud_worker is not None:
         return cloud_firewall(cidr=cloud_hub, hub_ip=cloud_worker, iface=private_iface, own_ip=private_ip,
@@ -1273,8 +1431,8 @@ def firewall(check=False, run=None, cloud_hub=None, cloud_worker=None, private_i
     _code, listening, _err = run("ss -H -ltnup 2>/dev/null")
     if not check:
         sshd_folder()       # without it `sshd -T` names no port, and SSH on a port of its own would stay open
-    _code, ports, _err = run(f"{SSHD_READ} 2>/dev/null | sed -n 's/^port //p'")
-    kept = public_listeners(listening, ssh_ports={"22", *(ports or "").split()})
+    ports, defaults = sshd_ports(run)
+    kept = public_listeners(listening, ssh_ports={"22", *defaults})
     if check:
         say(f"  would let everything on tailscale0 in, deny other incoming traffic, remove the public SSH rule of an "
             f"earlier Founderizer, and turn the firewall on: SSH then reaches this machine at {ip} only"
@@ -1284,8 +1442,11 @@ def firewall(check=False, run=None, cloud_hub=None, cloud_worker=None, private_i
     if code != 0:
         raise Stop(f"the firewall could not be set: {(err or out).strip()[-300:]}")
     said = kv(out)
-    removed, stayed = said.get("removed", "0"), said.get("kept", "").split()
-    say(f"the firewall is on: incoming traffic over the private network only, SSH included, at {ip}"
+    found = ufw_openings(run, ports)
+    removed, stayed = said.get("removed", "0"), found.kept if found else said.get("kept", "").split()
+    own = own_rules(found)
+    say((f"the firewall is on. Your own rules stay, {own}. On the private network this machine is at {ip}" if own else
+         f"the firewall is on: incoming traffic over the private network only, SSH included, at {ip}")
         + (f"; these ports stay open as they were: {', '.join(stayed)}" if stayed else "")
         + (f"; the public SSH rule of an earlier Founderizer is removed ({removed} lines)" if removed != "0" else ""))
     return "set"
@@ -3059,6 +3220,49 @@ def harden_part(name, part, *args):
         return f"{name} stays as it is: this part stopped ({type(e).__name__}: {one_line(str(e)) or 'no words'})"
 
 
+def passwords_stay(run, root=""):
+    """Whether sshd may let somebody in with a password: by its files, and where those say no
+    (`lifecycle.sshd_keys_only`), by sshd's own answer for root, because the read of the files stops at the first Match
+    block, which can turn passwords on again."""
+    if not lifecycle.sshd_keys_only(root + lifecycle.SSHD_CONFIG):
+        return True
+    try:
+        code, out, _err = run(SSHD_READ)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return False
+    return code == 0 and any(f"{key} yes" in out.lower().splitlines() for key in lifecycle.SSHD_PASSWORDS)
+
+
+def harden_ssh_words(check, run, root=""):
+    """harden_ssh, and its words. Where password login may stay and the firewall's own rules let SSH in from the internet
+    (`ufw_openings`), the words say so: anybody there can then try passwords. Where that cannot be told, they say that
+    too. The firewall step ran before this one, so a firewall that is off gets no word here."""
+    line = harden_ssh(check, run, root)
+    if line.startswith(("SSH takes keys only", "would make SSH take keys only", "SSH: OpenSSH does not run")):
+        return line
+    if not passwords_stay(run, root):
+        return line
+    try:
+        with open(root + UFW_CONF, encoding="utf-8", errors="replace") as f:
+            if not re.search(r"(?mi)^ENABLED=[\"']?yes\b", f.read()):
+                return line
+    except OSError:
+        return line
+    try:
+        ports = sshd_ports(run)[0]
+    except (subprocess.SubprocessError, OSError, ValueError):
+        ports = []          # what was done to SSH stands, and so do its words
+    found = ufw_openings(run, ports)
+    if found and found.ssh:
+        risk = "Your own firewall rules let SSH in from the internet, so anybody there can try passwords."
+    elif not found or found.ssh is None:
+        risk = ("This step cannot tell whether your own firewall rules let SSH in from the internet. If they do, "
+                "anybody there can try passwords.")
+    else:
+        return line
+    return line.rstrip(".") + ". " + risk
+
+
 def harden(service_user="fleet", check=False, run=None, root="", account=None):
     """The server's own hardening, which the join takes after its firewall (the owner, 3 November 2026: Add server
     ends at the baseline, for any user): SSH takes keys only with no X11 forwarding, npm takes no package version
@@ -3069,7 +3273,7 @@ def harden(service_user="fleet", check=False, run=None, root="", account=None):
     other part (harden_part): none of them stops the join, and the server's own reading
     (lifecycle.Lifecycle.security) tells the hub what holds. Returns the lines that it said."""
     run = run or _shell
-    said = [harden_part("SSH", harden_ssh, check, run, root),
+    said = [harden_part("SSH", harden_ssh_words, check, run, root),
             harden_part("npm's rule", harden_npm, service_user, check, root, account),
             harden_part("Tailscale", harden_tailscale, check, run),
             harden_part("swap", harden_swap, check, run, root),

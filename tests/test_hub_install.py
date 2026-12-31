@@ -2103,6 +2103,46 @@ tcp   LISTEN 0      128    [::ffff:127.0.0.1]:6379          [::]:*    users:(("r
 """
 
 
+# `ufw status verbose` as ufw 0.36.2's own printer gives it, for a firewall that its owner set up before the install:
+# application profiles, a limit, a list and a range of ports, a rule for one source address, a rule that closes, a log
+# mark, a comment, and the IPv6 rules after the IPv4 ones.
+UFW_OF_AN_OWNER = """\
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+Anywhere on tailscale0     ALLOW IN    Anywhere                   # fleet tailscale
+22/tcp (OpenSSH)           ALLOW IN    Anywhere                  
+2222/tcp                   LIMIT IN    Anywhere                  
+80,443/tcp (Nginx Full)    ALLOW IN    Anywhere                  
+53/udp                     ALLOW IN    Anywhere                  
+60000:61000/udp            ALLOW IN    Anywhere                  
+5432/tcp                   ALLOW IN    203.0.113.4               
+3306                       DENY IN     Anywhere                  
+8443/tcp                   ALLOW IN    Anywhere                   (log) # our app # 2
+9000                       ALLOW IN    Anywhere                  
+Anywhere (v6) on tailscale0 ALLOW IN    Anywhere (v6)              # fleet tailscale
+22/tcp (OpenSSH (v6))      ALLOW IN    Anywhere (v6)             
+80,443/tcp (Nginx Full (v6)) ALLOW IN    Anywhere (v6)             
+53/udp (v6)                ALLOW IN    Anywhere (v6)             
+3306 (v6)                  DENY IN     Anywhere (v6)             
+
+123                        ALLOW OUT   Anywhere                  
+
+22 on eth1                 ALLOW FWD   Anywhere on eth0          
+"""
+
+
+def shell_of_sshd(script, said):
+    """`script`, a read of sshd's settings with its whole shell, on a machine whose `sshd -T` prints `said`."""
+    done = subprocess.run(["sh", "-c", f"sshd() {{ printf %s {shlex.quote(said)}; }}\n{script}"], capture_output=True,
+                          text=True, timeout=60)
+    return done.returncode, done.stdout.strip(), done.stderr.strip()
+
+
 class Firewall(unittest.TestCase):
     """hubsetup.py firewall: incoming traffic over the private network only, SSH included. Both installers call it as
     their firewall step, and a machine that an earlier installer set up takes it once, as root, in its own checkout.
@@ -2251,6 +2291,307 @@ class Firewall(unittest.TestCase):
         self.assertEqual([r for r in rules if not r["v6"]], [self.rule("22/tcp"),
                                                             self.rule("Anywhere on tailscale0", "fleet tailscale")])
         self.assertNotIn("stay open", said.getvalue())
+
+    # The step's last line. Until 30 December 2026 it said "incoming traffic over the private network only, SSH
+    # included" on every machine, also where the firewall's own rules, which stay, let SSH in from the internet.
+    PRIVATE_ONLY = ("Founderizer: the firewall is on: incoming traffic over the private network only, SSH included, "
+                    "at 100.90.1.2")
+    CANNOT_TELL = ("Founderizer: the firewall is on. Your own rules stay, but this step cannot tell whether they let "
+                   "in SSH or another port from the internet. `ufw status verbose` lists them. On the private network "
+                   "this machine is at 100.90.1.2")
+
+    SSH_AS_IT_COMES = "port 22\nlistenaddress [::]:22\nlistenaddress 0.0.0.0:22\n"
+    # `ListenAddress 0.0.0.0:2222` with no Port line, as sshd of OpenSSH 9.6 prints it: it answers on 2222 alone
+    SSH_IN_LISTENADDRESS = "port 22\naddressfamily any\nlistenaddress 0.0.0.0:2222\n"
+
+    def last_line(self, read=None, sshd=SSH_AS_IT_COMES):
+        """The last line of the step. `read` answers in place of the stand-in's `ufw status verbose`, and `sshd` is what
+        `sshd -T` prints: the step's own shell reads it."""
+        machine = self.run_on_machine()
+
+        def run(script, timeout=120):
+            if read and script == hubsetup.UFW_READ:
+                return read()
+            return shell_of_sshd(script, sshd) if script.startswith("sshd -T") else machine(script, timeout)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(hubsetup.firewall(run=run), "set")
+        return said.getvalue().splitlines()[-1]
+
+    def openings(self, *rules, incoming="deny", ssh_ports=("22",)):
+        """ufw_openings of an active firewall with `rules`, each (to, action, from) as ufw prints them."""
+        text = f"Status: active\nDefault: {incoming} (incoming), allow (outgoing), disabled (routed)\n\n" + "".join(
+            "%-26s %-12s%-26s\n" % rule for rule in rules)
+        return hubsetup.ufw_openings(lambda script: (0, text, ""), ssh_ports)
+
+    def test_the_last_line_names_what_an_active_firewalls_own_rules_let_in(self):
+        self.machine(True, [self.rule("22/tcp"), self.rule("443/tcp"), self.rule("443/tcp", six=True)], incoming="deny")
+        self.assertEqual(self.last_line(), "Founderizer: the firewall is on. Your own rules stay, and they let in from "
+                                           "the internet: SSH, 443. On the private network this machine is at "
+                                           "100.90.1.2")
+
+    def test_the_last_line_names_a_port_with_ssh_closed_and_ssh_on_a_port_of_its_own(self):
+        self.machine(True, [self.rule("443/tcp")], incoming="deny")
+        self.assertIn("Your own rules stay, and they let in from the internet: 443. On", self.last_line())
+        self.machine(True, [self.rule("2222/tcp")], incoming="deny")
+        for sshd in ("port 2222\nlistenaddress 0.0.0.0:2222\n", self.SSH_IN_LISTENADDRESS):
+            self.assertIn("Your own rules stay, and they let in from the internet: SSH. On", self.last_line(sshd=sshd))
+        self.machine(True, [self.rule("22/tcp")], incoming="deny")
+        self.assertIn("Your own rules stay, and they let in from the internet: 22. On",
+                      self.last_line(sshd=self.SSH_IN_LISTENADDRESS), "sshd answers on 2222 alone")
+
+    def test_ssh_that_only_a_listenaddress_line_names_stays_open_and_is_named(self):
+        """systemd holds the port, so only sshd's `listenaddress` line says that it is SSH's. The step keeps it open like
+        a website's, and the words say that SSH is open. The socket can stand on another address than sshd's file says
+        (the file was edited, the socket not restarted): then a closed port would leave no way in."""
+        for address in ("0.0.0.0", "203.0.113.9"):
+            with self.subTest(address):
+                self.machine(False, [])
+                self.listening = f'tcp LISTEN 0 4096 {address}:2222 0.0.0.0:* users:(("systemd",pid=1,fd=110))\n'
+                self.assertEqual(self.last_line(sshd=self.SSH_IN_LISTENADDRESS),
+                                 "Founderizer: the firewall is on. Your own rules stay, and they let in from the "
+                                 "internet: SSH. On the private network this machine is at 100.90.1.2; these ports stay "
+                                 "open as they were: 2222/tcp")
+                self.assertEqual([r["to"] for r in self.left()["rules"] if not r["v6"]],
+                                 ["2222/tcp", "Anywhere on tailscale0"])
+
+    def test_a_website_on_a_port_that_ssh_has_on_another_address_stays_up(self):
+        """SSH on every address at 22 and on 203.0.113.10 at 443, a website on 203.0.113.9 at 443: the port is SSH's on
+        its own address only. The same for a VPN on 443/udp beside `ListenAddress 0.0.0.0:443`."""
+        sshd = 'tcp LISTEN 0 128 %s 0.0.0.0:* users:(("sshd",pid=801,fd=3))\n'
+        for said, listening, kept in (
+                ("port 22\nlistenaddress 0.0.0.0:22\nlistenaddress 203.0.113.10:443\n",
+                 sshd % "0.0.0.0:22" + sshd % "203.0.113.10:443"
+                 + 'tcp LISTEN 0 511 203.0.113.9:443 0.0.0.0:* users:(("nginx",pid=812,fd=6))\n', "443/tcp"),
+                ("port 22\nlistenaddress 0.0.0.0:443\n",
+                 sshd % "0.0.0.0:443" + 'udp UNCONN 0 0 0.0.0.0:443 0.0.0.0:* users:(("openvpn",pid=77,fd=5))\n', "443/udp")):
+            with self.subTest(kept):
+                self.machine(False, [])
+                self.listening = listening
+                line = self.last_line(sshd=said)
+                self.assertTrue(line.endswith(f"; these ports stay open as they were: {kept}"), line)
+                self.assertIn(kept, [r["to"] for r in self.left()["rules"]])
+
+    def test_ssh_that_answers_on_a_public_address_alone_keeps_its_only_way_in(self):
+        """`ListenAddress 203.0.113.9:2222`, held by systemd alone, and nothing on the private network: a step that took
+        the port from the internet would let nobody in. It stays open as before, and the words say that SSH is."""
+        self.machine(False, [])
+        self.listening = 'tcp LISTEN 0 4096 203.0.113.9:2222 0.0.0.0:* users:(("systemd",pid=1,fd=110))\n'
+        for sshd in ("port 22\nlistenaddress 203.0.113.9:2222\n", "port 22\nlistenaddress [::]:2222\n"):
+            with self.subTest(sshd):
+                line = self.last_line(sshd=sshd)
+                self.assertIn("they let in from the internet: SSH. On", line)
+                self.assertTrue(line.endswith("; these ports stay open as they were: 2222/tcp"), line)
+
+    def test_an_sshd_that_names_no_port_gives_no_definite_word_about_ssh(self):
+        """Bug: the step took port 22 for SSH's where sshd gave no answer, so 2222 had no word of SSH beside it."""
+        self.machine(True, [self.rule("2222/tcp")], incoming="deny")
+        self.assertIn("they let in from the internet: 2222, and maybe SSH or more. `ufw status verbose` lists them. On",
+                      self.last_line(sshd=""))
+        self.machine(True, [self.rule("53/udp")], incoming="deny")
+        self.assertIn("they let in from the internet: 53/udp. On", self.last_line(sshd=""), "SSH uses TCP")
+        self.machine(True, [], incoming="deny")
+        self.assertEqual(self.last_line(sshd=""), self.PRIVATE_ONLY, "nothing comes in, whatever SSH's port is")
+
+    def test_the_last_line_says_that_the_rules_let_some_internet_addresses_in(self):
+        """`ufw allow from 203.0.113.4 to any port 22`: "private network only" is untrue there."""
+        def rules(source):
+            return lambda: (0, "Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n\n"
+                            "%-26s %-12s%s\n" % ("22/tcp", "ALLOW IN", source), "")
+        self.machine(True, [], incoming="deny")
+        self.assertEqual(self.last_line(rules("203.0.113.4")),
+                         "Founderizer: the firewall is on. Your own rules stay, and they let some internet addresses in. "
+                         "`ufw status verbose` lists them. On the private network this machine is at 100.90.1.2")
+        for source in ("10.0.0.0/8", "192.168.1.7", "100.64.0.7", "fd7a:115c:a1e0::7"):
+            with self.subTest(source):
+                self.assertEqual(self.last_line(rules(source)), self.PRIVATE_ONLY)
+
+    def test_the_last_line_names_a_rule_that_a_firewall_that_was_off_had_stored(self):
+        """`ufw allow OpenSSH` with the firewall never turned on: ufw stores the rule, and it counts once this step turns
+        the firewall on."""
+        self.machine(False, [self.rule("22/tcp"), self.rule("22/tcp", six=True)])
+        self.listening = SS_ON_A_USED_VPS
+        self.assertEqual(self.last_line(), "Founderizer: the firewall is on. Your own rules stay, and they let in from "
+                                           "the internet: SSH. On the private network this machine is at 100.90.1.2; "
+                                           "these ports stay open as they were: 80/tcp, 443/tcp, 8080/tcp, 41641/udp")
+
+    def test_the_last_line_still_names_the_removed_rule_of_an_earlier_installer(self):
+        self.machine(True, [self.rule("22/tcp", "fleet ssh"), self.rule("443/tcp")], incoming="deny")
+        self.assertTrue(self.last_line().endswith("let in from the internet: 443. On the private network this machine "
+                                                  "is at 100.90.1.2; the public SSH rule of an earlier Founderizer is "
+                                                  "removed (1 lines)"))
+
+    def test_the_last_line_stays_where_an_active_firewall_lets_in_nothing_from_the_internet(self):
+        self.machine(True, [], incoming="deny")
+        self.assertEqual(self.last_line(), self.PRIVATE_ONLY)
+        self.machine(True, [self.rule("22/tcp", "fleet ssh")], incoming="deny")
+        self.assertEqual(self.last_line(), self.PRIVATE_ONLY + "; the public SSH rule of an earlier Founderizer is "
+                                                               "removed (1 lines)")
+
+    def test_a_second_run_says_the_kept_ports_as_the_first_did(self):
+        """The first run turned the firewall on with one rule for each port that answered. The second finds it on: those
+        rules are this step's own, and the ports are open as before."""
+        self.machine(False, [])
+        self.listening = SS_ON_A_USED_VPS
+        first = self.last_line()
+        self.assertEqual(first, self.PRIVATE_ONLY + "; these ports stay open as they were: 80/tcp, 443/tcp, 8080/tcp, "
+                                                    "41641/udp")
+        self.assertEqual(self.last_line(), first)
+
+    def test_a_default_that_allows_lets_every_port_in(self):
+        self.machine(True, [], incoming="allow")
+        self.assertIn("they let in from the internet: SSH, every port that no rule closes. On", self.last_line())
+
+    def test_rules_that_cannot_be_read_never_give_private_network_only(self):
+        """No answer, an answer of another kind, one that ends with an error after its first lines, and a read that runs
+        out of its time. The step ends as before: the firewall is set already."""
+        def slow():
+            raise subprocess.TimeoutExpired("ufw", 120)
+        self.machine(True, [self.rule("22/tcp")], incoming="deny")
+        for read in (lambda: (1, "", "ERROR: problem running"), lambda: (0, "Status: active", ""),
+                     lambda: (0, "Default: deny (incoming), allow (outgoing)", ""),
+                     lambda: (1, "Status: active\nDefault: deny (incoming), allow (outgoing)\n", "ERROR"), slow):
+            self.assertEqual(self.last_line(read), self.CANNOT_TELL)
+        self.machine(False, [])
+        self.listening = SS_ON_A_USED_VPS
+        self.assertEqual(self.last_line(slow), self.CANNOT_TELL + "; these ports stay open as they were: 80/tcp, "
+                                                                  "443/tcp, 8080/tcp, 41641/udp",
+                         "the ports that this step itself kept are known without the read")
+
+    def test_the_rules_of_an_owner_as_ufw_prints_them(self):
+        read = (lambda script: (0, UFW_OF_AN_OWNER, ""))
+        self.assertEqual(hubsetup.ufw_openings(read),
+                         (True, ["2222", "80", "443", "53/udp", "60000 to 61000/udp", "8443", "9000"], [], False, True))
+        self.assertEqual(hubsetup.ufw_openings(read, ("2222",)).ports[0], "22", "sshd answers on 2222 alone")
+
+    def test_each_form_of_a_rule_that_lets_ssh_in_is_seen(self):
+        world, six = "Anywhere", "Anywhere (v6)"
+        for to, does, source in (("22/tcp (OpenSSH)", "ALLOW IN", world), ("22/tcp", "ALLOW IN", world),
+                                 ("22", "ALLOW IN", world), ("22/tcp", "LIMIT IN", world),
+                                 ("22/tcp (v6)", "ALLOW IN", six), ("22/tcp (OpenSSH (v6))", "ALLOW IN", six),
+                                 ("80,22/tcp", "ALLOW IN", world), ("1:1000/tcp", "ALLOW IN", world),
+                                 ("Anywhere/tcp", "ALLOW IN", "Anywhere/tcp"), (world, "ALLOW IN", world),
+                                 (six, "ALLOW IN", six), ("22/tcp", "ALLOW IN", world + "                   (log)"),
+                                 ("22/tcp", "ALLOW IN", "1024:65535/tcp")):
+            with self.subTest(to=to, does=does, source=source):
+                self.assertIs(self.openings((to, does, source)).ssh, True)
+        self.assertEqual(self.openings(("22", "ALLOW IN", world)), (True, [], [], False, False), "SSH once, and no 22/udp")
+        self.assertIs(self.openings(("2222/tcp", "ALLOW IN", world), ssh_ports=("2222",)).ssh, True)
+
+    def test_a_rule_that_is_not_the_internet_or_not_ssh_opens_no_ssh(self):
+        world, nothing = "Anywhere", (False, [], [], False, False)
+        for to, does, source in (("22/tcp", "ALLOW IN", "192.168.0.0/16"), ("22/tcp", "ALLOW IN", "10.0.0.0/8"),
+                                 ("22/tcp", "ALLOW IN", "172.16.0.0/12"), ("22/tcp", "ALLOW IN", "127.0.0.0/8"),
+                                 ("22/tcp", "ALLOW IN", "169.254.0.0/16"), ("22/tcp", "ALLOW IN", "::1"),
+                                 ("22/tcp", "ALLOW IN", "fe80::7"), ("22/tcp", "DENY IN", world),
+                                 ("22/tcp", "DENY IN", "203.0.113.4"),
+                                 ("22/tcp", "REJECT IN", world), ("22", "ALLOW OUT", world),
+                                 ("22/tcp on eth1", "ALLOW FWD", "Anywhere on eth0"),
+                                 ("22/tcp on tailscale0", "ALLOW IN", world), ("Anywhere on lo", "ALLOW IN", world),
+                                 ("Anywhere/esp", "ALLOW IN", "Anywhere/esp")):
+            with self.subTest(to=to, does=does, source=source):
+                self.assertEqual(self.openings((to, does, source)), nothing)
+        self.assertEqual(self.openings(("22/udp", "ALLOW IN", world)), (False, ["22/udp"], [], False, False))
+        for to, source in (("22/tcp", "203.0.113.4"), ("22/tcp", "2001:db8::7"), ("22/tcp on eth0", "203.0.113.0/24"),
+                           (world, "203.0.113.4/tcp"), ("22/tcp", "9.0.0.0/8")):
+            with self.subTest(to=to, source=source):
+                self.assertEqual(self.openings((to, "ALLOW IN", source)), (False, [], [], False, True))
+        self.assertEqual(self.openings(("22", "DENY IN", world), ("22/tcp", "ALLOW IN", "203.0.113.4")), nothing)
+
+    def test_the_first_rule_that_matches_decides_for_ipv4_and_ipv6_apart(self):
+        world, six = "Anywhere", "Anywhere (v6)"
+        shut, shut6 = ("22", "DENY IN", world), ("22 (v6)", "DENY IN", six)
+        opened, opened6 = ("22/tcp", "ALLOW IN", world), ("22/tcp (v6)", "ALLOW IN", six)
+        self.assertIs(self.openings(shut, opened, shut6, opened6).ssh, False)
+        self.assertIs(self.openings(opened, shut, opened6, shut6).ssh, True)
+        self.assertIs(self.openings(shut, opened, opened6).ssh, True, "IPv6 stays open")
+        self.assertIs(self.openings(("22/udp", "DENY IN", world), opened).ssh, True)
+        for source in ("203.0.113.4", "0.0.0.0/1", "2001:db8::7"):
+            with self.subTest(source=source):
+                part = ("22", "DENY IN", source)
+                self.assertIs(self.openings(part, opened).ssh, True, "it closes for those addresses alone")
+                self.assertIs(self.openings(part, opened6).ssh, True)
+        self.assertIs(self.openings(shut, incoming="allow").ssh, False)
+        self.assertIs(self.openings(shut, ("443 (v6)", "ALLOW IN", six), incoming="allow").ssh, True)
+
+    def test_a_rule_for_a_network_card_or_an_address_of_the_machine_is_said_as_not_known(self):
+        world = "Anywhere"
+        for to in ("22/tcp on eth0", "22 (v6) on eth0", "203.0.113.9 22/tcp", "10.0.0.2 22/tcp", "Anywhere on eth1"):
+            with self.subTest(to=to):
+                found = self.openings((to, "ALLOW IN", world))
+                self.assertEqual(found, (None, [], [], True, False))
+                self.assertIn("cannot tell", hubsetup.own_rules(found))
+        found = self.openings(("3306 on eth1", "ALLOW IN", world), ("443/tcp", "ALLOW IN", world))
+        self.assertEqual(found, (False, ["443"], [], True, False))
+        self.assertEqual(hubsetup.own_rules(found), "and they let in from the internet: 443, and maybe more. `ufw "
+                                                    "status verbose` lists them")
+        found = self.openings(("22/tcp on eth0", "ALLOW IN", world), ("443/tcp", "ALLOW IN", world))
+        self.assertEqual(hubsetup.own_rules(found), "and they let in from the internet: 443, and maybe SSH or more. "
+                                                    "`ufw status verbose` lists them")
+
+    def test_a_rule_that_closes_for_some_source_ports_alone_closes_nothing(self):
+        """A client chooses the port that it comes from, so `ufw deny from any port 25` keeps nobody out."""
+        world, opened = "Anywhere", ("22/tcp (OpenSSH)", "ALLOW IN", "Anywhere")
+        for shut in ((world, "DENY IN", "25"), ("22/tcp", "DENY IN", "1:1023/tcp"), (world, "REJECT IN", "53/udp"),
+                     (world, "DENY IN", "Anywhere 25")):
+            with self.subTest(shut=shut):
+                self.assertEqual(self.openings(shut, opened), (True, [], [], False, False))
+                self.assertEqual(self.openings(shut, incoming="allow"),
+                                 (True, ["every port that no rule closes"], [], False, False))
+        self.assertIs(self.openings(("22/tcp (v6)", "DENY IN", "25/tcp (v6)"),
+                                    ("22/tcp (v6)", "ALLOW IN", "Anywhere (v6)")).ssh, True)
+
+    def test_a_rule_for_the_source_ports_of_one_protocol_is_of_that_protocol(self):
+        """`ufw allow proto udp from any port 53`: ufw prints the protocol beside the source port alone."""
+        self.assertEqual(self.openings(("Anywhere", "ALLOW IN", "53/udp")),
+                         (False, ["every UDP port that no rule closes"], [], False, False))
+        self.assertIs(self.openings(("Anywhere", "ALLOW IN", "53/tcp")).ssh, True)
+
+    def test_the_name_of_an_application_profile_is_no_rule(self):
+        """ufw takes any words as a profile's name, so a name can hold those of a rule."""
+        world, six = "Anywhere", "Anywhere (v6)"
+        for to, source in (("22/tcp (My DENY IN App)", world), ("22/tcp (My DENY IN App (v6))", six),
+                           ("22/tcp (Not on lo)", world), (world, "1024:65535/tcp (My DENY IN App)")):
+            with self.subTest(to=to, source=source):
+                self.assertIs(self.openings((to, "ALLOW IN", source)).ssh, True)
+        self.assertEqual(self.openings(("22/tcp (My ALLOW IN App)", "DENY IN", world), ("22", "ALLOW IN", world)).ssh,
+                         False)
+
+    def test_a_source_range_as_wide_as_the_internet_is_the_internet(self):
+        world, six = "Anywhere", "Anywhere (v6)"
+        for source in ("2000::/3", "0.0.0.0/1", "128.0.0.0/1"):
+            with self.subTest(source=source):
+                self.assertIs(self.openings(("22/tcp", "ALLOW IN", source)).ssh, True)
+                self.assertIs(self.openings(("22", "DENY IN", source), ("22", "ALLOW IN", world),
+                                            ("22 (v6)", "ALLOW IN", six)).ssh, True, "it closes for a part alone")
+        for source, some in (("10.0.0.0/8", False), ("100.64.0.0/10", False), ("fc00::/7", False), ("2600::/12", True)):
+            with self.subTest(source=source):
+                self.assertEqual(self.openings(("22/tcp", "ALLOW IN", source)), (False, [], [], False, some))
+        self.assertIs(self.openings(("22 (v6)", "DENY IN", six), ("22", "ALLOW IN", "2000::/3")).ssh, False,
+                      "an IPv6 rule, which ufw prints without its mark here")
+
+    def test_a_wide_source_counts_with_a_protocol_behind_it_and_in_each_form_of_its_mask(self):
+        """ufw prints the protocol behind an address where the rule names no port, it keeps an IPv6 address with /0 as
+        it was typed, and it keeps a mask with holes, which can take in half the internet, and one with a zero before."""
+        world, six = "Anywhere", "Anywhere (v6)"
+        for to, source in ((six, "2000::/3/tcp"), (world, "0.0.0.0/1/tcp"), (six, "2001:db8::1/0"), (six, "fe80::1/0"),
+                           (six, "fe80::1/0/tcp"), ("22/tcp", "2001:db8::1/0"), ("22/tcp", "0.0.0.0/0.0.0.1"),
+                           ("22/tcp", "0.0.0.0/00"), ("22/tcp", "0.0.0.0/01"), (six, "2000::/03/tcp"),
+                           (world, "0.0.0.0/0.0.0.1/tcp")):
+            with self.subTest(source=source):
+                self.assertIs(self.openings((to, "ALLOW IN", source)).ssh, True)
+        self.assertEqual(self.openings((world, "ALLOW IN", "0.0.0.0/1/udp")),
+                         (False, ["every UDP port that no rule closes"], [], False, False))
+        self.assertEqual(self.openings(("203.0.113.9/udp", "ALLOW IN", world)), (False, [], [], True, False))
+        for source, some in (("203.0.113.4/tcp", True), ("10.0.0.0/8/tcp", False), ("fc00::/7/tcp", False)):
+            with self.subTest(source=source):
+                self.assertEqual(self.openings((world, "ALLOW IN", source)), (False, [], [], False, some))
+
+    def test_a_profile_with_the_name_v6_makes_no_ipv6_rule(self):
+        """ufw marks both sides of an IPv6 rule that names no address, and a profile's name stands on its own side."""
+        world, six = "Anywhere", "Anywhere (v6)"
+        self.assertIs(self.openings(("22/tcp (v6)", "DENY IN", world), ("22 (v6)", "ALLOW IN", six)).ssh, True)
+        self.assertIs(self.openings(("22/tcp (v6)", "DENY IN", world), ("22", "ALLOW IN", world)).ssh, False)
+        self.assertIs(self.openings(("22/tcp (v6 (v6))", "DENY IN", six), ("22 (v6)", "ALLOW IN", six)).ssh, False)
 
     def test_the_check_names_the_ports_that_a_firewall_that_is_off_keeps(self):
         self.machine(False, [])
@@ -3173,6 +3514,134 @@ class Harden(unittest.TestCase):
         self.ran.clear()
         self.assertIn("SSH keeps password login: no account on this server has an SSH key", self.harden()[0])
         self.assertFalse([script for script in self.ran if script.startswith("journalctl")])
+
+    # The firewall step runs before this one and keeps the rules of a firewall that was on. Where password login stays
+    # and those rules let SSH in from the internet, the line says both (30 December 2026).
+    TRY_PASSWORDS = " Your own firewall rules let SSH in from the internet, so anybody there can try passwords."
+    MAY_TRY = (" This step cannot tell whether your own firewall rules let SSH in from the internet. If they do, "
+               "anybody there can try passwords.")
+    NO_KEY = ("SSH keeps password login: no account on this server has an SSH key, and a server that takes keys only "
+              "would let nobody in")
+
+    def firewall_with(self, rules, port="22", enabled="yes", sshd=None):
+        """ufw on this server, with `rules` as ufw prints them, and sshd on `port`, or with `sshd` as its answer."""
+        (self.root / "etc/ufw").mkdir(exist_ok=True)
+        (self.root / "etc/ufw/ufw.conf").write_text(f"ENABLED={enabled}\nLOGLEVEL=low\n")
+        self.answers[hubsetup.UFW_READ] = (0, rules and "Status: active\nDefault: deny (incoming), allow (outgoing), "
+                                                        "disabled (routed)\n\n" + rules, "")
+        said, bench = sshd or f"port {port}\nlistenaddress 0.0.0.0:{port}\n" * bool(port), type(self).run_cmd
+
+        def run_cmd(script, timeout=120):
+            answer = bench(self, script, timeout)
+            return shell_of_sshd(script, said) if script.startswith(hubsetup.SSHD_READ + " ") else answer
+        self.run_cmd = run_cmd
+
+    def test_password_login_with_ssh_open_to_the_internet_is_said_in_both_cases(self):
+        self.firewall_with("22/tcp                     ALLOW IN    Anywhere\n")
+        self.in_session("718 sshd", "701 sshd")
+        self.entries = [self.logged(718, "password", 37450)]
+        self.assertEqual(self.harden()[0], self.KEEP + self.TRY_PASSWORDS)
+        (self.root / "root/.ssh/authorized_keys").write_text("")
+        self.assertEqual(self.harden()[0], self.NO_KEY + "." + self.TRY_PASSWORDS)
+        self.firewall_with("2222/tcp                   LIMIT IN    Anywhere\n", port="2222")
+        self.assertEqual(self.harden()[0], self.NO_KEY + "." + self.TRY_PASSWORDS)
+        self.firewall_with("2222/tcp                   ALLOW IN    Anywhere\n",
+                           sshd="port 22\naddressfamily any\nlistenaddress 0.0.0.0:2222\n")
+        self.assertEqual(self.harden()[0], self.NO_KEY + "." + self.TRY_PASSWORDS, "`ListenAddress 0.0.0.0:2222`")
+
+    def test_each_spelling_that_turns_ufw_on_counts_as_on(self):
+        """ufw drops the quotes and the case of ENABLED in its ufw.conf, and `ufw enable` leaves that line as it is where
+        the firewall was on already."""
+        (self.root / "root/.ssh/authorized_keys").write_text("")
+        for enabled, more in (('"yes"', "." + self.TRY_PASSWORDS), ("YES", "." + self.TRY_PASSWORDS), ('"no"', "")):
+            with self.subTest(enabled):
+                self.firewall_with("22/tcp                     ALLOW IN    Anywhere\n", enabled=enabled)
+                self.assertEqual(self.harden()[0], self.NO_KEY + more)
+
+    def test_password_login_with_ssh_closed_to_the_internet_keeps_its_words(self):
+        (self.root / "root/.ssh/authorized_keys").write_text("")
+        for rules in ("443/tcp                    ALLOW IN    Anywhere\n",
+                      "22/tcp                     ALLOW IN    203.0.113.4\n"):
+            self.firewall_with(rules)
+            self.assertEqual(self.harden()[0], self.NO_KEY)
+        self.firewall_with("22/tcp                     ALLOW IN    Anywhere\n", enabled="no")
+        self.assertEqual(self.harden()[0], self.NO_KEY, "a firewall that is off has no rules to name")
+
+    def test_password_login_with_rules_that_cannot_be_read_says_so(self):
+        (self.root / "root/.ssh/authorized_keys").write_text("")
+        self.firewall_with("")
+        self.assertEqual(self.harden()[0], self.NO_KEY + "." + self.MAY_TRY)
+        self.firewall_with("22/tcp on eth0             ALLOW IN    Anywhere\n")
+        self.assertEqual(self.harden()[0], self.NO_KEY + "." + self.MAY_TRY)
+        self.firewall_with("22/tcp on eth0             ALLOW IN    Anywhere\n"
+                           "443/tcp                    ALLOW IN    Anywhere\n")
+        self.assertEqual(self.harden()[0], self.NO_KEY + "." + self.MAY_TRY)
+        self.firewall_with("2222/tcp                   ALLOW IN    Anywhere\n", port="")
+        self.assertEqual(self.harden()[0], self.NO_KEY + "." + self.MAY_TRY, "sshd did not say its port")
+        self.firewall_with("53/udp                     ALLOW IN    Anywhere\n", port="")
+        self.assertEqual(self.harden()[0], self.NO_KEY, "SSH uses TCP, and no rule lets TCP in")
+
+    def test_a_file_of_the_servers_own_that_keeps_passwords_on_gets_the_words_too(self):
+        self.firewall_with("22/tcp                     ALLOW IN    Anywhere\n")
+        self.answers[hubsetup.SSHD_READ] = (0, self.HARDENED.replace("passwordauthentication no",
+                                                                    "passwordauthentication yes"), "")
+        self.assertEqual(self.harden()[0], "SSH does not take keys only yet: an earlier file of sshd sets "
+                                           "passwordauthentication." + self.TRY_PASSWORDS)
+
+    def test_a_match_block_that_keeps_passwords_on_gets_the_words_too(self):
+        """The files say keys only up to their first Match block, and sshd itself says that root may use a password."""
+        self.match_block_with_passwords()
+        self.assertEqual(self.harden()[0], "SSH does not take keys only yet: an earlier file of sshd sets "
+                                           "passwordauthentication." + self.TRY_PASSWORDS)
+
+    def match_block_with_passwords(self):
+        self.firewall_with("22/tcp                     ALLOW IN    Anywhere\n")
+        self.keys_only_already()
+        config = self.root / "etc/ssh/sshd_config"
+        config.write_text(config.read_text() + "Match User root\n    PasswordAuthentication yes\n")
+        self.answers[hubsetup.SSHD_READ] = (0, self.HARDENED.replace("passwordauthentication no",
+                                                                    "passwordauthentication yes"), "")
+
+    def test_a_match_block_counts_too_where_no_account_has_a_key(self):
+        self.match_block_with_passwords()
+        (self.root / "root/.ssh/authorized_keys").write_text("")
+        self.assertEqual(self.harden()[0], self.NO_KEY + "." + self.TRY_PASSWORDS)
+
+    def test_an_sshd_that_never_answers_leaves_the_words_of_its_files(self):
+        """sshd's files say keys only and no account has a key: sshd is asked once more, and its silence stops nothing."""
+        self.match_block_with_passwords()
+        (self.root / "root/.ssh/authorized_keys").write_text("")
+
+        def run(script, timeout=120):
+            if script == hubsetup.SSHD_READ:
+                raise subprocess.TimeoutExpired(script, timeout)
+            return self.run_cmd(script, timeout)
+        said = hubsetup.harden_part("SSH", hubsetup.harden_ssh_words, False, run, str(self.root))
+        self.assertEqual(said, self.NO_KEY)
+
+    def test_a_late_read_that_stops_leaves_the_words_of_what_was_done(self):
+        """The words of the SSH part are ready when the ports and the rules are read: a read that runs out of its time
+        takes nothing from them. Without sshd's own port no rule tells whether SSH is open."""
+        (self.root / "root/.ssh/authorized_keys").write_text("")
+        self.firewall_with("22/tcp                     ALLOW IN    Anywhere\n")
+        for late in ("^port", "ufw status"):
+            def run(script, timeout=120, late=late):
+                if late in script:
+                    raise subprocess.TimeoutExpired(script, timeout)
+                return self.run_cmd(script, timeout)
+            with self.subTest(late):
+                said = hubsetup.harden_part("SSH", hubsetup.harden_ssh_words, False, run, str(self.root))
+                self.assertEqual(said, self.NO_KEY + "." + self.MAY_TRY)
+
+    def test_keys_only_gets_no_word_of_the_firewall(self):
+        self.firewall_with("22/tcp                     ALLOW IN    Anywhere\n")
+        self.assertEqual(self.harden()[0], self.HARDENS)
+        self.assertNotIn(hubsetup.UFW_READ, self.ran)
+        self.keys_only_already()
+        self.in_session("718 sshd", "701 sshd")
+        self.entries = [self.logged(718, "password", 37450)]
+        self.assertEqual(self.harden()[0], self.ALREADY.format("root"))
+        self.assertNotIn(hubsetup.UFW_READ, self.ran)
 
     def test_keyboard_interactive_and_an_empty_password_keep_it_too_also_through_sudo(self):
         """sshd's keyboard-interactive login asks for the same password through PAM, and "none" is a login with an

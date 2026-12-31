@@ -160,7 +160,9 @@ These commands keep the repository, outputs, usage records and runtime login.
 Both installers let incoming traffic in on `tailscale0` only,
 SSH included, and open no new port to the internet (`hubsetup.py firewall`). A server whose
 firewall was off keeps open each port that answered from the internet before the install, with
-the comment `fleet kept`, so a website on it stays up; SSH moves to the private network. After the
+the comment `fleet kept`, so a website on it stays up; SSH moves to the private network. A firewall
+that was on already keeps its own rules: where they let SSH or another port in from the internet,
+that stays so, and the step's last line names what they let in. After the
 install, reach a machine at its Tailscale address: the address `team.json` gives it,
 which is the one the app uses too. The provider's own firewall stays the outer layer.
 
