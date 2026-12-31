@@ -2420,10 +2420,10 @@ def source_report(runner, tree, links, header, exposure, held):
     """The report of one read of the sources at HEAD: {applications, stops, any_file_rule, fixed, unfixed, missing}.
     applications: each Application and ApplicationSet with its file, kind, name, the form of each source
     (source_view) and the rule of plain_files that the source, or the object, breaks. stops: each other file that
-    stops every key record, as {path, size, rule}, with no path for one that the door gives no agent
-    (door_targets.source_path_refused). any_file_rule: the first reason of any_file, or None. fixed: {path: the bytes
-    of the file with each source of the names of header.fix typed}; unfixed: [{name, rule}] and missing: the names
-    that no file has. held: any_file_rule's answer."""
+    stops every key record, as {path, size, rule}, with no path and no size for one that the door gives no agent
+    (door_targets.source_path_refused), and no size for a link to such a one. any_file_rule: the first reason of
+    any_file, or None. fixed: {path: the bytes of the file with each source of the names of header.fix typed};
+    unfixed: [{name, rule}] and missing: the names that no file has. held: any_file_rule's answer."""
     import door_targets
     repo, revisions = header.get("repo"), header.get("revisions")
     names = header.get("fix") or []
@@ -2454,10 +2454,14 @@ def source_report(runner, tree, links, header, exposure, held):
         head_secrets(runner, tree, stops)
     except (Failed, Late, OSError):
         stops.append((None, "the box could not read every YAML and JSON file of the repository in its time"))
-    named = {}
+    named, top = {}, os.path.realpath(tree)
     for rel, rule in stops:
-        size = None if rel is None else os.path.getsize(os.path.realpath(os.path.join(tree, *rel.split("/"))))
-        named.setdefault(rel, {"path": shown(rel), "size": size, "rule": rule})
+        path, size = shown(rel), None
+        if path is not None:        # of a link, the size is that of its end: given only where the end has a name too
+            real = os.path.realpath(os.path.join(tree, *rel.split("/")))
+            if real.startswith(top + os.sep) and shown(os.path.relpath(real, top).replace(os.sep, "/")):
+                size = os.path.getsize(real)
+        named.setdefault(rel, {"path": path, "size": size, "rule": rule})
     texts, unfixed, missing = {}, [], []
     known = {app["metadata"].get("name") for app, _rel in found
              if isinstance(app.get("metadata"), dict) and isinstance(app["metadata"].get("name"), str)}

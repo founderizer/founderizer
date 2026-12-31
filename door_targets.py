@@ -2493,12 +2493,29 @@ def quantity(text):
 # knows a secret by its form (kept_back), and a file of plain text has none, so the door keeps such a file back by its
 # path, as it does each path below Secrets/. The one commit that may name it takes it away: one that only deletes.
 HELD_PATHS = frozenset({"32417f162cb02d171cf27648e4bc17261bf73303294a5373e967c373c7823781"})
+# The one file below a Secrets/ folder that a commit which only deletes may take away too, by the SHA-256 of its path
+# (B-1617; the clean-up is on 5 January 2027). Such a commit goes also where the exposure register names the file: the
+# register keeps a file's name and text from an agent, and a commit that only takes this one file away gives neither.
+# Each read of it and each commit that writes it stays refused, as for every path below Secrets/. So once the file is
+# gone nobody brings it back through the door, a second delete finds no file, and this table has nothing left to match:
+# it lets nothing through from then on. Its last use is the clean-up, and the second part of B-1129 takes the table and
+# leaving_path out again.
+LEAVING_PATHS = frozenset({"e3f87aee8ede0773248b64b5e156d4aca5dcf8bf62a4807fdc1301f8d6d61b74"})
+
+
+def path_digest(path):
+    return hashlib.sha256(path.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def held_path(path):
     """True for one of HELD_PATHS, in any GitOps repository. Its name alone is no secret: read refuses it by its path
     and says so, and list and find count it with the files that they leave out (door.GitHub.head_files)."""
-    return hashlib.sha256(path.encode("utf-8", "surrogatepass")).hexdigest() in HELD_PATHS
+    return path_digest(path) in HELD_PATHS
+
+
+def leaving_path(path):
+    "True for one of LEAVING_PATHS, in any GitOps repository."
+    return path_digest(path) in LEAVING_PATHS
 
 
 def gitops_path_refused(path, access, deletes=False):
@@ -2511,6 +2528,8 @@ def source_path_refused(path, access, deletes=False):
     """Why a read of the sources gives no name of this path, and a fix of one writes no such file, or None:
     gitops_path_refused without its rule on _config, where a repository can keep its Applications. Such a read gives
     the form of a source alone (door_render.source_report), and the box, not the agent, writes the fix."""
+    if deletes and leaving_path(path):
+        return None
     if re.search(r"(^|/)Secrets/", path):
         return f"{path} is a secret path of the GitOps repository"
     if held_path(path) and not deletes:
@@ -3231,8 +3250,8 @@ def decide_gitops(access, me, repo, op, args, content, lookups):
         lookups = dict(lookups, base_file=lambda p: at_base[p] if p in at_base else at_base.setdefault(p, base(p)))
     # checks: the call waits for the runs that the commit's push starts, and the agent learns how they ended
     plan = {"repo": repo, "files": files, "message": message, "branch": entry.get("branch"), "checks": True}
-    # A file of HELD_PATHS goes only in a commit that sends no byte at all: with a written file beside it, the commit
-    # could be a new name or a copy of it.
+    # A file of HELD_PATHS or LEAVING_PATHS goes only in a commit that sends no byte at all: with a written file beside
+    # it, the commit could be a new name or a copy of it.
     deletes = all(data is None for _path, data, _mode in files)
     for path, data, mode in files:
         if mode in ("120000", "160000") or never_path(path):
@@ -3386,7 +3405,8 @@ def sources_fix(access, entry, repo, target, names, report, lookups):
     d = Decision("own", f"the type of the source of {', '.join(names)} in git, which changes nothing that a cluster "
                         f"without a plugin applies; sources apply <app> then brings it to the cluster",
                  target=target, window="deploy", plan=plan)
-    d = with_generated(with_owner(d, render, files, plan, target), render, lookups, files, plan, target)
+    d = with_generated(with_owner(d, render, files, plan, target), render, lookups, files, plan, target,
+                       rule=source_path_refused)
     why = final_refused(d.plan["files"], lookups) if d.kind != "refused" else None
     if why:
         return refused(why, target=target)
@@ -3469,7 +3489,8 @@ def sources_retire(access, entry, repo, target, path, lookups):
                  target=target, window="deploy", plan=plan)
     if owner_change(report, files):         # with_owner shows lines of the file, which this card never does
         d.why += f"; and the commit changes what {DOOR_DECLARATION} gives the owner"
-    d = with_generated(d, report, lookups, files, plan, target, lines=False)     # a generator can read the file too
+    d = with_generated(d, report, lookups, files, plan, target, lines=False,     # a generator can read the file too
+                       rule=source_path_refused)
     why = final_refused(d.plan["files"], lookups) if d.kind != "refused" else None
     if why:
         return refused(why, target=target)
@@ -3521,10 +3542,11 @@ def declared_refusal(report, files):
     return None
 
 
-def with_generated(d, report, lookups, files, plan, target, lines=True):
+def with_generated(d, report, lookups, files, plan, target, lines=True, rule=gitops_path_refused):
     """The decision on a GitOps commit with the files that its repository generates. d: the decision on the commit's
     own files. Each written file joins the commit, and its bytes join what the call hash covers, so that the owner's yes
-    is to those bytes too. lines: False where the card shows no line of a file (sources_retire), only how many."""
+    is to those bytes too. lines: False where the card shows no line of a file (sources_retire), only how many. rule:
+    the rule of the paths that the step asks for its own files, which a file of the door's own passes too."""
     if d.kind == "refused":
         return d
     if report is None:
@@ -3544,6 +3566,10 @@ def with_generated(d, report, lookups, files, plan, target, lines=True):
         if g["status"] == "failed":
             return refused(f"the door could not write {g['path']} again ({g.get('why')}), and a commit without it "
                            f"fails the repository's checks", target=target)
+        shut = rule(g["path"], {})
+        if shut:
+            return refused(f"{shut}, and {DOOR_DECLARATION} at HEAD names it as a file that the door writes: a person "
+                           f"changes that, outside the door", target=target)
         written.append((g["path"], base64.b64decode(g["content"]), "100644"))
         if g["status"] != "removes":
             said = "; it gains: " + " | ".join(line.strip()[:GEN_LINE] for line in g["added"])
@@ -3676,8 +3702,9 @@ def change_words(path, old, new):
     lines that the two sides share at their start and their end, difflib compares the rest; with more than DIFF_LINES
     lines on a side it compares nothing (it took 1.7 s on 8000 changed lines, and much longer on a file of 256 KB),
     and the words give the first OWNER_SHOWN lines of each side with the counts."""
-    if new is None:
-        return f"{path} is deleted ({len((old or b'').splitlines())} lines at HEAD)"
+    if new is None:             # with no number of a file that the door gives nobody
+        return f"{path} is deleted" + ("" if held_path(path) or leaving_path(path) else
+                                       f" ({len((old or b'').splitlines())} lines at HEAD)")
     a = [] if old is None else old.decode("utf-8", "replace").splitlines()
     b = new.decode("utf-8", "replace").splitlines()
     start = next((n for n, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
@@ -3974,8 +4001,12 @@ def owner_change(report, files):
             out.append(f"the door cannot read which objects {path} makes, and the repository gives the owner objects")
             continue
         default = destination(path)
-        out += [f"{path} holds {key}, an object of {owner}" for key, owner in owner_keys_in(found, objects)]
-        out += chain_words(found, namespaces, f"{path} holds", default)
+        keyed = [f"{path} holds {key}, an object of {owner}" for key, owner in owner_keys_in(found, objects)] + \
+            chain_words(found, namespaces, f"{path} holds", default)
+        if keyed and (held_path(path) or leaving_path(path)):       # the agent reads these words: no key of such a file
+            out.append(f"{path} holds an object of the owner's files or of the owner's chain")
+            continue
+        out += keyed
         after = docs_of(path, info.get("after"), data)
         if after is None:
             out += [f"the door cannot read what {path} holds, and its {split_key(k)[1]} can be part of the owner's "

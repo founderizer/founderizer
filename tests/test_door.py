@@ -2676,6 +2676,19 @@ class RunFiles(unittest.TestCase):
                     d = self.beside(step, self.entry(path, "removes"))
                     self.assertEqual((d.kind, why in d.why), ("refused", True), d)
 
+    def test_a_file_that_the_door_writes_again_passes_the_path_rule_of_its_step(self):
+        """Point 0 of B-1129's second part, at each of the four steps: no commit holds such a file at a held path or
+        below Secrets/. The steps of the sources commit files of _config/ themselves, so one there passes with them."""
+        held = "docs/held.yaml"
+        for step, kind in (("push", "rule"), ("rollback", "rule"), ("sources fix", "own"), ("sources retire", "full")):
+            for path, why in ((held, "is held back"), ("live/Secrets/list.yaml", "is a secret path"),
+                              ("_config/live/list.yaml", None if step.startswith("sources") else "is a secret path")):
+                with self.subTest(step=step, path=path), patch.object(
+                        door_targets, "HELD_PATHS", frozenset({hashlib.sha256(held.encode()).hexdigest()})):
+                    d = self.beside(step, self.entry(path, "removes"))
+                    self.assertEqual((d.kind, bool(why) and f"{path} {why}" in d.why),
+                                     ("refused", True) if why else (kind, False), d)
+
     def test_such_a_commit_is_refused_before_anything_is_rendered(self):
         "A render runs the repository's own charts, for a commit that no render can make pass."
         asked = []
@@ -4948,11 +4961,70 @@ class GitHubFacts(DoorCase):
         """The code holds the path by a SHA-256, because no published byte names it, and it is none of the tests' paths:
         with the table as it ships, a file of another folder that is named password comes as before (the names are the
         second part of B-1129)."""
-        self.assertIsInstance(door_targets.HELD_PATHS, frozenset)
-        self.assertEqual(len(door_targets.HELD_PATHS), 1)
-        self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in door_targets.HELD_PATHS))
+        held = getattr(door_targets, "HELD_PATHS", None)
+        self.assertIsInstance(held, frozenset)
+        self.assertEqual(len(held), 1)
+        self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in held))
         self.head_tarball({"live/proxy/password": "word-plain\n"})
         self.assertEqual(self.gitops("read", "live/proxy/password"), "word-plain\n")
+
+    def test_the_file_of_a_secrets_folder_that_may_leave_is_read_listed_and_searched_as_little_as_before(self):
+        """A path of door_targets.LEAVING_PATHS opens to a commit that only deletes (Prunes) and to nothing else: read,
+        list and find say of it what they say of each path below Secrets/, and ask GitHub for no text of it. The bugs: a
+        table of deletes that a read asks too, or a listing that names or counts the file."""
+        leaving, beside = "live/Secrets/leaves.yaml", "live/squid.conf"
+        tree = {leaving: "word-leaving\n", "live/Secrets/stays.yaml": "word-stays\n", beside: "http_port 3128\n"}
+        self.head_tarball(tree)
+        said = {}
+        for table in (frozenset(), frozenset({hashlib.sha256(leaving.encode()).hexdigest()})):
+            with patch.object(door_targets, "LEAVING_PATHS", table, create=True):
+                before = len(self.calls)
+                said[bool(table)] = [self.gitops(*args) for args in (
+                    ("read", leaving), ("list", leaving), ("find", "word-leaving", leaving), ("list", "live/Secrets"),
+                    ("find", "word", "live/Secrets"), ("list", "live"), ("find", "word-leaving"), ("list",))]
+                self.assertFalse([url for _m, url, _d in self.calls[before:] if "/contents/live/Secrets" in url])
+        self.assertEqual(said[True], said[False])
+        self.assertEqual(said[True][0], f"failed: {leaving} is a secret path of the GitOps repository")
+        self.assertEqual(said[True][5], beside + "\n")
+        self.assertNotIn("leaves.yaml", "".join(said[True][3:]))
+
+    def test_a_register_that_names_the_file_that_may_leave_still_keeps_it_from_every_other_call(self):
+        """With the exposure register naming the file of door_targets.LEAVING_PATHS too, read, list and find refuse it,
+        a listing and a search of the folder above leave it out, and each commit that writes it, or writes another file
+        beside its delete, is refused in each order. The bug: an answer before the register that is given to more than
+        a commit which only deletes."""
+        leaving, beside = "live/Secrets/leaves.yaml", "live/squid.conf"
+        self.head_tarball({leaving: "word-leaving\n", beside: "http_port 3128\n"})
+        self.write_access(dict(ACCESS, exposure=ACCESS["exposure"] + [leaving]))
+        why = f"{leaving} is a secret path of the GitOps repository"
+        gone, note = {"path": leaving, "delete": True}, {"path": "live/note.md", "mode": "100644", "content": "YQo="}
+        with patch.object(door_targets, "LEAVING_PATHS", frozenset({hashlib.sha256(leaving.encode()).hexdigest()}),
+                          create=True):
+            before = len(self.calls)
+            for args in (("read", leaving), ("list", leaving), ("find", "word-leaving", leaving)):
+                with self.subTest(args=args):
+                    self.assertEqual(self.gitops(*args), f"failed: {why}")
+            self.assertEqual(self.gitops("list", "live"), beside + "\n")
+            self.assertNotIn("leaves.yaml", self.gitops("find", "word-leaving", "live"))
+            for files in ([gone, note], [note, gone], [dict(note, path=leaving)]):
+                with self.subTest(files=[(one["path"], "delete" in one) for one in files]):
+                    got = self.call(ONE, "gitops:one-org/cluster", "push",
+                                    content=json.dumps({"message": "m", "files": files}).encode())
+                    self.assertEqual((got["ok"], got["kind"], got.get("why")), (False, "refused", why), got)
+            self.assertFalse([url for method, url, _d in self.calls[before:]
+                              if method != "GET" and "/repos/" in url or "/contents/live/Secrets" in url])
+
+    def test_the_shipped_door_lets_one_secret_file_leave_by_its_digest(self):
+        """One path, by a SHA-256, because no published byte names it, and none of the tests' paths (B-1617). The second
+        part of B-1129 takes the table, leaving_path and their tests out again."""
+        leaving = getattr(door_targets, "LEAVING_PATHS", None)
+        self.assertIsInstance(leaving, frozenset)
+        self.assertEqual(len(leaving), 1)
+        self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in leaving))
+        self.assertFalse(leaving & door_targets.HELD_PATHS)
+        for path in ("live/Secrets/leaves.yaml", "live/Secrets/password"):
+            self.assertEqual(door_targets.gitops_path_refused(path, {}, True),
+                             f"{path} is a secret path of the GitOps repository")
 
     def test_a_listing_and_a_search_stop_at_their_limits(self):
         """2000 names at most and 200 lines, each with the count of the rest, and each line cut to 200 characters
@@ -5549,7 +5621,7 @@ class Prunes(Signed, DoorCase):
                                   ("gone, with an empty file", [(held, None), (new, "")], "100644")):
             with self.subTest(refused=what):
                 got = push(files, mode)
-                self.assertEqual((got["ok"], got["kind"], got["why"]), (False, "refused", no), got)
+                self.assertEqual((got["ok"], got["kind"], got.get("why")), (False, "refused", no), got)
                 self.assertFalse([url for method, url, _d in self.calls if method != "GET"])
         for path, why in zip(secret, ["is a secret path of the GitOps repository"] * 2 +
                              ["is in the exposure register"]):
@@ -5566,9 +5638,149 @@ class Prunes(Signed, DoorCase):
                 self.assertEqual([entry for tree in sent for entry in tree["tree"]], [
                     {"path": path, "mode": "100644", "type": "blob", "sha": None} for path, _data in files])
                 self.assertFalse([url for _m, url, _d in self.calls if url.endswith("/git/blobs")])
+                line.pop("ts")          # its digits can be any number, that of the file's length too
                 for said in (json.dumps(got), json.dumps(line)):
                     self.assertNotIn("word-held", said)
                     self.assertNotIn(str(len(text)), said)
+
+    # ---- the one file of a Secrets/ folder that may leave (door_targets.LEAVING_PATHS, B-1617): a test for each
+    # condition
+    LEAVING, HELD, OTHER = "live/Secrets/leaves.yaml", "live/proxy/password", "apps/shop/old.yaml"
+    LEAVING_TEXT = ("apiVersion: v1\nkind: Secret\nmetadata:\n  name: word-leaving\nstringData:\n" +
+                    "".join(f"  word-leaving-{n}: word-leaving\n" for n in range(4321)))
+
+    def leaving(self):
+        "Made-up files at the head, with the door's two tables on them; and a push of files: its answer."
+        self.head(self.LEAVING, self.LEAVING_TEXT)
+        self.head(self.HELD, "word-held\n" * 777)
+        self.head(self.OTHER, OLD_CONFIG)
+        for table, path in (("LEAVING_PATHS", self.LEAVING), ("HELD_PATHS", self.HELD)):
+            patcher = patch.object(door_targets, table, frozenset({hashlib.sha256(path.encode()).hexdigest()}),
+                                   create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def push_files(self, files, mode="100644"):
+        self.calls.clear()
+        return self.call(ONE, "gitops:one-org/cluster", "push", content=json.dumps({"message": "m", "files": [
+            {"path": path, "delete": True} if data is None else
+            {"path": path, "mode": mode, "content": base64.b64encode(data.encode()).decode()}
+            for path, data in files]}).encode())
+
+    def assert_refused(self, files, why, mode="100644"):
+        "The whole commit is refused with this reason, and nothing of it reached GitHub."
+        got = self.push_files(files, mode)
+        self.assertEqual((got["ok"], got["kind"], got.get("why")), (False, "refused", why), got)
+        self.assertFalse([url for method, url, _d in self.calls if method != "GET"])
+
+    def test_the_one_secret_file_that_may_leave_goes_in_a_commit_that_only_deletes(self):
+        """Alone, with the file that the door holds back (one push for both, the clean-up of 5 January 2027) and with
+        any other file; and neither the answer nor the record holds a word or a number of it. The bug: the delete that
+        the door refused until B-1617, and with it the whole push."""
+        self.leaving()
+        for files in ([self.LEAVING], [self.LEAVING, self.HELD], [self.HELD, self.LEAVING],
+                      [self.OTHER, self.LEAVING, self.HELD]):
+            with self.subTest(files=files):
+                got = self.push_files([(path, None) for path in files])
+                self.assertEqual((got["ok"], got["kind"]), (True, "own"), got)
+                line = self.door.record.after(0)[-1]
+                self.assertEqual((line["outcome"], line["why"]), (
+                    "done", f"ops-one's own call, which it answers for: {files[0]} is deleted"), line)
+                sent = [data for method, url, data in self.calls if method == "POST" and url.endswith("/git/trees")]
+                self.assertEqual([entry for tree in sent for entry in tree["tree"]], [
+                    {"path": path, "mode": "100644", "type": "blob", "sha": None} for path in files])
+                self.assertFalse([url for _m, url, _d in self.calls if url.endswith("/git/blobs")])
+                line.pop("ts")
+                for said in (json.dumps(got), json.dumps(line)):
+                    for word in ("word-", str(len(self.LEAVING_TEXT)), str(len(self.LEAVING_TEXT.splitlines()))):
+                        self.assertNotIn(word, said)
+
+    def test_no_other_file_of_a_secrets_folder_may_leave(self):
+        """Exactly one path: a file beside it, one with a longer or a shorter name, one in another case, the same name
+        in another folder, alone and in one commit with it. The rule on _config holds also a path that the table names.
+        The bug: a rule of the folder, of the name or of a part of the path, or a table that opens _config/ too."""
+        self.leaving()
+        for path in ("live/Secrets/stays.yaml", "live/Secrets/leaves.yaml.bak", "live/Secrets/leaves.yml",
+                     "live/Secrets/Leaves.yaml", "live/Secrets/old/leaves.yaml", "Secrets/leaves.yaml",
+                     "apps/Secrets/leaves.yaml", "old/live/Secrets/leaves.yaml"):
+            with self.subTest(path=path):
+                self.head(path, "word-stays\n")
+                why = f"{path} is a secret path of the GitOps repository"
+                self.assert_refused([(path, None)], why)
+                self.assert_refused([(self.LEAVING, None), (path, None)], why)
+                self.assert_refused([(path, None), (self.LEAVING, None)], why)
+        for path in ("_config/Secrets/leaves.yaml", "live/_config/Secrets/leaves.yaml"):    # each in the table too
+            with self.subTest(path=path), patch.object(door_targets, "LEAVING_PATHS", frozenset(
+                    hashlib.sha256(one.encode()).hexdigest() for one in (path, self.LEAVING))):
+                self.head(path, "word-stays\n")
+                self.assert_refused([(path, None)], f"{path} is a secret path of the GitOps repository")
+                self.assert_refused([(self.LEAVING, None), (path, None)],
+                                    f"{path} is a secret path of the GitOps repository")
+
+    def test_the_one_secret_file_leaves_also_where_the_exposure_register_names_it(self):
+        """The register keeps a file's name and text from an agent, and a commit that only deletes this one gives
+        neither: it goes, by its path or by a pattern of the register, and the answer and the record hold no word of
+        it. The register holds every other path that it names, in the same commit and alone, the file of HELD_PATHS
+        too. The bugs: a clean-up that the register refuses on the day, which no read of the door shows before, or a
+        commit of deletes that passes the whole register."""
+        self.leaving()
+        for one in (self.LEAVING, "live/Secrets/*", "live/Secrets/**"):
+            with self.subTest(register=one):
+                self.assertTrue(door_targets.glob_match(self.LEAVING, one))
+                self.write_access(dict(ACCESS, exposure=ACCESS["exposure"] + [one]))
+                got = self.push_files([(self.LEAVING, None), (self.HELD, None)])
+                self.assertEqual((got["ok"], got["kind"]), (True, "own"), got)
+                line = self.door.record.after(0)[-1]
+                self.assertEqual((line["outcome"], line["why"]), (
+                    "done", f"ops-one's own call, which it answers for: {self.LEAVING} is deleted"), line)
+                self.assertNotIn("word-", json.dumps(got) + json.dumps(line))
+        old = "apps/legacy/old.yaml"
+        self.head(old, "word-stays\n")
+        self.write_access(dict(ACCESS, exposure=ACCESS["exposure"] + [self.LEAVING, self.HELD]))
+        for path in (old, self.HELD):
+            with self.subTest(path=path):
+                why = f"{path} is in the exposure register"
+                self.assert_refused([(path, None)], why)
+                self.assert_refused([(self.LEAVING, None), (path, None)], why)
+                self.assert_refused([(path, None), (self.LEAVING, None)], why)
+
+    def test_the_secret_file_leaves_in_no_commit_that_writes_a_file(self):
+        """With one written file beside it, the commit could be a new name or a copy of it: refused in each order, also
+        for an empty file, and also where the held file goes too. The bug: a rule that asks only whether this one file
+        is deleted."""
+        self.leaving()
+        why = f"{self.LEAVING} is a secret path of the GitOps repository"
+        for new, text in (("live/leaves.yaml", self.LEAVING_TEXT), ("live/note.md", "a line\n"), ("live/empty", "")):
+            with self.subTest(new=new):
+                self.assert_refused([(self.LEAVING, None), (new, text)], why)
+                self.assert_refused([(new, text), (self.LEAVING, None)], why)
+                self.assert_refused([(self.LEAVING, None), (self.HELD, None), (new, text)], why)
+
+    def test_the_secret_file_that_may_leave_is_written_by_no_commit(self):
+        """A new text, the same text, no text, another mode, and a write of it beside a delete are refused as for each
+        path below Secrets/. The bug: a table that opens the path and not its delete alone."""
+        self.leaving()
+        why = f"{self.LEAVING} is a secret path of the GitOps repository"
+        for files, mode in (([(self.LEAVING, "new\n")], "100644"), ([(self.LEAVING, self.LEAVING_TEXT)], "100644"),
+                            ([(self.LEAVING, "")], "100644"), ([(self.LEAVING, self.LEAVING_TEXT)], "100755"),
+                            ([(self.OTHER, None), (self.LEAVING, "new\n")], "100644")):
+            with self.subTest(files=[(path, data and data[:9]) for path, data in files], mode=mode):
+                self.assert_refused(files, why, mode)
+
+    def test_once_the_secret_file_is_gone_the_table_lets_nothing_through(self):
+        """The exception has nothing left to match after its one use: a second delete finds no file, nobody brings the
+        file back through the door, and its folder's other files stay as they were. The bug: a path that stays open for
+        a new file after the clean-up."""
+        self.leaving()
+        self.assertTrue(self.push_files([(self.LEAVING, None), (self.HELD, None)])["ok"])
+        for path in (self.LEAVING, self.HELD):
+            del self.answers[("GET", f"{self.API}/repos/one-org/cluster/contents/{path}?ref=master")]
+        self.assert_refused([(self.LEAVING, None)], f"{self.LEAVING} is no file at the head of the branch (a folder, a "
+                                                    "link, or no file), so the commit deletes nothing there")
+        self.assert_refused([(self.LEAVING, "new\n")], f"{self.LEAVING} is a secret path of the GitOps repository")
+        self.head("live/Secrets/stays.yaml", "word-stays\n")
+        self.assert_refused([("live/Secrets/stays.yaml", None)],
+                            "live/Secrets/stays.yaml is a secret path of the GitOps repository")
 
     def test_a_skipped_job_is_not_read_and_a_log_that_comes_late_is_read_again(self):
         "12 November 2026, the first live listing: the skipped sync job has no log, and GitHub answered 404 for it."
@@ -12690,6 +12902,47 @@ class GeneratedFiles(RenderCase):
             self.assertEqual(d.kind, "refused", (path, d))
             self.assertIn(f"{path} is named in .founderizer/door.json: the door writes {GEN_PATH} itself", d.why)
 
+    def test_a_generated_file_at_a_path_that_the_door_gives_nobody_refuses_the_commit(self):
+        """The door adds the written file to the agent's commit, so it asks the rule of the paths for it too (point 0
+        of B-1129's second part): a declaration at HEAD that names a held file, a file below Secrets/ or one of _config/
+        refuses the commit, and no word of the file is in the answer. The bug: a commit of the door's own that writes
+        such a file, with its new lines in the words of the owner's card."""
+        held = "apps/core/app/held.yaml"
+        for path, why in ((held, "is held back: the door gives nothing of this file"),
+                          ("live/Secrets/hosts.yaml", "is a secret path of the GitOps repository"),
+                          ("_config/hosts.yaml", "is a secret path of the GitOps repository")):
+            script = GEN_SCRIPT.replace(GEN_PATH, path).replace("monitoring/inventory", path.rsplit("/", 1)[0])
+            tree = dict(GEN_TREE, **{
+                "tools/gen.py": script, path: GEN_TREE[GEN_PATH],
+                ".founderizer/door.json": GEN_TREE[".founderizer/door.json"].replace(GEN_PATH, path)})
+            del tree[GEN_PATH]
+            for what, files in (("an entry leaves", {"apps/core/app/b.yaml": None}),
+                                ("an entry comes", {"apps/core/app/c.yaml": host_map("c", "c.example.com")})):
+                with self.subTest(path=path, what=what), patch.object(
+                        door_targets, "HELD_PATHS", frozenset({hashlib.sha256(held.encode()).hexdigest()})):
+                    d = self.push_gen(files, tree=tree)
+                    self.assertNotEqual(self.last["generated"][0]["status"], "failed", self.last["generated"])
+                    self.assertEqual(d.kind, "refused", d)
+                    self.assertEqual(d.why, f"{path} {why}, and .founderizer/door.json at HEAD names it as a file that "
+                                            "the door writes: a person changes that, outside the door")
+
+    def test_a_secret_file_that_may_leave_goes_while_the_door_writes_its_inventory(self):
+        """A commit that only deletes stays one when the door itself writes the repository's inventory again beside it:
+        the new inventory comes from the files that stay, so it holds no line of the file that leaves. The bug: the
+        clean-up of B-1617 refused, or a line of the file in the commit, because an entry leaves with it."""
+        leaving = "apps/core/Secrets/leaves.yaml"
+        mark = "leaves.example.com"
+        tree = dict(GEN_TREE, **{leaving: host_map("leaves", mark), GEN_PATH: inventory(mark, "a.example.com",
+                                                                                        "b.example.com"),
+                                 "tools/gen.py": GEN_SCRIPT.replace("apps/core/app/*", "apps/core/*/*")})
+        with patch.object(door_targets, "LEAVING_PATHS", frozenset({hashlib.sha256(leaving.encode()).hexdigest()}),
+                          create=True):
+            d = self.push_gen({leaving: None}, tree=tree)
+        self.assertEqual(d.kind, "own", (d, self.last))
+        self.assertEqual(d.plan["files"], [(leaving, None, "100644"),
+                                           (GEN_PATH, GEN_TREE[GEN_PATH].encode(), "100644")])
+        self.assertNotIn(mark, d.why + d.plan["message"])
+
     def test_the_box_runs_the_generator_as_it_is_at_head(self):
         "The box itself, asked for a commit that door_targets refuses: the generator and its rules come from HEAD."
         files = [("tools/rules.txt", b"private\n", "100644"),
@@ -12980,6 +13233,44 @@ class OwnerFiles(RenderCase):
         d = self.push_owner({OWNER_CHECK: CHECK_FILE + "".join(f"# note {i}\n" for i in range(45))})
         self.assertEqual(d.kind, "full", d)
         self.assertTrue(d.why.endswith("| and 5 lines more"), d.why[-80:])
+
+    def test_the_card_names_no_object_of_a_file_that_the_door_gives_nobody(self):
+        """The delete of a held file, or of the one file of Secrets/ that may leave, is the owner's where the file holds
+        one of the owner's objects or a part of the owner's chain: the card's words, which the agent reads before any
+        yes, say so with no kind, namespace or name. For any other file they name the object, as before."""
+        chain = monitor("NetworkPolicy", "  podSelector: {}\n", "core", "word-guard", "networking.k8s.io/v1")
+        for table, path in (("HELD_PATHS", "live/held.yaml"), ("LEAVING_PATHS", "live/Secrets/leaves.yaml")):
+            for what, text, key in (("an object of the owner's", script_map(), CHECK_KEYS[0]),
+                                    ("a part of the chain", chain, "networking.k8s.io:NetworkPolicy:core/word-guard")):
+                with self.subTest(table=table, what=what):
+                    digests = frozenset({hashlib.sha256(path.encode()).hexdigest()})
+                    with patch.object(door_targets, table, digests, create=True):
+                        d = self.push_owner({path: None}, tree=dict(OWNER_TREE, **{path: text}))
+                    self.assertEqual(d.kind, "full", d)
+                    self.assertTrue(d.why.endswith(f"once for each change: {path} holds an object of the owner's files "
+                                                   f"or of the owner's chain"), d.why)
+                    for word in (key, "word-guard", "ConfigMap", "NetworkPolicy"):
+                        self.assertNotIn(word, d.why)
+                    d = self.push_owner({"live/open.yaml": None}, tree=dict(OWNER_TREE, **{"live/open.yaml": text}))
+                    self.assertIn(f"live/open.yaml holds {key}", d.why)
+
+    def test_the_card_of_a_deleted_file_that_the_door_gives_nobody_says_no_number_of_it(self):
+        """The words of the owner's card go to the agent and to the record too, and the door gives nothing of such a
+        file, so they say no number of its lines (Vera and Hugo on pull request 668). Another file keeps its number."""
+        held, leaving = "live/proxy/password", "live/Secrets/leaves.yaml"
+        tree = dict(OWNER_TREE, **{held: "word-held\n" * 777, leaving: "word: leaving\n" * 777,
+                                   ".founderizer/door.json": json.dumps({"owner": [held, leaving, OWNER_POLICY]})})
+        with patch.object(door_targets, "HELD_PATHS", frozenset({hashlib.sha256(held.encode()).hexdigest()})), \
+                patch.object(door_targets, "LEAVING_PATHS",
+                             frozenset({hashlib.sha256(leaving.encode()).hexdigest()}), create=True):
+            for path in (held, leaving):
+                with self.subTest(path=path):
+                    d = self.push_owner({path: None}, tree=tree)
+                    self.assertEqual(d.kind, "full", d)
+                    self.assertTrue(d.why.endswith(f": {path} is deleted"), d.why)
+                    self.assertNotIn("777", d.why)
+            d = self.push_owner({OWNER_POLICY: None}, tree=tree)
+        self.assertIn(f"{OWNER_POLICY} is deleted ({len(GUARD_POLICY.splitlines())} lines at HEAD)", d.why)
 
     def test_a_copy_of_one_of_their_objects_in_another_file_is_the_owner_s_card(self):
         d = self.push_owner({"apps/core/app/zz-script.yaml": script_map()})
@@ -18256,6 +18547,35 @@ class Sources(DoorCase):
             self.assertIsNone(door_render.head_secrets(None, folder))
             os.remove(os.path.join(folder, "raw.yaml"))
             self.assertEqual(door_render.head_secrets(None, folder), [])
+
+    def test_the_read_says_no_size_of_a_file_that_the_door_gives_nobody(self):
+        "Such a file is a stop with no name, and its size would say something of it: a held one, and one of Secrets/."
+        held, secret = "notes/held.yaml", "live/Secrets/stays.yaml"
+        self.head(dict(UNTYPED, **{held: b"kind: \xff" + b"x" * 7770, secret: b"kind: \xff" + b"x" * 8881,
+                                   "notes/raw.yaml": b"kind: \xff\xfe\n"}))
+        with patch.object(door_targets, "HELD_PATHS", frozenset({hashlib.sha256(held.encode()).hexdigest()})):
+            said, text = self.read()
+        self.assertCountEqual([(one["path"], one["size"]) for one in said["stops"]],
+                              [(None, None), (None, None), ("notes/raw.yaml", 9)])
+        self.assertNotIn("7777", text)
+        self.assertNotIn("8888", text)
+
+    def test_the_read_says_no_size_of_such_a_file_through_a_link_either(self):
+        """A link in a place that the read names, which a person committed, to a file that it does not name: the size
+        was that of the link's end. A link to a file that the read names has its size, as before."""
+        held, secret = "notes/held.yaml", "live/Secrets/stays.yaml"
+        listed, raw = "apps/legacy/raw.yaml", "notes/raw.yaml"
+        self.head(dict(UNTYPED, **{held: b"kind: \xff" + b"x" * 7770, secret: b"kind: \xff" + b"x" * 8881,
+                                   listed: b"kind: \xff" + b"x" * 6661, raw: b"kind: \xff\xfe\n"}))
+        self.links = {"links/held.yaml": "../notes/held.yaml", "links/secret.yaml": "../live/Secrets/stays.yaml",
+                      "links/listed.yaml": "../apps/legacy/raw.yaml", "links/raw.yaml": "../notes/raw.yaml"}
+        with patch.object(door_targets, "HELD_PATHS", frozenset({hashlib.sha256(held.encode()).hexdigest()})):
+            said, text = self.read()
+        self.assertCountEqual([(one["path"], one["size"]) for one in said["stops"]],
+                              [(None, None)] * 3 + [(raw, 9), ("links/raw.yaml", 9), ("links/held.yaml", None),
+                                                    ("links/secret.yaml", None), ("links/listed.yaml", None)])
+        for size in ("7777", "8888", "6668"):
+            self.assertNotIn(size, text)
 
     def test_a_fix_adds_the_one_field_to_each_source_and_changes_no_other_byte(self):
         """A plain folder, a chart, the item of a list, a folder with recurse: false (which Argo CD takes out of the
