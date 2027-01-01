@@ -437,6 +437,35 @@ class HelperSession(unittest.TestCase):
         self.assertEqual(self.helper.close_ended(), ["T-2"])
         self.assertEqual(self.helper.look(), [])
 
+    def test_a_window_whose_program_ended_gives_no_number(self):
+        """Another program can have its number by then, so nothing may be ended by it. tmux still tells it for a window
+        that a user's own setting keeps (remain-on-exit). And for a window that has just gone, its display-message
+        names the program of the session's current window: here another task's."""
+        self.assertTrue(self.helper.keep_session())
+        window, other = "=fleet-studio:=T-1", "=fleet-studio:=T-9"
+        for name in ("T-1", "T-9"):
+            self.task(name)
+        fleet.tmux("select-window", "-t", other, check=True)
+        fleet.tmux("set-option", "-w", "-t", window, "remain-on-exit", "on", check=True)
+        pid, start = self.helper.pane(window)
+        self.assertIn("sleep 120", start)
+        self.assertNotEqual(pid, self.helper.pane(other)[0])
+        for side in (("-b",), ()):              # by a person: one before it and one after it
+            fleet.tmux("split-window", "-d", *side, "-t", window, "sleep 120", check=True)
+        with self.subTest("two more panes"):
+            self.assertEqual(self.helper.pane(window), (pid, start))
+        fleet.tmux("kill-pane", "-a", "-t", window, check=True)
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+        until = time.monotonic() + 10
+        while fleet.tmux("list-panes", "-t", window, "-F", "#{pane_dead}").stdout.strip() != "1" and \
+                time.monotonic() < until:
+            time.sleep(0.02)
+        with self.subTest("its window stays"):
+            self.assertEqual(self.helper.pane(window)[0], -1)
+        fleet.tmux("kill-window", "-t", window, check=True)
+        with self.subTest("its window has gone"):
+            self.assertEqual(self.helper.pane(window), (None, ""))
+
     def test_a_tmux_that_cannot_be_reached_is_said_once_and_the_round_goes_on(self):
         """tmux itself refusing is not the same as a session that is gone. The round must not raise: the helper's
         loop would end and its process would be restarted over and over by its own service."""
@@ -1006,7 +1035,7 @@ class ChatDelivery(unittest.TestCase):
         pane. With no answer of tmux about the window, or about its pane, nothing told that runtime from the
         commands, and the Pause ended the session with them."""
         self.windows = ["T-5"]
-        for silent in (("list-windows",), ("display-message",)):
+        for silent in (("list-windows",), ("list-panes",)):
             self.silent = silent
             with patch.object(fleet, "process_table", return_value=[(41, 1, "claude", True)]), \
                     self.assertRaises(fleet.Silent):

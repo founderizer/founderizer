@@ -199,6 +199,18 @@ class Rows(list):
     unsure, hidden = None, ()
 
 
+class Args(str):
+    """The arguments of a process in the rows of process_table, and in each list {pid: args} that is made of them.
+    start: when that process began, as process_marks says it. The number of a process that ended comes back, and two
+    tasks run the same command: only the number with the start names one process (same_process)."""
+    start = None
+
+    def __new__(cls, text, start=None):
+        args = super().__new__(cls, text)
+        args.start = start
+        return args
+
+
 class Unfinished:
     """A stop of a browser, screen or canceled task that did not end yet (Helper.hold_stop). at: its first try. work:
     {pid: args} of the programs that it has seen, kept until it ends, also over a new start in its window. sessions:
@@ -1643,9 +1655,10 @@ def process_table(task, generation):
                 if os.stat(base).st_uid != uid:
                     continue
                 with open(base + "/stat", "rb") as f:
-                    state, ppid = f.read().decode("utf-8", "replace").rsplit(")", 1)[1].split()[:2]
+                    fields = f.read().decode("utf-8", "replace").rsplit(")", 1)[1].split()
+                state, ppid, start = fields[0], fields[1], fields[19]
                 with open(base + "/cmdline", "rb") as f:
-                    args = f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+                    args = Args(f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip(), start)
                 try:
                     with open(base + "/environ", "rb") as f:
                         env = f.read().decode("utf-8", "replace").split("\0")
@@ -1655,16 +1668,23 @@ def process_table(task, generation):
                     continue
             except (FileNotFoundError, ProcessLookupError):
                 continue
-            except (OSError, ValueError) as e:
+            except (OSError, ValueError, IndexError) as e:
                 rows.unsure = f"a process could not be read: {type(e).__name__}"
                 continue
             if state != "Z":
                 rows.append((int(name), int(ppid), args, all(w in env for w in want)))
         return rows
+    # `lstart` in English and in UTC, as process_marks asks for it, whatever the helper's own language and time zone
+    # are; the letters of the arguments stay as the helper's own language has them, and LC_ALL would decide both
+    ps_env = dict(os.environ, LC_TIME="C", TZ="UTC")
+    letters = ps_env.pop("LC_ALL", "")
+    if letters:
+        ps_env["LC_CTYPE"] = letters
+
     # macOS: with -E, ps shows a process's environment after its arguments (this user's processes only)
     def ps(*words):
         try:
-            r = subprocess.run(["ps", *words], capture_output=True, text=True, timeout=PS_TIMEOUT)
+            r = subprocess.run(["ps", *words], capture_output=True, text=True, timeout=PS_TIMEOUT, env=ps_env)
         except subprocess.TimeoutExpired:
             raise Silent(f"ps did not answer in {PS_TIMEOUT} seconds")
         except OSError as e:
@@ -1672,20 +1692,29 @@ def process_table(task, generation):
         if r.returncode or not r.stdout.strip():
             rows.unsure = f"ps failed ({r.returncode})"
         return r.stdout.splitlines()
-    plain = ps("-ww", "-U", str(uid), "-o", "pid=,ppid=,stat=,command=")
+    plain = ps("-ww", "-U", str(uid), "-o", "pid=,ppid=,stat=,lstart=,command=")
     envs = {}
     for line in ps("-wwE", "-U", str(uid), "-o", "pid=,command="):
         parts = line.split(None, 1)
         if len(parts) == 2 and parts[0].isdigit():
             envs[int(parts[0])] = " " + parts[1] + " "
     for line in plain:
-        parts = line.split(None, 3)
-        if len(parts) < 3 or not parts[0].isdigit() or parts[2].startswith("Z"):
+        parts = line.split(None, 8)             # the start is five words
+        if len(parts) < 8 or not parts[0].isdigit() or parts[2].startswith("Z"):
             continue
-        args, text = (parts[3] if len(parts) > 3 else ""), envs.get(int(parts[0]), "")
+        args, text = Args(parts[8] if len(parts) > 8 else "", " ".join(parts[3:8])), envs.get(int(parts[0]), "")
         env = text[len(args) + 1:] if text.startswith(" " + args) else ""    # the arguments are not the environment
         rows.append((int(parts[0]), int(parts[1]), args, all(f" {w} " in env for w in want)))
     return rows
+
+
+def same_process(kept, now):
+    """Whether the process that has a number now is the one that a list {pid: args} kept under it. now: its args in the
+    rows of process_table, or None. The start says it, and not the arguments: another task can run the same command,
+    and a process that began another program in its place has other arguments. Only a list from the file of an older
+    helper has no starts (kept_procs): there the arguments say it, as they did."""
+    start = getattr(kept, "start", None)
+    return now is not None and (getattr(now, "start", None) == start if start else now == kept)
 
 
 def descendants(rows, root):
@@ -1699,6 +1728,45 @@ def descendants(rows, root):
                 found.add(kid)
                 todo.append(kid)
     return found
+
+
+def group_start(group):
+    """The start of the program that has the number of a process group, also when it ended and its parent did not
+    collect it yet. "": this machine hides that program from this user. None: no program has the number now. Raises
+    Silent when the machine does not say it."""
+    mark = process_marks([group], ended=True).get(group)
+    if mark and not mark[1]:
+        raise Silent(f"this machine did not say when process {group} began")
+    if mark:
+        return mark[1]
+    with contextlib.suppress(OSError):
+        os.getpgid(group)
+        return ""
+    return None
+
+
+def signal_group(group, began, sign):
+    """`sign` to a whole process group (None: no group) in one call: also to a program that no list shows, and to one
+    that began a moment ago. began: its group_start while the number was surely its own. A group keeps its number as
+    long as one of its programs is there, and no new program gets it before. So a program with that number and another
+    start means that this whole group ended, and nothing is sent. With no program under the number, the group's first
+    program ended and others of it can run: they get the signal. (Not seen, when it all came since the last look that
+    said whose number it is: a new group with that number whose first program ended too, or is hidden as the one before
+    it was.) True: sent. Else nothing was sent. False: nothing of the group is left that this user may signal. None: the
+    machine did not say whose number it is. "": it hides the program at one of the two looks and not at the other, so it
+    is the same one or another one, and no signal may follow."""
+    try:
+        if group is None:
+            return False
+        now = group_start(group)
+        if now not in (None, began):
+            return False if now and began else ""       # "": hidden at one of the two looks
+        os.killpg(group, sign)
+        return True
+    except Silent:
+        return None
+    except OSError:
+        return False
 
 
 def process_gone(pid):
@@ -1847,21 +1915,22 @@ def end_older_attempts(task, generation, below, proc=PROC, grace=5, rounds=3):
             return ended, left, unknown + skipped
 
 
-def end_processes(pids, grace=5):
-    """SIGTERM, then SIGKILL after a grace time. Returns the PIDs that are still alive."""
-    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2)):
-        alive = [p for p in pids if not process_gone(p)]
-        if not alive:
-            return []
-        for p in alive:
-            try:
-                os.kill(p, sig)
-            except (ProcessLookupError, PermissionError):
-                pass
+def end_processes(procs, grace=5):
+    """SIGTERM, then SIGKILL after a grace time, to the processes of a list {pid: args}. Right before each signal the
+    start of the process is compared (signal_marked), because its number can be another task's by then: one whose start
+    is not known gets none. Returns the PIDs of those that still run."""
+    def running(left):
+        marks = process_marks([pid for pid, _ in left])
+        return [[pid, start] for pid, start in left if pid in marks and (not start or marks[pid][1] in (start, None))]
+    left = running([[pid, getattr(args, "start", None)] for pid, args in procs.items()])
+    for sign, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2)):
+        if not left:
+            break
+        signal_marked(left, sign)
         deadline = time.monotonic() + wait
-        while time.monotonic() < deadline and not all(process_gone(p) for p in alive):
+        while (left := running(left)) and time.monotonic() < deadline:
             time.sleep(0.2)
-    return [p for p in pids if not process_gone(p)]
+    return [pid for pid, _ in left]
 
 
 def screen_report(kind, attempt=None, still=None):
@@ -10299,6 +10368,25 @@ MANAGER_THREADS = {}        # {marker: Codex thread} of standing manager session
 UNREAD = object()           # no reading of the standing window given: the helper reads it (Helper.manager_bound)
 
 
+def procs_to_keep(procs):
+    """A list {pid: args} for a file of the helper: the arguments where an older helper reads them, and beside them the
+    starts ("began"), when there are any."""
+    began = {str(pid): args.start for pid, args in procs.items() if getattr(args, "start", None)}
+    return {"procs": {str(pid): args for pid, args in procs.items()}, **({"began": began} if began else {})}
+
+
+def kept_procs(saved):
+    """{pid: args} of procs_to_keep. The file of an older helper has no starts."""
+    began = saved.get("began") or {}
+    return {int(pid): Args(args, began.get(pid)) for pid, args in saved["procs"].items()}
+
+
+def kept_running(kept):
+    """{pid: args} of a list from a file that still run (still_running), with the same arguments too: Linux counts the
+    starts from the start of the machine, which can lie between the file and now."""
+    return {pid: args for pid, args in still_running(kept).items() if args == kept[pid]}
+
+
 def closing_file(agent):
     return os.path.join(HOME, f"manager-{agent}.closing.json")
 
@@ -10316,7 +10404,7 @@ def save_closing(agent, procs, start=True):
         return
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     new = f"{path}.{secrets.token_hex(4)}.new"
-    write_private(new, json.dumps({"procs": {str(pid): args for pid, args in procs.items()}, "start": bool(start)}) + "\n")
+    write_private(new, json.dumps({**procs_to_keep(procs), "start": bool(start)}) + "\n")
     os.replace(new, path)
 
 
@@ -10325,7 +10413,7 @@ def read_closing(agent):
     try:
         with open(closing_file(agent), encoding="utf-8") as f:
             saved = json.load(f)
-        return {int(pid): str(args) for pid, args in saved["procs"].items()}, saved.get("start") is not False
+        return kept_procs(saved), saved.get("start") is not False
     except FileNotFoundError:
         return {}, True
     except (OSError, ValueError, AttributeError, TypeError, KeyError):
@@ -10333,9 +10421,9 @@ def read_closing(agent):
 
 
 def load_closing(agent):
-    """{pid: args} of those processes that still run with the same arguments; {} when none does (the file goes)."""
+    """{pid: args} of those processes that still run; {} when none does (the file goes)."""
     saved, _ = read_closing(agent)
-    left = still_running(saved)
+    left = kept_running(saved)
     if not left:
         save_closing(agent, {})
     return left
@@ -10364,7 +10452,7 @@ def save_seen(agent, seen, procs):
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     new = f"{path}.{secrets.token_hex(4)}.new"
     write_private(new, json.dumps({"session": seen[0], "runtime": seen[1], "keeps": seen[2],
-                                   "procs": {str(pid): args for pid, args in procs.items()}}) + "\n")
+                                   **procs_to_keep(procs)}) + "\n")
     os.replace(new, path)
 
 
@@ -10376,7 +10464,7 @@ def load_seen(agent):
         seen = (saved["session"], saved["runtime"], saved["keeps"])
         if not all(isinstance(v, str) for v in seen[:2]) or not (seen[2] is None or isinstance(seen[2], str)):
             return None, {}
-        return seen, still_running({int(pid): str(args) for pid, args in saved["procs"].items()})
+        return seen, kept_running(kept_procs(saved))
     except FileNotFoundError:
         return None, {}
     except (OSError, ValueError, AttributeError, TypeError, KeyError, Silent):      # Silent: no ps (process_table)
@@ -10384,11 +10472,12 @@ def load_seen(agent):
 
 
 def still_running(procs):
-    """{pid: args} of these processes that still run with the same arguments: a reused process id does not count."""
+    """{pid: args} of these processes that still run (same_process), with the args that they have now: a reused process
+    id does not count."""
     if not procs:
         return {}
     args_of = {pid: args for pid, _, args, _ in process_table("", "")}
-    return {pid: args for pid, args in procs.items() if args_of.get(pid) == args}
+    return {pid: args_of[pid] for pid, args in procs.items() if same_process(args, args_of.get(pid))}
 
 
 def team_runtime(agent):
@@ -12048,19 +12137,27 @@ class Helper:
                 group = None
             generation = attempt.rpartition(":")[0]
             before = self.task_work(name, generation, keep_runtime=False) if generation else {}
+            # tmux is asked again after the look at the start: so the number was still the window's own at that look
+            began = now = None
+            if group:
+                with contextlib.suppress(Silent):
+                    began, now = group_start(group), self.pane(wid)[0]
+                if now is None:
+                    continue                    # one of the two was not said: the next round asks again
+            if now != pane:
+                group = None                    # its program ended before, and the number can be another's (pane)
             if tmux("kill-window", "-t", wid).returncode != 0:
                 continue
-            with contextlib.suppress(OSError, TypeError):           # TypeError: no group
-                os.killpg(group, signal.SIGTERM)
+            sent = signal_group(group, began, signal.SIGTERM)
             quiet, ended, left = self.quiesce(name, generation, keep_runtime=False, also=before) if generation \
                 else (True, 0, "")
-            if group is not None:
+            if sent not in (False, ""):
                 time.sleep(1)       # the group's grace after its TERM, then what is left of it ends
-                with contextlib.suppress(OSError):
-                    os.killpg(group, signal.SIGKILL)
+                sent = signal_group(group, began, signal.SIGKILL)
             closed.append(name)
             self.say(f"{name}: its task is not open, so its window closed; {ended} process(es) of it ended"
-                     + ("" if quiet else f", and these still run: {left}"))
+                     + ("" if quiet else f", and these still run: {left}")
+                     + ("" if sent in (True, False) else "; this machine did not say whether its process group ended"))
         return closed
 
     def sweep_places(self):
@@ -17207,7 +17304,7 @@ class Helper:
         """Add the processes of the previous runtime's window `session` (runtime, and what its close keeps:
         manager_keeps) to the snapshot, and save it (save_seen)."""
         merged, seen = {**self.manager_procs, **procs}, (session, runtime, keeps)
-        if merged != self.manager_procs or seen != self.manager_snap:
+        if procs_to_keep(merged) != procs_to_keep(self.manager_procs) or seen != self.manager_snap:     # starts too
             self.manager_procs, self.manager_snap = merged, seen
             save_seen(self.agent, seen, merged)
 
@@ -17427,7 +17524,7 @@ class Helper:
                 self.unbegun_record(window)     # the record of the session that runs, as at its own rounds
             alive = still_running(self.manager_left)     # only these processes: never a later manager window's
             if alive:
-                end_processes(list(alive))
+                end_processes(alive)
             left = still_running(alive)
             if left != self.manager_left:
                 save_closing(self.agent, left, self.manager_left_start)
@@ -18035,8 +18132,15 @@ class Helper:
         return False, "the session still runs its turn after two cancels"
 
     def pane(self, target):
-        pid, _, start = tmux("display-message", "-p", "-t", target, "#{pane_pid}\t#{pane_start_command}").stdout.strip().partition("\t")
-        return (int(pid), start) if pid.isdigit() else (None, "")
+        """(the number of a window's program, its start command); (None, "") when tmux does not say it. The number is
+        -1, which no program has, when that program ended and a user's own remain-on-exit keeps the window: its old
+        number can be another program's. Asked with list-panes, as in login_pane: for a window that has just gone,
+        display-message names the program of the session's current window, which can be another task's."""
+        rows = tmux("list-panes", "-t", target, "-F",
+                    "#{pane_active}\t#{pane_dead}\t#{pane_pid}\t#{pane_start_command}").stdout.split("\n")
+        row = next((row for row in rows if row.startswith("1\t")), "")      # the only one, but in a split window
+        _, dead, pid, start = (row.split("\t", 3) + ["", "", ""])[:4]
+        return (-1, start) if dead == "1" else (int(pid), start) if pid.isdigit() else (None, "")
 
     def runtime(self, target, rows):
         """A paused session's own processes: the pane, its wrappers, the program the helper started and that
@@ -18102,7 +18206,7 @@ class Helper:
         found = {pid for pid, _, _, mine in rows if mine}
         if pane is not None:
             found |= descendants(rows, pane) | ({pane} if not keep_runtime else set())
-        known = {pid for pid, args in (also or {}).items() if args_of.get(pid) == args}
+        known = {pid for pid, args in (also or {}).items() if same_process(args, args_of.get(pid))}
         found = found.union(known, *(descendants(rows, pid) for pid in known if sure))     # its window can be gone
         keep = self.runtime(target, rows) if keep_runtime and pane is not None else set()
         return {pid: args_of[pid] for pid in found - keep - {os.getpid()} if pid in args_of}
@@ -18151,7 +18255,7 @@ class Helper:
                 self.task_work(window, generation, keep_runtime, also)
             if not work:
                 return True, ended, ""
-            left = end_processes(list(work))
+            left = end_processes(work)
             ended += len(work) - len(left)
         return False, ended, ", ".join(f"{pid} {args[:60]}" for pid, args in list(work.items())[:5])
 
@@ -18209,7 +18313,7 @@ class Helper:
             try:
                 rows = process_table(task, "")
                 left = getattr(rows, "unsure", None) or any(
-                    stop.work.get(pid) == args for pid, _, args, _ in [*rows, *getattr(rows, "hidden", ())])
+                    same_process(stop.work.get(pid), args) for pid, _, args, _ in [*rows, *getattr(rows, "hidden", ())])
             except Exception:                                           # it is not known, and the loop goes on
                 left = True
             if left:
@@ -23578,10 +23682,11 @@ def claude_programs():
                 for pid, (args, kids) in below.items()))
 
 
-def process_marks(pids):
+def process_marks(pids, ended=False):
     """{pid: (the letter of its state, its start)}: the start tells a process from a later one with the same PID. One
     that is not in it has ended. One that the machine did not name just now is (UNKNOWN_STATE, None): it may run, and
-    it may stand still."""
+    it may stand still. ended: one that ended and whose parent did not read that yet (Z) is in it too, because it still
+    has its number."""
     marks = {}
     if os.path.isdir(PROC):
         for pid in pids:
@@ -23608,7 +23713,7 @@ def process_marks(pids):
         else:
             marks = dict.fromkeys(pids, (UNKNOWN_STATE, None))
         marks = {pid: marks[pid] for pid in pids if pid in marks}
-    return {pid: mark for pid, mark in marks.items() if mark[0] != "Z"}
+    return {pid: mark for pid, mark in marks.items() if ended or mark[0] != "Z"}
 
 
 def as_programs(marks):

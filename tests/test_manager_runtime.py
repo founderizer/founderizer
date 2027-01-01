@@ -737,7 +737,7 @@ class Retire(StandIn):
         self.assertTrue(self.lock_held())
         self.table = [(4242, 1, "claude", False), (4343, 1, "another program", False)]
         self.assertFalse(h.retire_old_manager())                        # it still runs: ended again, only it
-        self.end_processes.assert_called_with([4242])
+        self.end_processes.assert_called_with({4242: "claude"})
         self.assertTrue(self.lock_held())
         self.table = [(4242, 1, "a new program with a reused id", False)]
         self.assertTrue(h.retire_old_manager())                         # now the new runtime's session is due
@@ -1101,7 +1101,7 @@ class Retire(StandIn):
         self.windows.pop("manager")
         self.assertFalse(h.retire_old_manager())                        # closed by hand: its processes still run
         self.assertFalse(h.retire_old_manager())                        # and the next round ends them
-        self.end_processes.assert_called_with([4242, 4343])
+        self.end_processes.assert_called_with(old)
         self.table = []
         self.assertTrue(h.retire_old_manager())
 
@@ -1148,7 +1148,7 @@ class Retire(StandIn):
         started.assert_not_called()
         windows["manager"] = (CLAUDE_SESSION, OLD_CODEX)                # a later window by hand is never ended here
         self.assertFalse(second.retire_old_manager())
-        self.end_processes.assert_called_with([4242])
+        self.end_processes.assert_called_with(old)
         self.quiesce.assert_not_called()
         self.assertTrue(self.lock_held())                               # held again, as before the restart
         windows.pop("manager")
@@ -1647,6 +1647,22 @@ class Handover(StandIn):
             self.assertFalse(h.retire_old_manager())                    # the first round that knows of the switch
         self.assertEqual(json.loads(Path(fleet.closing_file("manager")).read_text()),
                          {"procs": {"4242": old[4242]}, "start": True})
+
+    def test_a_number_that_comes_back_in_the_own_session_is_kept_with_its_new_start(self):
+        """Two commands of the session had the same number and the same arguments, one after the other. The second one
+        is still ended before the new start, because both files have its start."""
+        h = self.helper(CLAUDE, {"manager": (CLAUDE_SESSION, OLD_CLAUDE)}, ["idle"])
+        with patch.object(fleet, "team_runtime", return_value="codex"):     # it waits for its update, and keeps them
+            for start in ("100", "200"):
+                now = {4242: fleet.Args("npm run dev", start)}
+                self.task_work.return_value, self.table = now, [(4242, 1, now[4242], False)]
+                self.assertFalse(h.retire_old_manager())
+                self.assertEqual(json.loads(Path(fleet.seen_file("manager")).read_text())["began"], {"4242": start})
+            self.windows.pop("manager")                                 # the owner closes the session
+            self.task_work.return_value = {}
+            self.assertFalse(h.retire_old_manager())
+        self.assertEqual(json.loads(Path(fleet.closing_file("manager")).read_text()),
+                         {"procs": {"4242": "npm run dev"}, "began": {"4242": "200"}, "start": True})
 
 
     def test_a_leftovers_round_keeps_the_own_session_s_processes_for_a_switch_before_the_next_round(self):

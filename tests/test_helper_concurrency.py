@@ -262,13 +262,14 @@ class HelperConcurrencyTests(OwnerAPI):
                         row = row.replace("#{@fleet_conversation}", info["opts"].get("@fleet_conversation", ""))
                         lines.append(row)
                     return subprocess.CompletedProcess(args, 0, "\n".join(lines), "")
-                if cmd == "display-message":
+                if cmd in ("display-message", "list-panes"):
                     target = args[args.index("-t") + 1]
                     wname = target.rsplit(":=", 1)[-1]
                     fmt = args[-1]
                     if wname not in wins:
                         return subprocess.CompletedProcess(args, 1, "", "no window")
                     out = fmt.replace("#{window_id}", wins[wname]["wid"]).replace("#{pane_in_mode}", "0")
+                    out = out.replace("#{pane_active}", "1").replace("#{pane_dead}", "0")
                     out = out.replace("#{pane_pid}", str(os.getpid())).replace("#{pane_start_command}", wins[wname]["cmd"])
                     for opt in ("@fleet_session", "@fleet_account"):
                         out = out.replace("#{" + opt + "}", wins[wname]["opts"].get(opt, ""))
